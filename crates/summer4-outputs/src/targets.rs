@@ -172,6 +172,40 @@ impl Target {
         Ok(pred)
     }
 
+    /// Reverse of [`Target::aligned_prediction`]: the cotangent of `source`'s values (same
+    /// shape as `source.values`) from the cotangent of the prediction (`pred_bar`, one value
+    /// per observation).
+    pub fn align_vjp(&self, source: &Output, pred_bar: &[f64]) -> Result<Vec<f64>> {
+        let (meta, ins) = crate::plan::plan_at_times(&source.meta, &self.times)?;
+        let cols = meta.cols();
+        if pred_bar.len() != self.times.len() {
+            return Err(OutputError::value(format!(
+                "Target '{}': prediction cotangent has {} values, but the target has {}.",
+                self.key,
+                pred_bar.len(),
+                self.times.len()
+            )));
+        }
+        let mut v = Vec::with_capacity(ins.out_len());
+        for &b in pred_bar {
+            match self.reduce {
+                None => v.push(b),
+                Some(ReduceHow::Sum) => v.extend(std::iter::repeat_n(b, cols)),
+                Some(ReduceHow::Mean) => v.extend(std::iter::repeat_n(b / cols as f64, cols)),
+            }
+        }
+        if v.len() != ins.out_len() {
+            return Err(OutputError::value(format!(
+                "Target '{}': the prediction cotangent does not match the source's shape.",
+                self.key
+            )));
+        }
+        let mut x_bar = vec![0.0; source.values.len()];
+        let mut scratch = vec![0.0; ins.scratch_len()];
+        ins.vjp(&source.values, &v, &mut x_bar, &mut scratch);
+        Ok(x_bar)
+    }
+
     /// Log density of the observations given `source`: `(ll, pred, pred_bar, d ll / d scale)`.
     /// `scale` is the resolved likelihood scale (ignored when it has none).
     pub fn log_prob(&self, source: &Output, scale: f64) -> Result<TargetLogProb> {
