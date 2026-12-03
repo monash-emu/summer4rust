@@ -1,0 +1,957 @@
+{
+ "schema_version": 1,
+ "case": "P9_linear",
+ "source": "docs/specs/p9-age16-random-walk.md",
+ "description": "SEIR x age(16), 16x16 mixing (normalize none), random-walk beta(t), linear interpolation of the log-rate between 16 knots; 3 NB2 targets by broad age group.",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "state",
+   "traits": [
+    "S",
+    "E",
+    "I",
+    "R"
+   ]
+  },
+  {
+   "name": "age",
+   "traits": [
+    "a00",
+    "a05",
+    "a10",
+    "a15",
+    "a20",
+    "a25",
+    "a30",
+    "a35",
+    "a40",
+    "a45",
+    "a50",
+    "a55",
+    "a60",
+    "a65",
+    "a70",
+    "a75"
+   ]
+  }
+ ],
+ "compartments": [
+  "state=S_age=a00",
+  "state=S_age=a05",
+  "state=S_age=a10",
+  "state=S_age=a15",
+  "state=S_age=a20",
+  "state=S_age=a25",
+  "state=S_age=a30",
+  "state=S_age=a35",
+  "state=S_age=a40",
+  "state=S_age=a45",
+  "state=S_age=a50",
+  "state=S_age=a55",
+  "state=S_age=a60",
+  "state=S_age=a65",
+  "state=S_age=a70",
+  "state=S_age=a75",
+  "state=E_age=a00",
+  "state=E_age=a05",
+  "state=E_age=a10",
+  "state=E_age=a15",
+  "state=E_age=a20",
+  "state=E_age=a25",
+  "state=E_age=a30",
+  "state=E_age=a35",
+  "state=E_age=a40",
+  "state=E_age=a45",
+  "state=E_age=a50",
+  "state=E_age=a55",
+  "state=E_age=a60",
+  "state=E_age=a65",
+  "state=E_age=a70",
+  "state=E_age=a75",
+  "state=I_age=a00",
+  "state=I_age=a05",
+  "state=I_age=a10",
+  "state=I_age=a15",
+  "state=I_age=a20",
+  "state=I_age=a25",
+  "state=I_age=a30",
+  "state=I_age=a35",
+  "state=I_age=a40",
+  "state=I_age=a45",
+  "state=I_age=a50",
+  "state=I_age=a55",
+  "state=I_age=a60",
+  "state=I_age=a65",
+  "state=I_age=a70",
+  "state=I_age=a75",
+  "state=R_age=a00",
+  "state=R_age=a05",
+  "state=R_age=a10",
+  "state=R_age=a15",
+  "state=R_age=a20",
+  "state=R_age=a25",
+  "state=R_age=a30",
+  "state=R_age=a35",
+  "state=R_age=a40",
+  "state=R_age=a45",
+  "state=R_age=a50",
+  "state=R_age=a55",
+  "state=R_age=a60",
+  "state=R_age=a65",
+  "state=R_age=a70",
+  "state=R_age=a75"
+ ],
+ "flow_order": [
+  "ageing",
+  "infection",
+  "onset",
+  "recovery"
+ ],
+ "flows": [
+  {
+   "name": "ageing",
+   "kind": "transition",
+   "n_edges": 60,
+   "absolute": false,
+   "rate": "Const(value=1.0)",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "infection",
+   "kind": "transition",
+   "n_edges": 16,
+   "absolute": false,
+   "rate": "ForceOfInfection(name='foi', infectious=Trait(property='state', name='I', code=2), group_by=Property(name='age', traits=('a00', 'a05', 'a10', 'a15', 'a20', 'a25', 'a30', 'a35', 'a40', 'a45', 'a50', 'a55', 'a60', 'a65', 'a70', 'a75')), mixing=MixingMatrix(prop=Property(name='age', traits=('a00', 'a05', 'a10', 'a15', 'a20', 'a25', 'a30', 'a35', 'a40', 'a45', 'a50', 'a55', 'a60', 'a65', 'a70', 'a75')), matrix=ArrayConst(value=array([[0.16660784, 0.11559098, 0.04732304, 0.02929285, 0.03560969,\n        0.06158518, 0.08285605, 0.06072924, 0.03556011, 0.02959669,\n        0.02867814, 0.02776813, 0....",
+   "adjustments": [
+    "Multiply(value=FieldRef(path=('susc_young',)), where=IsIn(property='age', names=('a00', 'a05', 'a10', 'a15')), precedence=None)",
+    "Multiply(value=Const(value=1.25), where=IsIn(property='age', names=('a60', 'a65', 'a70', 'a75')), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0",
+    "adjust_mask.1"
+   ]
+  },
+  {
+   "name": "onset",
+   "kind": "transition",
+   "n_edges": 16,
+   "absolute": false,
+   "rate": "Const(value=0.3333333333333333)",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "recovery",
+   "kind": "transition",
+   "n_edges": 16,
+   "absolute": false,
+   "rate": "Const(value=0.2)",
+   "adjustments": [],
+   "adjust_masks": []
+  }
+ ],
+ "hoist_table": [
+  {
+   "slot": 0,
+   "part": "breakpoints",
+   "node": "Interp(kind=<InterpKind.LINEAR: 'linear'>, breakpoints=(Const(value=0.0), Const(value=14.0), Const(value=28.0), Const(value=42.0), Const(value=56.0), Const(value=70.0), Const(value=84.0), Const(value=98.0), Const(value=112.0), Const(value=126.0), Const(value=140.0), Const(value=154.0), Const(valu..."
+  },
+  {
+   "slot": 1,
+   "part": "values",
+   "node": "Interp(kind=<InterpKind.LINEAR: 'linear'>, breakpoints=(Const(value=0.0), Const(value=14.0), Const(value=28.0), Const(value=42.0), Const(value=56.0), Const(value=70.0), Const(value=84.0), Const(value=98.0), Const(value=112.0), Const(value=126.0), Const(value=140.0), Const(value=154.0), Const(valu..."
+  }
+ ],
+ "init_plan": {
+  "prop_names": [
+   "state",
+   "age"
+  ],
+  "base_selectors": [
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a00', code=0))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a05', code=1))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a10', code=2))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a15', code=3))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a20', code=4))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a25', code=5))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a30', code=6))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a35', code=7))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a40', code=8))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a45', code=9))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a50', code=10))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a55', code=11))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a60', code=12))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a65', code=13))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a70', code=14))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='a75', code=15))",
+   "And(left=Trait(property='state', name='I', code=2), right=Trait(property='age', name='a20', code=4))",
+   "And(left=Trait(property='state', name='I', code=2), right=Trait(property='age', name='a25', code=5))",
+   "And(left=Trait(property='state', name='I', code=2), right=Trait(property='age', name='a30', code=6))",
+   "And(left=Trait(property='state', name='I', code=2), right=Trait(property='age', name='a35', code=7))",
+   "And(left=Trait(property='state', name='I', code=2), right=Trait(property='age', name='a40', code=8))"
+  ],
+  "n_splits": 0
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "beta0": 0.4304984927656711,
+    "rw_sigma": 0.2,
+    "rw_z_01": 0.5,
+    "rw_z_02": 0.25,
+    "rw_z_03": -0.5,
+    "rw_z_04": -1.25,
+    "rw_z_05": -1.25,
+    "rw_z_06": -0.75,
+    "rw_z_07": 0.0,
+    "rw_z_08": 0.5,
+    "rw_z_09": 0.75,
+    "rw_z_10": 0.5,
+    "rw_z_11": 0.25,
+    "rw_z_12": 0.0,
+    "rw_z_13": -0.25,
+    "rw_z_14": -0.25,
+    "rw_z_15": 0.0,
+    "rho": 0.4,
+    "susc_young": 0.6,
+    "nb_phi": 20.0
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 210.0,
+    "dt": 1.0,
+    "steps": 210,
+    "max_steps": 13440,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 151,
+    "accepted": 121,
+    "rejected": 30,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      211,
+      64
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "beta_t",
+     "dims": [
+      "time"
+     ],
+     "shape": [
+      211
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "onset",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      211,
+      16
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "onset",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      211,
+      16
+     ],
+     "labels": [
+      "state@source=E_state@dest=I_age@source=a00_age@dest=a00_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a05_age@dest=a05_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a10_age@dest=a10_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a15_age@dest=a15_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a20_age@dest=a20_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a25_age@dest=a25_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a30_age@dest=a30_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a35_age@dest=a35_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a40_age@dest=a40_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a45_age@dest=a45_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a50_age@dest=a50_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a55_age@dest=a55_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a60_age@dest=a60_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a65_age@dest=a65_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a70_age@dest=a70_@source=yes_@dest=yes",
+      "state@source=E_state@dest=I_age@source=a75_age@dest=a75_@source=yes_@dest=yes"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "cases_0_19",
+     "dims": [
+      "time"
+     ],
+     "shape": [
+      210
+     ],
+     "labels": null
+    },
+    {
+     "level": "L4",
+     "key": "cases_20_59",
+     "dims": [
+      "time"
+     ],
+     "shape": [
+      210
+     ],
+     "labels": null
+    },
+    {
+     "level": "L4",
+     "key": "cases_60p",
+     "dims": [
+      "time"
+     ],
+     "shape": [
+      210
+     ],
+     "labels": null
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "l5_gradients": {
+    "weights": "w[i][j] = 1 + 0.01 i + 0.1 j (j flat over trailing axes)",
+    "saves": {
+     "loss": 748877129.7140405,
+     "grad": {
+      "beta0": 2461874239.886166,
+      "rw_sigma": -1108148381.6554043,
+      "rw_z_01": 199963030.38306332,
+      "rw_z_02": 177682134.12424636,
+      "rw_z_03": 155124941.7909674,
+      "rw_z_04": 133624529.49634323,
+      "rw_z_05": 114397175.11032121,
+      "rw_z_06": 97389895.74551363,
+      "rw_z_07": 81836985.0901012,
+      "rw_z_08": 66758393.30705336,
+      "rw_z_09": 51576154.008493245,
+      "rw_z_10": 36328479.94199506,
+      "rw_z_11": 22184829.45237059,
+      "rw_z_12": 10883595.829766467,
+      "rw_z_13": 3857160.5460244413,
+      "rw_z_14": 828683.7928215569,
+      "rw_z_15": 64426.34408361787,
+      "rho": 0.0,
+      "susc_young": 336444984.38258994,
+      "nb_phi": 0.0
+     }
+    },
+    "outputs": {
+     "loss": NaN,
+     "grad": {
+      "beta0": 12103424.36029125,
+      "rw_sigma": -17926175.974876788,
+      "rw_z_01": 1228958.8343578503,
+      "rw_z_02": 1575500.0337022664,
+      "rw_z_03": 1924351.074208,
+      "rw_z_04": 2246235.4746366153,
+      "rw_z_05": 2496624.0438374244,
+      "rw_z_06": 2639110.08206618,
+      "rw_z_07": 2661180.2568821423,
+      "rw_z_08": 2567020.704798142,
+      "rw_z_09": 2356146.5042697703,
+      "rw_z_10": 2018482.000332581,
+      "rw_z_11": 1557082.472339096,
+      "rw_z_12": 1017952.0961951658,
+      "rw_z_13": 516510.9957358686,
+      "rw_z_14": 174044.89500863847,
+      "rw_z_15": 21850.724792649973,
+      "rho": 8825882.584618106,
+      "susc_young": 2904474.2483330867,
+      "nb_phi": 0.0
+     },
+     "keys": [
+      "onset",
+      "cases_0_19",
+      "cases_20_59",
+      "cases_60p"
+     ]
+    }
+   },
+   "output_set": {
+    "onset": "OutputExpr(kind='leaf', quantity=FlowMass(flow='onset', where=None, group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=())",
+    "cases_0_19": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='rolling', args=(7,), kwargs=(('how', 'sum'), ('center', False), ('min_periods', None)), kids=(OutputExpr(kind='binary', quantity=None, name=None, value=None, param=None, op='mul', method=None, args=(), kwar...",
+    "cases_20_59": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='rolling', args=(7,), kwargs=(('how', 'sum'), ('center', False), ('min_periods', None)), kids=(OutputExpr(kind='binary', quantity=None, name=None, value=None, param=None, op='mul', method=None, args=(), kwar...",
+    "cases_60p": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='rolling', args=(7,), kwargs=(('how', 'sum'), ('center', False), ('min_periods', None)), kids=(OutputExpr(kind='binary', quantity=None, name=None, value=None, param=None, op='mul', method=None, args=(), kwar..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 404,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.12812778617808362,
+       0.19143435584555846,
+       0.19740005938365357,
+       0.18476594227104215,
+       0.21123002810418257,
+       0.2373636418269598,
+       0.2541728591459105,
+       0.247419225241174,
+       0.22715508171677357,
+       0.21752581663167803,
+       0.20865210594638484,
+       0.1999041610979475,
+       0.2188810054140049,
+       0.1933626325626392,
+       0.15836650446726708,
+       0.19674923914135434,
+       0.03721189838461214,
+       0.05841739218908515,
+       0.062112946999150154,
+       0.057831362718729906,
+       0.07333140892114898,
+       0.0825796045548941,
+       0.08756869201533846,
+       0.08509151899784229,
+       0.07855914954211585,
+       0.07555990612081587,
+       0.07270975615574571,
+       0.06964884944864025,
+       0.07351617826338952,
+       0.06494644297868035,
+       0.053922300700946835,
+       0.06871008188022643,
+       0.030253156222556754,
+       0.04703970787477374,
+       0.05004171778227828,
+       0.046673584319023576,
+       0.059052602765859774,
+       0.06652885627363503,
+       0.07055072445609767,
+       0.06858388848922914,
+       0.06332984988193857,
+       0.060918028668766055,
+       0.058641980570655505,
+       0.05622030995323257,
+       0.05939471624947146,
+       0.05253379376063094,
+       0.04357630883100683,
+       0.05562407774368694,
+       0.1071638771227299,
+       0.16093311362783425,
+       0.16626366388663882,
+       0.1555813609265897,
+       0.20137329476892774,
+       0.23033867011326947,
+       0.2461763079991215,
+       0.23966316500445828,
+       0.22058612685941625,
+       0.21120869543301524,
+       0.2024756653008808,
+       0.19403683554628515,
+       0.2099032058576995,
+       0.18596694246662082,
+       0.15307654920434288,
+       0.19149736456711253
+      ],
+      "max_rel": [
+       3.3275255072431025e-06,
+       5.222152546485947e-06,
+       5.750717231087047e-06,
+       5.381749976555422e-06,
+       6.788692953452699e-06,
+       7.134695697920177e-06,
+       7.455612918490748e-06,
+       7.5407345786787634e-06,
+       7.413930019865175e-06,
+       7.187955948481298e-06,
+       6.912526241223788e-06,
+       6.738815703474654e-06,
+       8.284914973401123e-06,
+       7.9919715928642e-06,
+       7.639812398431371e-06,
+       6.979100168479007e-06,
+       5.810355177735635e-05,
+       5.839026508124985e-05,
+       5.856998062187004e-05,
+       5.859962388417718e-05,
+       5.9552688442495104e-05,
+       5.9858427555813204e-05,
+       6.005172925174047e-05,
+       6.00828197202326e-05,
+       5.998973441337386e-05,
+       5.9863788818935484e-05,
+       5.9785083489309105e-05,
+       5.98434958434505e-05,
+       6.0537286093967784e-05,
+       6.0500318216129194e-05,
+       6.02858554233615e-05,
+       5.992641763344898e-05,
+       3.487096137806248e-05,
+       3.385964473014306e-05,
+       3.356131588831757e-05,
+       3.373708548561515e-05,
+       3.285990233282989e-05,
+       3.26454166887218e-05,
+       3.2452715529339474e-05,
+       3.2400157934513105e-05,
+       3.248119909863621e-05,
+       3.2626132371542454e-05,
+       3.2780780285529394e-05,
+       3.283811252873645e-05,
+       3.192966721779621e-05,
+       3.209399005896116e-05,
+       3.232404668154401e-05,
+       3.272244128469527e-05,
+       2.8478345321398217e-05,
+       2.848926851789812e-05,
+       2.8486953952898023e-05,
+       2.847280478607357e-05,
+       2.828344142180039e-05,
+       2.8245336578962368e-05,
+       2.823306523152505e-05,
+       2.8241341858972008e-05,
+       2.826754638991365e-05,
+       2.8359304954671206e-05,
+       2.8372814868433132e-05,
+       2.8362400164486675e-05,
+       2.8299151700504776e-05,
+       2.830574891018353e-05,
+       2.833337238879333e-05,
+       2.8371651892828492e-05
+      ],
+      "env_ratio": [
+       3.3275254208260496,
+       5.22215240403045,
+       5.750717063555448,
+       5.3817498197990865,
+       6.788692735271833,
+       7.134695476184152,
+       7.455612685097544,
+       7.540734331853783,
+       7.413929763913015,
+       7.1879557018317755,
+       6.912526007383363,
+       6.738815471851147,
+       8.28491461202545,
+       7.991971214180461,
+       7.639811992211333,
+       6.97909991710811,
+       58.103461053216925,
+       58.39020671815763,
+       58.56992539281458,
+       58.599564506146336,
+       59.55264007959206,
+       59.858384167027666,
+       60.051688070267616,
+       60.08277729599669,
+       59.98968860374498,
+       59.86374139073506,
+       59.78503433148686,
+       59.84344442492822,
+       60.5372362442602,
+       60.500261857614,
+       60.2857880230419,
+       59.926365367867284,
+       34.87090765559876,
+       33.85961063482703,
+       33.56128348225354,
+       33.73705051259147,
+       32.85987279470308,
+       32.64538984101675,
+       32.45268990130018,
+       32.400131539777306,
+       32.48117070003404,
+       32.626103053334504,
+       32.780749947766175,
+       32.83808070903496,
+       31.92963576649951,
+       32.09395446915674,
+       32.32400445020123,
+       32.722409242949354,
+       28.478267180593487,
+       28.489218412593118,
+       28.4869078421132,
+       28.472755358724047,
+       28.28340797448777,
+       28.24530832720306,
+       28.233039329358984,
+       28.24131521609716,
+       28.267516981413145,
+       28.359273654250508,
+       28.372781896864307,
+       28.362366012138434,
+       28.299122736775363,
+       28.305715837006872,
+       28.333330947911435,
+       28.371616222335806
+      ]
+     },
+     "beta_t": {
+      "max_abs": [
+       0.0
+      ],
+      "max_rel": [
+       0.0
+      ],
+      "env_ratio": [
+       0.0
+      ]
+     },
+     "onset": {
+      "max_abs": [
+       0.012403966128204047,
+       0.019472464063028383,
+       0.020704315666364437,
+       0.019277120906281198,
+       0.02444380297367843,
+       0.027526534851631368,
+       0.029189564005150714,
+       0.02836383966592848,
+       0.026186383180686335,
+       0.02518663537358634,
+       0.024236585385267517,
+       0.023216283149508854,
+       0.024505392754463173,
+       0.021648814326226784,
+       0.01797410023368684,
+       0.022903360626742142
+      ],
+      "max_rel": [
+       5.810355177735636e-05,
+       5.839026508124985e-05,
+       5.856998062181645e-05,
+       5.8599623884292385e-05,
+       5.9552688442402785e-05,
+       5.9858427555813204e-05,
+       6.005172925181843e-05,
+       6.0082819720192466e-05,
+       5.998973441333046e-05,
+       5.9863788818890455e-05,
+       5.978508348935584e-05,
+       5.984349584335282e-05,
+       6.0537286093967784e-05,
+       6.05003182161292e-05,
+       6.0285855423488605e-05,
+       5.992641763344898e-05
+      ],
+      "env_ratio": [
+       58.10327960578801,
+       58.39008999232317,
+       58.56981493496251,
+       58.59944575056082,
+       59.55254335392927,
+       59.85829738964528,
+       60.051605707569315,
+       60.08269244766445,
+       59.989596984653666,
+       59.863646534514594,
+       59.78493601613161,
+       59.84334158805104,
+       60.53713654509129,
+       60.500149140898564,
+       60.28565322298193,
+       59.92626083697738
+      ]
+     }
+    },
+    "outputs": {
+     "onset": {
+      "max_abs": [
+       0.012403966128204047,
+       0.019472464063028383,
+       0.020704315666364437,
+       0.019277120906281198,
+       0.02444380297367843,
+       0.027526534851631368,
+       0.029189564005150714,
+       0.02836383966592848,
+       0.026186383180686335,
+       0.02518663537358634,
+       0.024236585385267517,
+       0.023216283149508854,
+       0.024505392754463173,
+       0.021648814326226784,
+       0.01797410023368684,
+       0.022903360626742142
+      ],
+      "max_rel": [
+       5.810355177735636e-05,
+       5.839026508124985e-05,
+       5.856998062181645e-05,
+       5.8599623884292385e-05,
+       5.9552688442402785e-05,
+       5.9858427555813204e-05,
+       6.005172925181843e-05,
+       6.0082819720192466e-05,
+       5.998973441333046e-05,
+       5.9863788818890455e-05,
+       5.978508348935584e-05,
+       5.984349584335282e-05,
+       6.0537286093967784e-05,
+       6.05003182161292e-05,
+       6.0285855423488605e-05,
+       5.992641763344898e-05
+      ]
+     },
+     "cases_0_19": {
+      "max_abs": [
+       NaN
+      ],
+      "max_rel": [
+       NaN
+      ]
+     },
+     "cases_20_59": {
+      "max_abs": [
+       NaN
+      ],
+      "max_rel": [
+       NaN
+      ]
+     },
+     "cases_60p": {
+      "max_abs": [
+       NaN
+      ],
+      "max_rel": [
+       NaN
+      ]
+     }
+    }
+   }
+  }
+ ],
+ "p9": {
+  "variant": "linear",
+  "constants": {
+   "T0": 0.0,
+   "T1": 210.0,
+   "DT": 1.0,
+   "N_AGE": 16,
+   "SEED_TOTAL": 10.0,
+   "INCUBATION_RATE": 0.3333333333333333,
+   "RECOVERY_RATE": 0.2,
+   "AGEING_RATE": 0.0005475701574264203,
+   "SUSC_OLD": 1.25,
+   "N_KNOTS": 16,
+   "KNOT_TIMES": [
+    0.0,
+    14.0,
+    28.0,
+    42.0,
+    56.0,
+    70.0,
+    84.0,
+    98.0,
+    112.0,
+    126.0,
+    140.0,
+    154.0,
+    168.0,
+    182.0,
+    196.0,
+    210.0
+   ],
+   "OBS_TIMES": [
+    7.0,
+    14.0,
+    21.0,
+    28.0,
+    35.0,
+    42.0,
+    49.0,
+    56.0,
+    63.0,
+    70.0,
+    77.0,
+    84.0,
+    91.0,
+    98.0,
+    105.0,
+    112.0,
+    119.0,
+    126.0,
+    133.0,
+    140.0,
+    147.0,
+    154.0,
+    161.0,
+    168.0,
+    175.0,
+    182.0,
+    189.0,
+    196.0,
+    203.0,
+    210.0
+   ],
+   "R0_TRUE": 2.0,
+   "SIGMA_TRUE": 0.2,
+   "Z_TRUE": [
+    0.5,
+    0.25,
+    -0.5,
+    -1.25,
+    -1.25,
+    -0.75,
+    0.0,
+    0.5,
+    0.75,
+    0.5,
+    0.25,
+    0.0,
+    -0.25,
+    -0.25,
+    0.0
+   ],
+   "RHO_TRUE": 0.4,
+   "PHI_TRUE": 20.0,
+   "SUSC_YOUNG_TRUE": 0.6,
+   "DATA_SEED": 9,
+   "C_BG": 0.4,
+   "C_DIAG": 2.0,
+   "C_PC": 0.6,
+   "C_SCHOOL": 3.0,
+   "INFECTIOUS_PERIOD": 5.0
+  },
+  "BETA0_TRUE": 0.4304984927656711,
+  "R0_TRUE": 2.0,
+  "attack_fraction": 0.5058674991739547,
+  "max_weekly_cases": {
+   "0_19": 3423.094541116301,
+   "20_59": 9679.456029828332,
+   "60p": 4037.7212079415294
+  },
+  "beta_t_vs_BETA_max_rel": 0.0,
+  "generator": "tools/p9_model.py: contact_matrix (spec 1.3), population, beta0_for_r0",
+  "sites": [
+   "beta0",
+   "rw_sigma",
+   "rw_z_01",
+   "rw_z_02",
+   "rw_z_03",
+   "rw_z_04",
+   "rw_z_05",
+   "rw_z_06",
+   "rw_z_07",
+   "rw_z_08",
+   "rw_z_09",
+   "rw_z_10",
+   "rw_z_11",
+   "rw_z_12",
+   "rw_z_13",
+   "rw_z_14",
+   "rw_z_15",
+   "rho",
+   "susc_young",
+   "nb_phi"
+  ],
+  "L5_points": [
+   "truth",
+   "near",
+   "prior_median"
+  ],
+  "array_spelling_check": {
+   "points": [
+    {
+     "ll_rel_diff": 0.0,
+     "grad_rw_z_max_rel": 0.0,
+     "grad_other_max_rel_so_far": 0.0
+    },
+    {
+     "ll_rel_diff": 0.0,
+     "grad_rw_z_max_rel": 0.0,
+     "grad_other_max_rel_so_far": 0.0
+    },
+    {
+     "ll_rel_diff": 0.0,
+     "grad_rw_z_max_rel": 0.0,
+     "grad_other_max_rel_so_far": 0.0
+    }
+   ],
+   "passed": true
+  },
+  "smooth_reference": null,
+  "data": "np.random.default_rng(9): gamma(20, mu/20) -> poisson, per group in order; expected = P9_linear cases_<g> at true_params, default solver"
+ },
+ "notes": []
+}
