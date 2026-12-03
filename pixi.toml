@@ -20,3 +20,49 @@ fmt-check = { cmd = "cargo fmt --all --check", description = "Check Rust formatt
 clippy = { cmd = "cargo clippy --workspace --all-targets -- -D warnings", description = "Lint Rust code" }
 quick = { depends-on = ["fmt-check", "clippy"], description = "Fast pre-commit checks" }
 toolchain = { cmd = "rustc -Vv && cargo -V && python -V", description = "Print toolchain versions" }
+
+# --- Parity reference pipeline ---------------------------------------------------------------
+# A separate environment: summer4 (pinned, D8) plus its JAX stack, used only to generate and check
+# the reference numbers in parity/refs. It leaves out the default feature (no Rust toolchain).
+# Run on the build laptop:  scripts/laptop.sh -e parity parity-ref
+[feature.parity.dependencies]
+python = "3.13.*"
+numpy = "*"
+pytest = "*"
+
+# The JAX pins mirror summer4's own `jax06` feature (pixi.toml of summer4 v0.3.0a6).
+[feature.parity.pypi-dependencies]
+summer4 = { git = "https://github.com/monash-emu/summer4", tag = "v0.3.0a6" }
+jax = ">=0.6,<0.7"
+jaxlib = ">=0.6,<0.7"
+diffrax = ">=0.7.2,<0.8"
+numpyro = ">=0.18.0,<0.19"
+equinox = "*"
+
+[feature.parity.activation.env]
+JAX_ENABLE_X64 = "1"
+JAX_PLATFORMS = "cpu"
+
+[feature.parity.tasks]
+parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all", description = "Regenerate every parity reference (solver and summer4 model exports)" }
+parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
+
+# --- Enzyme probe (lane F) ---------------------------------------------------------------------
+# An optional environment for the nightly-only Enzyme autodiff probe in experiments/enzyme-probe
+# (D4). conda-forge has no `rustup` package and no Enzyme-enabled rustc, so `enzyme-setup`
+# bootstraps a *private* rustup from static.rust-lang.org into .pixi/enzyme-rust/ (RUSTUP_HOME and
+# CARGO_HOME point there; the user's own rustup is never read or modified) and installs a pinned
+# nightly plus the `enzyme` component. The environment has no conda packages: it only provides the
+# task runner. Run on the build laptop:  scripts/laptop.sh -e enzyme enzyme-setup
+[feature.enzyme.tasks]
+enzyme-setup = { cmd = "bash experiments/enzyme-probe/scripts/setup.sh", description = "Idempotently install the pinned Enzyme nightly into .pixi/enzyme-rust" }
+enzyme-test = { cmd = "bash experiments/enzyme-probe/scripts/run.sh cargo run --release --bin probe", description = "Build (fat LTO) and run the Enzyme correctness probes" }
+enzyme-test-printperf = { cmd = "bash experiments/enzyme-probe/scripts/run.sh cargo run --release --bin probe", env = { RUSTFLAGS = "-Zautodiff=Enable,PrintPerf" }, description = "Same probes with Enzyme performance warnings printed (this nightly has no RuntimeActivity setting)" }
+enzyme-test-generic-direct = { cmd = "bash experiments/enzyme-probe/scripts/run.sh cargo run --release --bin probe --features generic-direct", description = "Probes plus #[autodiff_reverse] directly on a generic function" }
+enzyme-bench-build ={ cmd = "bash experiments/enzyme-probe/scripts/run.sh cargo build --release --bin bench", description = "Build the Enzyme benchmark binary (run under a normal build)" }
+enzyme-bench = { cmd = "bash experiments/enzyme-probe/scripts/run.sh bash scripts/bench.sh", description = "Run the prebuilt Enzyme benchmark (use LAPTOP_BENCH=1; build it first with enzyme-bench-build)" }
+enzyme-compile-time = { cmd = "bash experiments/enzyme-probe/scripts/run.sh bash scripts/compile_time.sh", description = "Time clean fat-LTO builds of the probe crate" }
+
+[environments]
+parity = { features = ["parity"], no-default-feature = true }
+enzyme = { features = ["enzyme"], no-default-feature = true }
