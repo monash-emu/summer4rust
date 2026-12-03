@@ -4,6 +4,8 @@
 //! formatted, so `to_string()` equals summer4's message.
 
 use summer4_expr::ExprError;
+
+use crate::init::InitError;
 use summer4_taxonomy::{PyExc, TaxonomyError};
 
 /// Every error of `summer4-model`. `to_string()` equals summer4's message where one exists.
@@ -146,8 +148,17 @@ pub enum ModelError {
     StateLen { expected: usize, got: usize },
     #[error("No initial population is set on this model; pass y0 explicitly (prepare_with_y0).")]
     NoInitialPopulation,
-    #[error("{node} cannot be lowered yet (card M4).")]
+    #[error("{node} cannot be lowered yet.")]
     NotLowered { node: &'static str },
+    // ---- epi and time lowering (card M4)
+    #[error(transparent)]
+    Init(#[from] InitError),
+    #[error("{what} selector {sel} matches no compartment on this map.")]
+    NoCompartmentMatch { what: &'static str, sel: String },
+    #[error("{what} must be a scalar, got {kind}.")]
+    NotScalar { what: String, kind: String },
+    #[error("MixingMatrix for {prop} is not reciprocal: max |K_ab N_a - K_ba N_b| = {max_diff}.")]
+    NotReciprocal { prop: String, max_diff: String },
 }
 
 impl ModelError {
@@ -157,6 +168,7 @@ impl ModelError {
         match self {
             Taxonomy(e) => e.py_exc(),
             Expr(e) => e.py_exc(),
+            Init(e) => e.py_exc(),
             UnknownFlow { .. }
             | UnknownFlowKnown { .. }
             | ChainUnknownTrait { .. }

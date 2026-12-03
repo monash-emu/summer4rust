@@ -200,18 +200,21 @@ impl FlowModel {
     /// (spec section 4). The flat parameter layout is the sorted set of parameter paths read by
     /// the flows' expressions, with shapes from `opts.param_shapes` (scalar by default).
     ///
-    /// Not lowered yet (card M4): force of infection, `Interp`, `TableInterp`, `Lookup`
-    /// (they fail with [`ModelError::NotLowered`]). An initial population (card M3) is not
-    /// lowered either: start from `CompiledModel::prepare_with_y0`.
+    /// An initial population, when set, is appended to the run tape (`InitY0`), so
+    /// `CompiledModel::prepare` needs no explicit `y0`; its parameters join the layout.
     pub fn compile(&self, opts: &CompileOptions) -> Result<CompiledModel> {
         let am = self.actualize(opts)?;
-        let paths = am
+        let mut paths: Vec<ParamPath> = am
             .flows
             .iter()
             .flat_map(|f| f.roots())
-            .flat_map(|r| r.param_paths());
+            .flat_map(|r| r.param_paths())
+            .collect();
+        if let Some(pop) = &self.init {
+            paths.extend(pop.param_paths());
+        }
         let params = ParamLayout::new(paths, &opts.param_shapes)?;
-        let lowered = lower_model(&am, &params)?;
+        let lowered = lower_model(&am, &params, self.init.as_ref())?;
         Ok(CompiledModel::new(
             am.pmap.clone(),
             params,

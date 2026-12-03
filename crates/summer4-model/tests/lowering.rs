@@ -6,216 +6,24 @@
 //!   pulse, a hard condition and an array parameter.
 //! * `run_vjp` against finite differences of `H(p)`, and the chain `run_vjp(rhs_vjp.p_bar)`
 //!   against finite differences of `sum(v . dy)` as a function of `p`.
+//! * Card M4: the same two checks on P2, P6 (both mixing matrices) and P7, which read a force of
+//!   infection (grouped sums, mixing matrix, `MatVec`), and on a Hermite-interpolated rate.
+//! * Card M3's wiring: `run_vjp` through the initial population (`prepare(p)`), against finite
+//!   differences.
 //! * Hand-computed `dy`, mass conservation and the alignment errors.
 mod common;
+#[path = "common/parity_models.rs"]
+mod parity_models;
 
+use common::grad::*;
 use common::models::*;
 use common::*;
-use summer4_expr::scalar::Dual64;
 use summer4_expr::{
-    ExtraParams, FlowReduce, NdArray, ParamPath, ParamValues, flow_ref, gaussian_pulse, hard,
-    param, reduce, reduce_by, time, where_,
+    FlowReduce, ParamPath, flow_ref, gaussian_pulse, hard, param, reduce, reduce_by, time, where_,
 };
-use summer4_model::{
-    CompileOptions, CompiledModel, EntryFlow, FlowModel, ModelError, TransitionFlow,
-};
-use summer4_solve::{OdeSystem, OdeVjp};
+use summer4_model::{CompileOptions, EntryFlow, FlowModel, ModelError, TransitionFlow};
+use summer4_solve::OdeSystem;
 use summer4_taxonomy::Property;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> f64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
-    }
-    fn vec(&mut self, n: usize, lo: f64, hi: f64) -> Vec<f64> {
-        (0..n).map(|_| lo + (hi - lo) * self.next()).collect()
-    }
-}
-
-fn values(pairs: &[(&str, f64)]) -> ParamValues {
-    pairs
-        .iter()
-        .map(|(k, v)| (ParamPath::from_name(k), NdArray::scalar(*v)))
-        .collect()
-}
-
-fn flat(cm: &CompiledModel, v: &ParamValues) -> Vec<f64> {
-    cm.params().flatten(v, ExtraParams::Error).unwrap()
-}
-
-/// One model under test: compiled, parameters, a random state.
-struct Case {
-    cm: CompiledModel,
-    p: Vec<f64>,
-    y: Vec<f64>,
-    t: f64,
-}
-
-fn case(model: &FlowModel, pairs: &[(&str, f64)], seed: u64) -> Case {
-    case_with(model, &CompileOptions::default(), pairs, seed)
-}
-
-fn case_with(model: &FlowModel, opts: &CompileOptions, pairs: &[(&str, f64)], seed: u64) -> Case {
-    let cm = model.compile(opts).unwrap();
-    let p = flat(&cm, &values(pairs));
-    let y = Rng(seed | 1).vec(cm.n_states(), 0.5, 2.0);
-    Case { cm, p, y, t: 3.7 }
-}
-
-/// `dy` at an explicit `H`, through the generic step interpreter.
-fn dy_at(cm: &CompiledModel, t: f64, y: &[f64], h: &[f64]) -> Vec<f64> {
-    let mut ws = cm.new_step_ws::<f64>();
-    let mut dy = vec![0.0; cm.n_states()];
-    cm.step_forward(&mut ws, t, y, h, &mut dy);
-    dy
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-/// `rhs_vjp` against the dual-number JVP and central finite differences.
-fn check_rhs_vjp(c: &Case, what: &str) {
-    let cm = &c.cm;
-    let prep = cm.prepare_with_y0(&c.p, &c.y).unwrap();
-    let (n, n_h) = (cm.n_states(), cm.n_h());
-    let mut rng = Rng(0x9E37_79B9);
-    let v = rng.vec(n, -1.0, 1.0);
-
-    let mut ws = prep.workspace();
-    let (mut y_bar, mut h_bar) = (vec![0.0; n], vec![0.0; n_h]);
-    prep.rhs_vjp(&mut ws, c.t, &c.y, &v, &mut y_bar, &mut h_bar);
-
-    // Accumulation: a second call adds the same again.
-    let (mut y2, mut h2) = (y_bar.clone(), h_bar.clone());
-    prep.rhs_vjp(&mut ws, c.t, &c.y, &v, &mut y2, &mut h2);
-    for i in 0..n {
-        assert!(
-            (y2[i] - 2.0 * y_bar[i]).abs() <= 1e-14 * (1.0 + y_bar[i].abs()),
-            "{what}: y_bar accumulates"
-        );
-    }
-    for j in 0..n_h {
-        assert!(
-            (h2[j] - 2.0 * h_bar[j]).abs() <= 1e-14 * (1.0 + h_bar[j].abs()),
-            "{what}: h_bar accumulates"
-        );
-    }
-
-    // Dot-product identity against the dual-number forward, in a few random directions.
-    for _ in 0..3 {
-        let (uy, uh) = (rng.vec(n, -1.0, 1.0), rng.vec(n_h, -1.0, 1.0));
-        let yd: Vec<Dual64> =
-            c.y.iter()
-                .zip(&uy)
-                .map(|(a, b)| Dual64::new(*a, *b))
-                .collect();
-        let hd: Vec<Dual64> = prep
-            .h()
-            .iter()
-            .zip(&uh)
-            .map(|(a, b)| Dual64::new(*a, *b))
-            .collect();
-        let mut wsd = cm.new_step_ws::<Dual64>();
-        let mut dyd = vec![Dual64::from_re(0.0); n];
-        cm.step_forward(&mut wsd, Dual64::from_re(c.t), &yd, &hd, &mut dyd);
-        // The dual primal equals the f64 primal.
-        let mut dy = vec![0.0; n];
-        prep.rhs(&mut ws, c.t, &c.y, &mut dy);
-        for i in 0..n {
-            assert_eq!(dyd[i].re.to_bits(), dy[i].to_bits(), "{what}: dual primal");
-        }
-        let lhs: f64 = (0..n).map(|i| v[i] * dyd[i].eps).sum();
-        let rhs = dot(&uy, &y_bar) + dot(&uh, &h_bar);
-        let scale: f64 = (0..n).map(|i| (v[i] * dyd[i].eps).abs()).sum::<f64>() + 1e-300;
-        assert!(
-            (lhs - rhs).abs() <= 1e-12 * scale,
-            "{what}: dot test <Ju,v> = {lhs}, <u,J^T v> = {rhs}"
-        );
-    }
-
-    // Central finite differences of L = v . dy in every y_i and H_j.
-    let loss = |y: &[f64], h: &[f64]| dot(&v, &dy_at(cm, c.t, y, h));
-    let fd = |x0: f64| 1e-6 * x0.abs().max(1.0);
-    for i in 0..n {
-        let (mut yp, mut ym) = (c.y.clone(), c.y.clone());
-        let d = fd(c.y[i]);
-        yp[i] += d;
-        ym[i] -= d;
-        let g = (loss(&yp, prep.h()) - loss(&ym, prep.h())) / (2.0 * d);
-        assert!(
-            (g - y_bar[i]).abs() <= 1e-6 * (1.0 + g.abs()),
-            "{what}: FD y[{i}]: {g} vs {}",
-            y_bar[i]
-        );
-    }
-    for j in 0..n_h {
-        let (mut hp, mut hm) = (prep.h().to_vec(), prep.h().to_vec());
-        let d = fd(prep.h()[j]);
-        hp[j] += d;
-        hm[j] -= d;
-        let g = (loss(&c.y, &hp) - loss(&c.y, &hm)) / (2.0 * d);
-        assert!(
-            (g - h_bar[j]).abs() <= 1e-6 * (1.0 + g.abs()),
-            "{what}: FD H[{j}]: {g} vs {}",
-            h_bar[j]
-        );
-    }
-}
-
-/// `run_vjp` against finite differences of `H(p)`, then the chain `p_bar = run_vjp(h_bar)`
-/// against finite differences of `v . dy` as a function of `p`.
-fn check_run_vjp(c: &Case, what: &str) {
-    let cm = &c.cm;
-    let prep = cm.prepare_with_y0(&c.p, &c.y).unwrap();
-    let (n, n_h) = (cm.n_states(), cm.n_h());
-    let mut rng = Rng(0xC0FF_EE11);
-    let fd = |x0: f64| 1e-6 * x0.abs().max(1.0);
-
-    // L(p) = w . H(p).
-    let w = rng.vec(n_h, -1.0, 1.0);
-    let g = prep.run_vjp(&w, &[]);
-    assert_eq!(g.len(), c.p.len());
-    let l = |p: &[f64]| dot(&w, cm.prepare_with_y0(p, &c.y).unwrap().h());
-    for i in 0..c.p.len() {
-        let (mut pp, mut pm) = (c.p.clone(), c.p.clone());
-        let d = fd(c.p[i]);
-        pp[i] += d;
-        pm[i] -= d;
-        let want = (l(&pp) - l(&pm)) / (2.0 * d);
-        assert!(
-            (want - g[i]).abs() <= 1e-6 * (1.0 + want.abs()),
-            "{what}: run_vjp p[{i}]: FD {want} vs {}",
-            g[i]
-        );
-    }
-
-    // The chain: G(p) = v . dy(t, y; H(p)).
-    let v = rng.vec(n, -1.0, 1.0);
-    let mut ws = prep.workspace();
-    let (mut y_bar, mut h_bar) = (vec![0.0; n], vec![0.0; n_h]);
-    prep.rhs_vjp(&mut ws, c.t, &c.y, &v, &mut y_bar, &mut h_bar);
-    let g = prep.run_vjp(&h_bar, &[]);
-    let gl = |p: &[f64]| {
-        let pr = cm.prepare_with_y0(p, &c.y).unwrap();
-        dot(&v, &dy_at(cm, c.t, &c.y, pr.h()))
-    };
-    for i in 0..c.p.len() {
-        let (mut pp, mut pm) = (c.p.clone(), c.p.clone());
-        let d = fd(c.p[i]);
-        pp[i] += d;
-        pm[i] -= d;
-        let want = (gl(&pp) - gl(&pm)) / (2.0 * d);
-        assert!(
-            (want - g[i]).abs() <= 1e-6 * (1.0 + want.abs()),
-            "{what}: chain p[{i}]: FD {want} vs {}",
-            g[i]
-        );
-    }
-}
 
 fn p3_case() -> Case {
     case(
@@ -499,4 +307,141 @@ fn hoisting_is_the_frontier_of_run_stage_values() {
             "H = {h:?} lacks {want}"
         );
     }
+}
+
+// ---- card M4: force of infection
+
+fn p2_case() -> Case {
+    case(
+        &parity_models::p2(),
+        &[("contact_rate", 0.5), ("recovery_rate", 0.2)],
+        21,
+    )
+}
+
+fn p6_case(matrix: Vec<f64>) -> Case {
+    case(
+        &parity_models::mixing_model(matrix),
+        &[("contact_rate", 0.6)],
+        23,
+    )
+}
+
+fn p7_case() -> Case {
+    case(&parity_models::p7(), &[("contact_rate", 0.5)], 25)
+}
+
+const ASSORTATIVE: [f64; 9] = [0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8];
+
+#[test]
+fn rhs_vjp_p2() {
+    check_rhs_vjp(&p2_case(), "P2");
+}
+
+#[test]
+fn rhs_vjp_p6() {
+    check_rhs_vjp(&p6_case(vec![1.0; 9]), "P6 proportionate");
+    check_rhs_vjp(&p6_case(ASSORTATIVE.to_vec()), "P6 assortative");
+}
+
+#[test]
+fn rhs_vjp_p7() {
+    check_rhs_vjp(&p7_case(), "P7");
+}
+
+#[test]
+fn run_vjp_p2() {
+    check_run_vjp(&p2_case(), "P2");
+}
+
+#[test]
+fn run_vjp_p6() {
+    check_run_vjp(&p6_case(vec![1.0; 9]), "P6 proportionate");
+    check_run_vjp(&p6_case(ASSORTATIVE.to_vec()), "P6 assortative");
+}
+
+#[test]
+fn run_vjp_p7() {
+    check_run_vjp(&p7_case(), "P7");
+}
+
+// ---- card M3 wiring: y0 on the run tape
+
+/// SIR with `S = pop - seed`, `I = seed` and a force of infection: `y0` and `H` depend on `p`.
+fn param_init_model() -> FlowModel {
+    let state = prop("state", &["S", "I", "R"]);
+    let pm = summer4_taxonomy::PropertyMap::from_property(&state);
+    let mut m = FlowModel::new(pm);
+    let f = summer4_expr::ForceOfInfection::new(
+        "infection",
+        sel(&state, "I"),
+        summer4_expr::FoiKind::Frequency,
+        param("contact_rate").node().clone(),
+    );
+    m.add_flow(TransitionFlow::new(
+        "infection",
+        sel(&state, "S"),
+        sel(&state, "I"),
+        summer4_expr::foi(f).unwrap(),
+    ))
+    .unwrap();
+    m.add_flow(TransitionFlow::new(
+        "recovery",
+        sel(&state, "I"),
+        sel(&state, "R"),
+        param("gamma"),
+    ))
+    .unwrap();
+    m.set_initial_population(summer4_model::InitialPopulation::new([
+        (sel(&state, "S"), param("pop") - param("seed")),
+        (sel(&state, "I"), param("seed")),
+    ]));
+    m
+}
+
+#[test]
+fn prepare_uses_the_run_tape_y0_and_run_vjp_seeds_it() {
+    let m = param_init_model();
+    let cm = m.compile(&CompileOptions::default()).unwrap();
+    // Layout order: contact_rate, gamma, pop, seed.
+    let p = flat(
+        &cm,
+        &values(&[
+            ("contact_rate", 0.5),
+            ("gamma", 0.2),
+            ("pop", 1000.0),
+            ("seed", 10.0),
+        ]),
+    );
+    let prep = cm.prepare(&p).unwrap();
+    assert_eq!(prep.y0(), &[990.0, 10.0, 0.0]);
+    assert!(cm.run_layout().y0.is_some());
+
+    let (n, n_h) = (cm.n_states(), cm.n_h());
+    let mut rng = Rng(77);
+    let (w, u) = (rng.vec(n, -1.0, 1.0), rng.vec(n_h, -1.0, 1.0));
+    let g = prep.run_vjp(&u, &w);
+    let l = |p: &[f64]| {
+        let pr = cm.prepare(p).unwrap();
+        dot(&w, pr.y0()) + dot(&u, pr.h())
+    };
+    for i in 0..p.len() {
+        let (mut a, mut b) = (p.clone(), p.clone());
+        let d = 1e-6 * p[i].abs().max(1.0);
+        a[i] += d;
+        b[i] -= d;
+        let fd = (l(&a) - l(&b)) / (2.0 * d);
+        assert!(
+            (fd - g[i]).abs() <= 1e-6 * (1.0 + fd.abs()),
+            "p[{i}]: FD {fd} vs run_vjp {}",
+            g[i]
+        );
+    }
+    // d(w . y0)/d pop = w_S, d/d seed = w_I - w_S: nonzero through the run tape.
+    let g_y0 = prep.run_vjp(&vec![0.0; n_h], &w);
+    assert!((g_y0[2] - w[0]).abs() < 1e-12 && (g_y0[3] - (w[1] - w[0])).abs() < 1e-12);
+
+    // With the caller's y0 the cotangent of y0 is the caller's business.
+    let ex = cm.prepare_with_y0(&p, &[1.0, 2.0, 3.0]).unwrap();
+    assert_eq!(ex.run_vjp(&vec![0.0; n_h], &w), vec![0.0; p.len()]);
 }

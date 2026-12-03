@@ -15,8 +15,9 @@
 //! Every instruction is interned (CSE, spec section 4.5) by `(opcode, operand slots, immediates,
 //! pool ids)`; pools are interned by content so equal data gets equal ids.
 //!
-//! Not lowered here (card M4): `Foi`, `Interp`, `TableInterp`, `Lookup`. They return
-//! [`ModelError::NotLowered`].
+//! Force of infection, `Interp`, `TableInterp` and `Lookup` are lowered by the child module
+//! `lower_epi` (card M4). When the model has an initial population, `InitY0` is appended to the
+//! run tape (card M3) and [`RunLayout::y0`] names its output.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -35,9 +36,17 @@ use summer4_taxonomy::{Kleene, PropRef, str_repr};
 use crate::adjust::Adjustment;
 use crate::error::ModelError;
 use crate::flow::{FlowEdges, FlowKind};
+use crate::init::InitialPopulation;
 use crate::model::ActualizedModel;
 use crate::split::DynamicSplit;
-use crate::tape::{CmpOp, CodeId, IdxId, InputKind, Instr, MaskId, Slot, Tape, TapeBuilder};
+use crate::tape::{
+    CmpOp, CodeId, IdxId, InputKind, Instr, MaskId, Slot, TableId, Tape, TapeBuilder,
+};
+
+#[path = "lower_epi.rs"]
+mod lower_epi;
+
+pub use lower_epi::MixingCheck;
 
 type Result<T> = std::result::Result<T, ModelError>;
 
@@ -50,6 +59,7 @@ pub(crate) struct Em {
     idx: HashMap<Box<[u32]>, IdxId>,
     codes: HashMap<Box<[i32]>, CodeId>,
     masks: HashMap<Box<[bool]>, MaskId>,
+    tables: HashMap<Vec<u64>, TableId>,
 }
 
 fn key_slot(key: &mut Vec<u64>, s: Slot) {
@@ -65,7 +75,19 @@ impl Em {
             idx: HashMap::new(),
             codes: HashMap::new(),
             masks: HashMap::new(),
+            tables: HashMap::new(),
         }
+    }
+
+    /// A constant table in the pools, interned by bit pattern.
+    pub(crate) fn table_pool(&mut self, v: &[f64]) -> TableId {
+        let key: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+        if let Some(id) = self.tables.get(&key) {
+            return *id;
+        }
+        let id = self.tb.table(v.to_vec());
+        self.tables.insert(key, id);
+        id
     }
 
     pub(crate) fn idx_pool(&mut self, v: &[u32]) -> IdxId {
@@ -413,10 +435,8 @@ pub struct RunLayout {
     pub p: Slot,
     /// Run-workspace slot of each `H` entry, in `H` order.
     pub h_slots: Vec<Slot>,
-    /// Initial state output, once an initial population is lowered onto the run tape.
-    ///
-    /// **Card M3 hook:** `None` until M3's follow-up appends `InitY0` to the run tape and sets
-    /// this to the slot holding `y0`. [`crate::Prepared`] then reads `y0` from here.
+    /// Initial state output: the slot holding `y0` when the model has an initial population
+    /// (the run tape ends in `InitY0`), else `None`. [`crate::Prepared`] reads `y0` from here.
     pub y0: Option<Slot>,
 }
 
@@ -435,6 +455,8 @@ pub struct StepLayout {
     pub mass: Vec<Slot>,
     /// Captured grouped values: name to (kind, slot), in capture-metadata order.
     pub captures: IndexMap<Arc<str>, (Kind, Slot)>,
+    /// Mixing matrices with `check_reciprocal` (checked host-side, break N10).
+    pub mixing_checks: Vec<MixingCheck>,
 }
 
 /// The result of lowering.
@@ -446,10 +468,14 @@ pub(crate) struct Lowered {
 }
 
 /// Lower an actualized model. `params` is the flat parameter layout of its expressions.
-pub(crate) fn lower_model(am: &ActualizedModel, params: &ParamLayout) -> Result<Lowered> {
-    let first = Lowerer::new(am, params, None).walk()?;
+pub(crate) fn lower_model(
+    am: &ActualizedModel,
+    params: &ParamLayout,
+    init: Option<&InitialPopulation>,
+) -> Result<Lowered> {
+    let first = Lowerer::new(am, params, init, None).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
-    let second = Lowerer::new(am, params, Some(n_h)).walk()?;
+    let second = Lowerer::new(am, params, init, Some(n_h)).walk()?;
     debug_assert_eq!(first.h_slots, second.h_slots);
     Ok(second.into_lowered())
 }
@@ -471,9 +497,12 @@ struct Lowerer<'a> {
     memo: HashMap<*const Node, Val>,
     kind_memo: KindMemo,
     captures: IndexMap<Arc<str>, (Kind, Slot)>,
+    mixing_checks: Vec<MixingCheck>,
+    init: Option<&'a InitialPopulation>,
     // filled by `walk`
     dy: Slot,
     mass: Vec<Slot>,
+    y0: Option<Slot>,
 }
 
 struct Walked<'a> {
@@ -502,11 +531,12 @@ impl<'a> Walked<'a> {
             dy: l.dy,
             mass: l.mass,
             captures,
+            mixing_checks: l.mixing_checks,
         };
         let run_layout = RunLayout {
             p: l.p_slot,
             h_slots: self.h_slots,
-            y0: None,
+            y0: l.y0,
         };
         Lowered {
             run: l.run.tb.finish(),
@@ -535,7 +565,12 @@ fn cond_op(op: CondCmp) -> CmpOp {
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(am: &'a ActualizedModel, params: &'a ParamLayout, h_total: Option<usize>) -> Self {
+    fn new(
+        am: &'a ActualizedModel,
+        params: &'a ParamLayout,
+        init: Option<&'a InitialPopulation>,
+        h_total: Option<usize>,
+    ) -> Self {
         let mut run = Em::new();
         let mut step = Em::new();
         let p_slot = run.tb.input(InputKind::Params, params.len());
@@ -557,8 +592,11 @@ impl<'a> Lowerer<'a> {
             memo: HashMap::new(),
             kind_memo: KindMemo::new(),
             captures: IndexMap::new(),
+            mixing_checks: Vec::new(),
+            init,
             dy: Slot { off: 0, len: 0 },
             mass: Vec::new(),
+            y0: None,
         }
     }
 
@@ -840,14 +878,42 @@ impl<'a> Lowerer<'a> {
                 let out = self.em(stage).where_(cs, as_, bs);
                 Val::at(stage, out, kind)
             }
-            Node::Foi(_) => return Err(ModelError::NotLowered { node: "Foi" }),
-            Node::Interp { .. } => return Err(ModelError::NotLowered { node: "Interp" }),
-            Node::TableInterp { .. } => {
-                return Err(ModelError::NotLowered {
-                    node: "TableInterp",
-                });
-            }
-            Node::Lookup { .. } => return Err(ModelError::NotLowered { node: "Lookup" }),
+            Node::Foi(f) => self.lower_foi(f, kind)?,
+            Node::Interp {
+                kind: ik,
+                breakpoints,
+                values,
+                arg,
+                sharpness,
+            } => self.lower_interp(*ik, breakpoints, values, arg, *sharpness, kind)?,
+            Node::TableInterp {
+                kind: ik,
+                times,
+                values,
+                arg,
+                sharpness,
+                ..
+            } => self.lower_table_interp(*ik, times, values, arg, *sharpness, kind)?,
+            Node::Lookup {
+                table,
+                index,
+                clamp,
+            } => self.lower_lookup(table, index, *clamp, kind)?,
+            Node::Stack(parts) => self.lower_stack(parts, kind)?,
+            Node::KnotDerivs {
+                rule,
+                order,
+                breakpoints,
+                values,
+            } => self.lower_knot_derivs(rule, *order, breakpoints, values, kind)?,
+            Node::HermiteInterp {
+                order,
+                arg,
+                breakpoints,
+                values,
+                derivs,
+                ..
+            } => self.lower_hermite(*order, arg, breakpoints, values, derivs, kind)?,
             Node::Saved(_) | Node::OutputRef(_) | Node::PostOp { .. } => {
                 return Err(ExprError::PostKind { node: "post node" }.into());
             }
@@ -1070,8 +1136,10 @@ impl<'a> Lowerer<'a> {
             let mass = self.step.flow_mass(rate, src, y, weight, e);
             self.mass.push(mass);
         }
-        // M3 HOOK (card M3 follow-up): append `InitY0` to the run tape here and set
-        // `RunLayout::y0`. M2 leaves the initial state to the caller (`prepare_with_y0`).
+        // Card M3: the initial population ends the run tape.
+        if let Some(pop) = self.init {
+            self.y0 = Some(self.lower_init(pop)?);
+        }
 
         // dy: zero, then every flow's scatter-adds in topological order.
         let dy = self.step.zero(am.pmap.size());

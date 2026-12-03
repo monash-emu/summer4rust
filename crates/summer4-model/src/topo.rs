@@ -98,6 +98,9 @@ pub struct CaptureInfo {
 pub fn infer_over(node: &Node, pmap: &PropertyMap) -> Result<Option<Property>> {
     Ok(match node {
         Node::TableInterp { over, .. } => Some(over.clone()),
+        Node::HermiteInterp {
+            over: Some(over), ..
+        } => Some(over.clone()),
         Node::Reduce { group_by: None, .. } => None,
         Node::Reduce {
             group_by: Some(name),

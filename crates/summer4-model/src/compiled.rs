@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use summer4_expr::node::py_float_repr;
 use summer4_expr::{Kind, ParamLayout, Scalar};
+use summer4_solve::OdeSystem;
 use summer4_taxonomy::{EdgeMap, PropertyMap, str_repr};
 
 use crate::error::ModelError;
@@ -144,11 +146,11 @@ impl CompiledModel {
         Some(self.step_layout.mass[i])
     }
 
-    /// Run the run tape on `p` (prepared state for the solver). `y0` must come from the caller
-    /// until an initial population is lowered (card M3's follow-up): use
-    /// [`CompiledModel::prepare_with_y0`].
+    /// Run the run tape on `p` (prepared state for the solver); `y0` is the initial population
+    /// evaluated at `p`, and [`Prepared::run_vjp`] propagates its cotangent to `p`.
     ///
-    /// Fails with [`ModelError::NoInitialPopulation`] when the model has none.
+    /// Fails with [`ModelError::NoInitialPopulation`] when the model has none: use
+    /// [`CompiledModel::prepare_with_y0`] then.
     pub fn prepare(&self, p: &[f64]) -> Result<Prepared<'_>> {
         Prepared::new(self, p, None)
     }
@@ -160,7 +162,8 @@ impl CompiledModel {
     }
 
     /// The run tape in any number type (`f64` or duals): `p` in, `H` out. `y0` is written only
-    /// when the run tape computes one (never, before card M3's follow-up). Allocates a workspace.
+    /// when the run tape computes one (the model has an initial population). Allocates a
+    /// workspace.
     pub fn run_forward<S: Scalar>(&self, p: &[S], h: &mut [S], y0: &mut [S]) {
         let mut ws = self.run.new_ws::<S>();
         for (i, v) in p.iter().enumerate() {
@@ -179,6 +182,48 @@ impl CompiledModel {
                 y0[i] = ws[s.at(i)];
             }
         }
+    }
+
+    /// Check the reciprocity of every mixing matrix declared with `check_reciprocal`, at
+    /// parameters `p`, time `t` and state `y` (break N10: summer4 raises inside the solve; here
+    /// it is a host-side check, `mixing.py:117-160`).
+    ///
+    /// For each such matrix `K` and per-group denominator `N`, the maximum of
+    /// `|K_ab N_a - K_ba N_b|` must not exceed `1e-6`; otherwise
+    /// [`ModelError::NotReciprocal`] carries summer4's message. `t` is a parameter because a
+    /// matrix taken from a `Lookup` of a table depends on time (deviation from the spec's
+    /// `check_reciprocity(p, y)`).
+    pub fn check_reciprocity(&self, p: &[f64], t: f64, y: &[f64]) -> Result<()> {
+        if self.step_layout.mixing_checks.is_empty() {
+            return Ok(());
+        }
+        let prep = self.prepare_with_y0(p, y)?;
+        let mut ws = prep.workspace();
+        let mut dy = vec![0.0; self.n_states()];
+        prep.rhs(&mut ws, t, y, &mut dy);
+        for c in &self.step_layout.mixing_checks {
+            let k = c.population.n();
+            let (m, n) = (&ws.vals[c.matrix.range()], &ws.vals[c.population.range()]);
+            let mut max_diff: f64 = 0.0;
+            for a in 0..k {
+                for b in 0..k {
+                    let d = (m[a * k + b] * n[a] - m[b * k + a] * n[b]).abs();
+                    // `jnp.max` propagates NaN, and `nan > tol` is false: a NaN residual passes.
+                    max_diff = if d.is_nan() || max_diff.is_nan() {
+                        f64::NAN
+                    } else {
+                        max_diff.max(d)
+                    };
+                }
+            }
+            if max_diff > 1e-6 {
+                return Err(ModelError::NotReciprocal {
+                    prop: str_repr(&c.prop),
+                    max_diff: py_float_repr(max_diff),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// A step workspace in any number type: constants filled, everything else zero.

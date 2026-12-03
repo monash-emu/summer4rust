@@ -19,6 +19,8 @@ pub struct Prepared<'m> {
     p: Vec<f64>,
     h: Vec<f64>,
     y0: Vec<f64>,
+    /// `y0` came from the caller: its cotangent is the caller's business.
+    y0_explicit: bool,
     run_ws: Vec<f64>,
 }
 
@@ -61,6 +63,7 @@ impl<'m> Prepared<'m> {
         for s in &rl.h_slots {
             h.extend_from_slice(&run_ws[s.range()]);
         }
+        let y0_explicit = y0.is_some();
         let y0 = match y0 {
             Some(y) => y.to_vec(),
             None => run_ws[rl.y0.expect("checked above").range()].to_vec(),
@@ -70,6 +73,7 @@ impl<'m> Prepared<'m> {
             p: p.to_vec(),
             h,
             y0,
+            y0_explicit,
             run_ws,
         })
     }
@@ -106,8 +110,9 @@ impl<'m> Prepared<'m> {
     /// Back-propagate cotangents of `H` and `y0` through the run tape to the flat parameters:
     /// `p_bar = (dH/dp)^T h_bar (+ (dy0/dp)^T y0_bar)`.
     ///
-    /// With a `y0` supplied by the caller (`prepare_with_y0`, the only mode until card M3's
-    /// follow-up) `y0_bar` is ignored: the caller owns that cotangent.
+    /// With a `y0` supplied by the caller (`prepare_with_y0`) `y0_bar` is ignored: the caller
+    /// owns that cotangent. With the model's own initial population (`prepare`), `y0_bar` seeds
+    /// the adjoint of the `y0` slot.
     pub fn run_vjp(&self, h_bar: &[f64], y0_bar: &[f64]) -> Vec<f64> {
         let rl = self.model.run_layout();
         assert_eq!(h_bar.len(), self.h.len(), "h_bar has the wrong length");
@@ -119,7 +124,7 @@ impl<'m> Prepared<'m> {
             }
             o += s.n();
         }
-        if let Some(s) = rl.y0 {
+        if let (Some(s), false) = (rl.y0, self.y0_explicit) {
             assert_eq!(y0_bar.len(), s.n(), "y0_bar has the wrong length");
             for i in 0..s.n() {
                 adj[s.at(i)] += y0_bar[i];

@@ -1,5 +1,5 @@
 //! Flow declarations, builder, actualization, the tape interpreters, lowering and the compiled
-//! model of summer4rust (cards M1, T1 and M2). Semantics follow summer4 v0.3.0a6; see
+//! model of summer4rust (cards M1, T1, M2, M3 and M4). Semantics follow summer4 v0.3.0a6; see
 //! `docs/specs/expr-model-tape.md`.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -31,7 +31,7 @@ pub use join::{
     ChainRate, EdgeArrays, Pairing, TraitChain, TraitMatrix, check_strict_pairing, identity_join,
     join_with_pairing,
 };
-pub use lower::{RunLayout, StepLayout};
+pub use lower::{MixingCheck, RunLayout, StepLayout};
 pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel};
 pub use prepared::{Prepared, StepWs};
 pub use split::{DynamicSplit, Proportions, SplitSpec, SplitValue};
