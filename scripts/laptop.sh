@@ -32,7 +32,7 @@ fi
 
 rsync -az --delete \
   --exclude '/target/' --exclude 'target.noindex/' --exclude '/.pixi/' \
-  --exclude '__pycache__/' --exclude '*.so' --exclude '/.git/' \
+  --exclude '__pycache__/' --exclude '*.so' --exclude '/.git/' --exclude '/.claude/' \
   "$root/" "$host:$dir/"
 
 quoted="$(printf '%q ' "$@")"
