@@ -179,6 +179,38 @@
    },
    "output_set": {
     "new_infections": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='infection', where=None, group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=(..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 94,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "new_infections": {
+      "max_abs": [
+       0.0007041140156616166
+      ],
+      "max_rel": [
+       3.061136884350982e-06
+      ],
+      "env_ratio": [
+       3.0610615520010156
+      ]
+     }
+    },
+    "outputs": {
+     "new_infections": {
+      "max_abs": [
+       0.0007041140156616166
+      ],
+      "max_rel": [
+       3.061136884350982e-06
+      ]
+     }
+    }
    }
   }
  ],
@@ -214,7 +246,8 @@
   "keys": {
    "theta": "L5.theta (points x sites)",
    "log_likelihood": "L5.log_likelihood (points)",
-   "grad": "L5.grad (points x sites): jax.grad of BayesianModel.log_likelihood w.r.t. the draws"
+   "grad": "L5.grad (points x sites): jax.grad of BayesianModel.log_likelihood w.r.t. the draws",
+   "truth": "TRUTH.L5.{log_likelihood,grad}: the same at the same points with run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14; TRUTH.L5.err_* are the absolute differences from the default-tolerance values"
   }
  },
  "notes": []

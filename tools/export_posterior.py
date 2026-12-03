@@ -14,6 +14,19 @@ default max tree depth, seed 0 (about 2 minutes). Writes ``parity/refs/posterior
 * ``divergences`` (total) and ``divergences_per_chain``, ``num_draws`` (chains x samples),
   ``wall_time_s`` (sampling and warmup, compile included, one run).
 
+Decision 0005, item 5 (the inference check): the same run also writes
+``parity/refs/posterior/P7_draws.npz``, the draws thinned to at most 1,000 (every ``k``-th draw of
+each chain, ``k = ceil(draws / 250)`` for 4 chains x 1000), with, at each draw:
+
+* ``contact_rate`` (draws,), ``chain`` (int), ``draw`` (index in the full chain);
+* ``logp_prior`` = sum of the prior ``log_prob`` terms (here ``Uniform(0.1, 1.5)``: constant
+  ``-log 1.4``), ``logp_lik`` = ``BayesianModel.log_likelihood(draws, strict=True)`` (the
+  ``numpyro.factor("likelihood", ...)`` term, default solver), and
+  ``logp_jax = logp_prior + logp_lik``: the unnormalised log joint of ``bm.numpyro_model()`` in
+  the constrained space (numpyro ``log_density`` with no transform Jacobian), checked equal to
+  ``numpyro.infer.util.log_density`` to 1e-9.
+* ``logp_lik_truth``: the same likelihood with a tight Dopri8 solve (rtol 1e-12, atol 1e-14, stepping onto every integer day).
+
 Usage: ``pixi run -e parity python tools/export_posterior.py [--chains N ...]``
 """
 
@@ -26,6 +39,7 @@ import time
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 jax.config.update("jax_enable_x64", True)
@@ -40,9 +54,58 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import export_summer4 as es  # noqa: E402
 
 OUT = REPO_ROOT / "parity" / "refs" / "posterior" / "P7.json"
+DRAWS_OUT = REPO_ROOT / "parity" / "refs" / "posterior" / "P7_draws.npz"
 
 
-def run(chains: int, warmup: int, draws: int, max_tree_depth: int, seed: int) -> dict:
+def thinned_draws(case, by_chain: dict, max_draws: int = 1000) -> dict:
+    """Thin each chain by a constant stride and score every kept draw (see module docstring)."""
+    import math
+
+    from numpyro.infer.util import log_density
+
+    bm = case.bm
+    names = list(bm.prior_names())
+    n_chain, n_draw = np.asarray(by_chain[names[0]]).shape[:2]
+    stride = max(1, math.ceil(n_chain * n_draw / max_draws))
+    idx = np.arange(0, n_draw, stride)
+    cols = {n: np.asarray(by_chain[n], dtype=np.float64)[:, idx].reshape(-1) for n in names}
+    chain = np.repeat(np.arange(n_chain), len(idx)).astype(np.int32)
+    draw = np.tile(idx, n_chain).astype(np.int32)
+    priors = dict(zip(names, bm.site_priors(), strict=True))
+
+    def prior_lp(d):
+        return sum(priors[n].to_numpyro().log_prob(d[n]) for n in names)
+
+    lik = jax.jit(jax.vmap(lambda d: bm.log_likelihood(d, strict=True)))
+    lik_t = jax.jit(jax.vmap(lambda d: case.bm_truth.log_likelihood(d, strict=True)))
+    prior = jax.jit(jax.vmap(prior_lp))
+    jd = {n: jnp.asarray(v) for n, v in cols.items()}
+    lp_prior, lp_lik, lp_truth = (np.asarray(f(jd), dtype=np.float64) for f in (prior, lik, lik_t))
+    joint = np.asarray(
+        [
+            float(log_density(bm.numpyro_model(), (), {}, {n: jnp.asarray(cols[n][i]) for n in names})[0])
+            for i in range(len(chain))
+        ]
+    )
+    logp = lp_prior + lp_lik
+    if not np.allclose(logp, joint, rtol=0, atol=1e-9 * max(1.0, np.abs(joint).max())):
+        raise RuntimeError("prior + likelihood differs from numpyro log_density")
+    out = {n: v for n, v in cols.items()}
+    out.update(
+        chain=chain, draw=draw, logp_prior=lp_prior, logp_lik=lp_lik, logp_jax=logp,
+        logp_lik_truth=lp_truth, stride=np.asarray(stride),
+        definition=np.asarray(
+            "logp_jax = logp_prior + logp_lik: numpyro's unnormalised log joint of "
+            "bm.numpyro_model() at the constrained draw (no transform Jacobian); logp_prior sums "
+            "the prior log_prob terms, logp_lik is BayesianModel.log_likelihood(strict=True) "
+            "with summer4's default solver; logp_lik_truth uses Dopri8 at rtol 1e-12 / atol 1e-14"
+        ),
+    )
+    return out
+
+
+def run(chains: int, warmup: int, draws: int, max_tree_depth: int, seed: int,
+        draws_out: Path | None = None) -> dict:
     case = es.build_p7()
     bm = case.bm
     kernel = NUTS(bm.numpyro_model(), max_tree_depth=max_tree_depth)
@@ -60,6 +123,11 @@ def run(chains: int, warmup: int, draws: int, max_tree_depth: int, seed: int) ->
 
     by_chain = mcmc.get_samples(group_by_chain=True)
     div = np.asarray(mcmc.get_extra_fields(group_by_chain=True)["diverging"])
+    if draws_out is not None:
+        td = thinned_draws(case, by_chain)
+        draws_out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(draws_out, **td)
+        print(f"draws: {len(td['chain'])} thinned draws -> {draws_out.name}")
     sites = {}
     for name in bm.prior_names():
         x = np.asarray(by_chain[name], dtype=np.float64)  # (chains, draws)
@@ -108,9 +176,10 @@ def main() -> int:
     ap.add_argument("--max-tree-depth", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--draws-out", type=Path, default=DRAWS_OUT)
     a = ap.parse_args()
     numpyro.set_host_device_count(1)
-    ref = run(a.chains, a.warmup, a.draws, a.max_tree_depth, a.seed)
+    ref = run(a.chains, a.warmup, a.draws, a.max_tree_depth, a.seed, a.draws_out)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(ref, indent=1) + "\n", encoding="utf-8")
     for n, s in ref["sites"].items():

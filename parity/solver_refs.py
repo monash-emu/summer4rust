@@ -147,6 +147,86 @@ def _as_inputs(cfg):
     return y0, params
 
 
+# --- high-accuracy truth (decision 0005) ---------------------------------------------------------
+
+TRUTH_RTOL = 1e-12
+TRUTH_ATOL = 1e-14
+TRUTH_MAX_STEPS = 200_000
+# Relative error is |err| / max(|truth|, REL_FLOOR * max_t |truth|), per state, so a state that
+# passes through zero does not make the figure meaningless.
+REL_FLOOR = 1e-6
+
+
+def closed_form(kind, params, y0, ts):
+    """Exact solution on ``ts`` for the systems that have one (float64, ulp-accurate); else None."""
+    ts = np.asarray(ts, dtype=np.float64)
+    if kind == "exp_decay":
+        return (y0[0] * np.exp(-params["k"] * ts))[:, None]
+    if kind == "logistic":
+        r, k_cap = params["r"], params["K"]
+        return (k_cap / (1.0 + (k_cap / y0[0] - 1.0) * np.exp(-r * ts)))[:, None]
+    return None
+
+
+def diffrax_truth(cfg, y0, params, ts):
+    """Dopri8 + PID(1e-12, 1e-14) stepping exactly onto the case's save times (x64)."""
+    rhs, sysd = _system(cfg)
+    sol = diffrax.diffeqsolve(
+        diffrax.ODETerm(rhs),
+        diffrax.Dopri8(),
+        t0=sysd["t0"],
+        t1=sysd["t1"],
+        dt0=cfg["dt0"],
+        y0=y0,
+        args=params,
+        saveat=diffrax.SaveAt(ts=jnp.asarray(ts)),
+        # diffrax's Dopri8 saves between steps with a cubic Hermite interpolant (~1e-10 error), so
+        # the controller is made to step exactly onto every save time instead.
+        stepsize_controller=diffrax.PIDController(
+            rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(ts[1:-1])
+        ),
+        max_steps=TRUTH_MAX_STEPS,
+        throw=True,
+    )
+    return np.asarray(sol.ys), int(sol.stats["num_accepted_steps"])
+
+
+def error_stats(ys, truth, rtol, atol):
+    """Per-state max abs error, max relative error and (adaptive runs) max error / envelope."""
+    ys, truth = np.asarray(ys), np.asarray(truth)
+    err = np.abs(ys - truth)
+    scale = np.max(np.abs(truth), axis=0)
+    rel = err / np.maximum(np.abs(truth), REL_FLOOR * scale[None, :] + 1e-300)
+    out = {"max_abs": err.max(axis=0).tolist(), "max_rel": rel.max(axis=0).tolist()}
+    if rtol is None:
+        out["max_envelope_ratio"] = None
+    else:
+        out["max_envelope_ratio"] = (err / (atol + rtol * np.abs(truth))).max(axis=0).tolist()
+    return out
+
+
+def make_truth(cfg, y0, params, ts, ys):
+    sysd = SYSTEMS[cfg["system"]]
+    dx, n_acc = diffrax_truth(cfg, y0, params, ts)
+    cf = closed_form(cfg["system"], sysd["params"], sysd["y0"], ts)
+    if cf is not None:
+        truth, source = cf, "closed_form"
+        diff = float(np.max(np.abs(dx - cf)))
+    else:
+        truth, source, diff = dx, "diffrax", None
+    return {
+        "source": source,
+        "method": "dopri8 + PIDController",
+        "rtol": TRUTH_RTOL,
+        "atol": TRUTH_ATOL,
+        "rel_floor": REL_FLOOR,
+        "ys": np.asarray(truth).tolist(),
+        "diffrax_n_accepted": n_acc,
+        "diffrax_vs_closed_form_max_abs": diff,
+        "err_summer4": error_stats(ys, truth, cfg["rtol"], cfg["atol"]),
+    }
+
+
 def generate_case(cfg):
     """Return the reference dict for one case (deterministic)."""
     _rhs, sysd = _system(cfg)
@@ -201,6 +281,7 @@ def generate_case(cfg):
         "loss": loss,
         "grad_y0": np.asarray(g_y0).tolist(),
         "grad_params": {k: float(v) for k, v in g_p.items()},
+        "truth": make_truth(cfg, y0, params, ts, ys),
     }
 
 

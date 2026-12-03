@@ -27,7 +27,7 @@ SOLVER_CASES = [c["case"] for c in sr.CASES]
 SCHEMA_KEYS = {
     "case", "system", "y0", "t0", "t1", "dt0", "method", "controller", "rtol", "atol",
     "save_ts", "ys", "accepted_ts", "n_accepted", "n_rejected", "w", "loss", "grad_y0",
-    "grad_params",
+    "grad_params", "truth",
 }
 
 
@@ -291,3 +291,157 @@ def test_posterior_p7():
     assert ref["settings"]["num_chains"] * ref["settings"]["num_samples"] == ref["num_draws"]
     for bad in ("/Users/", "/home/", "/private/", ".pixi", "C:\\"):
         assert bad not in text
+
+
+# ---- card X2: high-accuracy truth, arbitrary-precision special functions, P7 draws -------------
+# Decision 0005: both implementations are scored against these, not against each other.
+
+ADAPTIVE_ENVELOPE = 1e4  # global error / (atol + rtol |y|); local-error control lets it accumulate
+
+
+@pytest.mark.parametrize("case", SOLVER_CASES)
+def test_solver_truth(case):
+    ref = _load(case)
+    t = ref["truth"]
+    ys, truth = np.asarray(ref["ys"]), np.asarray(t["ys"])
+    assert truth.shape == ys.shape and np.all(np.isfinite(truth))
+    assert (t["rtol"], t["atol"]) == (1e-12, 1e-14)
+    kind, p = ref["system"]["kind"], ref["system"]["params"]
+    ts = np.asarray(ref["save_ts"])
+    if kind in ("exp_decay", "logistic"):
+        assert t["source"] == "closed_form"
+        cf = sr.closed_form(kind, p, ref["y0"], ts)
+        np.testing.assert_allclose(truth, cf, rtol=1e-15, atol=0)
+        # the tight diffrax solve agrees with the closed form to its own tolerance
+        assert t["diffrax_vs_closed_form_max_abs"] < 1e-12
+    else:
+        assert t["source"] == "diffrax" and t["diffrax_vs_closed_form_max_abs"] is None
+        # independent check: a tight Tsit5 solve lands on the same truth
+        cfg = next(c for c in sr.CASES if c["case"] == case)
+        y0, params = sr._as_inputs(cfg)
+        sol = sr._solve(cfg, y0, params, sr.diffrax.SaveAt(ts=jnp.asarray(ts)), tight=True)
+        sol_ys = np.asarray(sol.ys) if cfg["method"] == "tsit5" else None
+        if sol_ys is not None:
+            np.testing.assert_allclose(truth, sol_ys, rtol=1e-8, atol=1e-9)
+    # stored error baselines are what they say, finite, and nonzero (the solvers are not exact)
+    st = sr.error_stats(ys, truth, ref["rtol"], ref["atol"])
+    e = t["err_summer4"]
+    for k in ("max_abs", "max_rel"):
+        np.testing.assert_allclose(e[k], st[k], rtol=1e-9)
+        assert np.all(np.isfinite(e[k])) and np.all(np.asarray(e[k]) >= 0)
+    if ref["controller"] == "pid":
+        ratio = np.asarray(e["max_envelope_ratio"])
+        assert np.all(np.isfinite(ratio)) and ratio.max() < ADAPTIVE_ENVELOPE, ratio
+        # tighter tolerances give smaller errors (lotka_tsit5_tight vs lotka_tsit5)
+    else:
+        assert e["max_envelope_ratio"] is None
+        assert max(e["max_abs"]) > 0
+
+
+def test_solver_truth_tighter_tolerance_is_more_accurate():
+    a, b = _load("lotka_tsit5")["truth"], _load("lotka_tsit5_tight")["truth"]
+    assert max(b["err_summer4"]["max_abs"]) < max(a["err_summer4"]["max_abs"])
+
+
+@pytest.mark.parametrize("path", _model_dirs(), ids=lambda p: p.name)
+def test_model_truth(path):
+    meta = json.loads((path / "meta.json").read_text())
+    a = np.load(path / "arrays.npz")
+    for run in meta["runs"]:
+        name, tr = run["name"], run["truth"]
+        assert tr["rtol"] == 1e-12 and tr["atol"] == 1e-14
+        assert a[f"TRUTH.{name}.final_state"].shape == a[f"L3.{name}.final_state"].shape
+        for kind, level in (("saves", "L3"), ("outputs", "L4")):
+            for key, stats in tr[kind].items():
+                truth = a[f"TRUTH.{name}.{kind}.{key}"]
+                val = a[f"{level}.{name}.{key}"]
+                assert truth.shape == val.shape and np.all(np.isfinite(truth))
+                timed = f"{level}.{name}.{key}.times" in a.files
+                st = es.err_stats(
+                    val, truth, timed,
+                    tr["summer4_rtol"] if kind == "saves" else None,
+                    tr["summer4_atol"] if kind == "saves" else None,
+                )
+                for stat, v in st.items():
+                    np.testing.assert_allclose(a[f"TRUTH.{name}.err.{kind}.{key}.{stat}"], v)
+                    assert np.all(np.isfinite(v)) and np.all(v >= 0)
+                if "env_ratio" in st:
+                    assert st["env_ratio"].max() < ADAPTIVE_ENVELOPE, (name, key)
+
+
+def test_p7_truth_likelihood():
+    a = np.load(MODEL_DIR / "P7" / "arrays.npz")
+    ll, tl = a["L5.log_likelihood"], a["TRUTH.L5.log_likelihood"]
+    assert ll.shape == tl.shape == (3,) and np.all(np.isfinite(tl))
+    np.testing.assert_allclose(a["TRUTH.L5.err_log_likelihood"], np.abs(ll - tl))
+    assert np.all(a["TRUTH.L5.err_log_likelihood"] < 0.1)  # default tolerances are good enough
+    assert a["TRUTH.L5.grad"].shape == a["L5.grad"].shape
+
+
+MP_KEYS = [
+    "gammaln", "digamma", "betaln.value", "betaln.da", "betaln.db",
+    "normal.logp", "normal.dmu", "normal.dscale", "poisson.logp", "poisson.dmu",
+    "negbin.logp", "negbin.dmu", "negbin.dscale",
+]
+
+
+def test_special_mp_references():
+    import mpmath as mpm
+
+    a = np.load(REFS / "special.npz")
+    for k in MP_KEYS:
+        assert a[f"mp.{k}"].shape == a[k].shape and np.all(np.isfinite(a[f"mp.{k}"])), k
+        assert np.all(np.isfinite(a[f"jaxerr.abs.{k}"])) and np.all(a[f"jaxerr.abs.{k}"] >= 0)
+        np.testing.assert_allclose(
+            a[f"jaxerr.abs.{k}"], np.abs(a[k] - a[f"mp.{k}"]), rtol=1e-12, atol=1e-300
+        )
+    assert a["mp.trigamma"].shape == a["x"].shape and np.all(a["mp.trigamma"] > 0)
+    mpm.mp.dps = 50
+    # independent spot checks at 50 digits (a different code path from the exporter)
+    for i in (0, 57, 123, 206):
+        x = mpm.mpf(float(a["x"][i]))
+        assert float(mpm.log(mpm.gamma(x))) == pytest.approx(a["mp.gammaln"][i], rel=1e-15, abs=1e-300)
+        assert float(mpm.diff(mpm.loggamma, x)) == pytest.approx(a["mp.digamma"][i], rel=1e-12)
+        assert float(mpm.diff(mpm.digamma, x)) == pytest.approx(a["mp.trigamma"][i], rel=1e-12)
+    for lik, args in (("normal", ("y", "mu", "scale")), ("negbin", ("y", "mu", "scale"))):
+        i = 9
+        y, m, c = (mpm.mpf(float(a[f"{lik}.{n}"][i])) for n in args)
+        if lik == "normal":
+            f = lambda y, m, s: mpm.log(mpm.npdf(y, m, s))  # noqa: E731
+        else:
+            f = lambda y, m, c: mpm.log(  # noqa: E731
+                mpm.binomial(y + c - 1, y) * (c / (c + m)) ** c * (m / (c + m)) ** y
+            )
+        assert float(f(y, m, c)) == pytest.approx(a[f"mp.{lik}.logp"][i], rel=1e-13)
+        assert float(mpm.diff(f, (y, m, c), (0, 1, 0))) == pytest.approx(
+            a[f"mp.{lik}.dmu"][i], rel=1e-10
+        )
+        assert float(mpm.diff(f, (y, m, c), (0, 0, 1))) == pytest.approx(
+            a[f"mp.{lik}.dscale"][i], rel=1e-10
+        )
+    # JAX's baseline: accurate to rounding except betaln for max(a, b) >= 8
+    assert a["jaxerr.rel.gammaln"].max() < 1e-12 and a["jaxerr.rel.digamma"].max() < 1e-12
+    A, B = np.meshgrid(a["betaln.a"], a["betaln.b"], indexing="ij")
+    small = np.maximum(A, B) < 8
+    assert a["jaxerr.rel.betaln.value"][small].max() < 1e-10
+    assert a["jaxerr.rel.betaln.value"][~small].max() < 1e-3
+    for k in MP_KEYS:
+        bound = 1e-5 if k.startswith(("betaln", "negbin")) else 1e-9
+        assert a[f"jaxerr.abs.{k}"].max() < bound, k
+
+
+def test_p7_draws():
+    path = REFS / "posterior" / "P7_draws.npz"
+    a = np.load(path)
+    n = len(a["chain"])
+    assert 0 < n <= 1000
+    for k in ("contact_rate", "draw", "logp_prior", "logp_lik", "logp_jax", "logp_lik_truth"):
+        assert a[k].shape == (n,) and np.all(np.isfinite(a[k])), k
+    np.testing.assert_allclose(a["logp_jax"], a["logp_prior"] + a["logp_lik"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(a["logp_prior"], -np.log(1.4), rtol=1e-12)  # Uniform(0.1, 1.5)
+    assert np.all((a["contact_rate"] > 0.1) & (a["contact_rate"] < 1.5))
+    assert "logp" in str(a["definition"]) and "Jacobian" in str(a["definition"])
+    # the tight-solver likelihood differs from the default by far less than 1 nat
+    assert np.abs(a["logp_lik"] - a["logp_lik_truth"]).max() < 1e-3
+    ref = json.loads((REFS / "posterior" / "P7.json").read_text())["sites"]["contact_rate"]
+    assert abs(a["contact_rate"].mean() - ref["mean"]) < 0.2 * ref["sd"]

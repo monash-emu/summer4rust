@@ -345,6 +345,167 @@
     "prevalence_by_age": "OutputExpr(kind='binary', quantity=None, name=None, value=None, param=None, op='div', method=None, args=(), kwargs=(), kids=(OutputExpr(kind='ref', quantity=None, name='infectious_by_age', value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=()), OutputExpr(kind='ref', quantity=...",
     "incidence_by_age": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='age', traits=('young', 'old')),), kwargs=(('side', 'dest'),), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='infection', where=None, group_by=None), name=None, value=Non...",
     "infected_so_far": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='cumulative_integral', args=(), kwargs=(('start', None), ('end', None), ('method', 'trapezoid')), kids=(OutputExpr(kind='ref', quantity=None, name='incidence_by_age', value=None, param=None, op=None, method=..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 109,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00024290208750699094,
+       0.00017527959624885625,
+       0.00012993037580599776,
+       0.00011660085619524807,
+       0.00014736507384327524,
+       6.918200806893537e-05
+      ],
+      "max_rel": [
+       4.7202808612519313e-07,
+       1.945461297333341e-06,
+       1.9799017738948656e-06,
+       1.9479521227084524e-06,
+       9.788713223534247e-07,
+       1.1275356806627299e-06
+      ],
+      "env_ratio": [
+       0.47202716884167617,
+       1.945401000495203,
+       1.9798656107197623,
+       1.947919580459575,
+       0.9788628407543013,
+       1.1275173042665163
+      ]
+     },
+     "infectious": {
+      "max_abs": [
+       0.00012993037580599776,
+       0.00011660085619524807
+      ],
+      "max_rel": [
+       1.9799017738948656e-06,
+       1.9479521227084524e-06
+      ],
+      "env_ratio": [
+       1.9798656107197623,
+       1.947919580459575
+      ]
+     },
+     "population_by_age": {
+      "max_abs": [
+       0.00024290208750699094,
+       0.00017527959624885625,
+       0.00012993037580599776,
+       0.00011660085619524807,
+       0.00014736507384327524,
+       6.918200806893537e-05
+      ],
+      "max_rel": [
+       4.7202808612519313e-07,
+       1.945461297333341e-06,
+       1.9799017738948656e-06,
+       1.9479521227084524e-06,
+       9.788713223534247e-07,
+       1.1275356806627299e-06
+      ],
+      "env_ratio": [
+       0.47202716884167617,
+       1.945401000495203,
+       1.9798656107197623,
+       1.947919580459575,
+       0.9788628407543013,
+       1.1275173042665163
+      ]
+     },
+     "incidence_by_age": {
+      "max_abs": [
+       2.8350362441642574e-05,
+       1.4370029663979267e-05
+      ],
+      "max_rel": [
+       1.7440035610373409e-06,
+       2.567654509575851e-06
+      ],
+      "env_ratio": [
+       1.7438962833496396,
+       2.56283948547421
+      ]
+     }
+    },
+    "outputs": {
+     "infectious": {
+      "max_abs": [
+       0.00012993037580599776,
+       0.00011660085619524807
+      ],
+      "max_rel": [
+       1.9799017738948656e-06,
+       1.9479521227084524e-06
+      ]
+     },
+     "infectious_by_age": {
+      "max_abs": [
+       0.00012993037580599776,
+       0.00011660085619524807
+      ],
+      "max_rel": [
+       1.9799017738948656e-06,
+       1.9479521227084524e-06
+      ]
+     },
+     "infectious_total": {
+      "max_abs": [
+       0.00023602796403565662
+      ],
+      "max_rel": [
+       1.9632146635325275e-06
+      ]
+     },
+     "population_by_age": {
+      "max_abs": [
+       2.6147972675971687e-12,
+       3.979039320256561e-13
+      ],
+      "max_rel": [
+       3.735424667995942e-15,
+       1.3263464400855216e-15
+      ]
+     },
+     "prevalence_by_age": {
+      "max_abs": [
+       1.8561482270640361e-07,
+       3.8866952054017467e-07
+      ],
+      "max_rel": [
+       1.9799017752707804e-06,
+       1.947952122153881e-06
+      ]
+     },
+     "incidence_by_age": {
+      "max_abs": [
+       2.8350362441642574e-05,
+       1.4370029663979267e-05
+      ],
+      "max_rel": [
+       1.7440035610373409e-06,
+       2.567654509575851e-06
+      ]
+     },
+     "infected_so_far": {
+      "max_abs": [
+       6.489186333169528e-05,
+       5.5050102673703805e-05
+      ],
+      "max_rel": [
+       3.3117675042360085e-07,
+       2.326657813640178e-07
+      ]
+     }
+    }
    }
   }
  ],

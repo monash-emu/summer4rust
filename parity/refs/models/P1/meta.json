@@ -132,6 +132,38 @@
    ],
    "accepted_ts": {
     "note": "fixed step: boundaries are t0 + k*dt, k = 0..steps"
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 11,
+    "summer4_rtol": null,
+    "summer4_atol": null,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.003330407427370119,
+       0.004317204929520813,
+       0.0009867975058526213
+      ],
+      "max_rel": [
+       4.500079878530625e-06,
+       1.9116294969043505e-05,
+       0.00036375661986767235
+      ]
+     },
+     "infected": {
+      "max_abs": [
+       0.004317204929520813
+      ],
+      "max_rel": [
+       1.9116294969043505e-05
+      ]
+     }
+    },
+    "outputs": {}
    }
   },
   {
@@ -202,6 +234,46 @@
     "key": "L3.dopri5.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 5,
+    "summer4_rtol": 1e-08,
+    "summer4_atol": 1e-10,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       1.6742319530749228e-08,
+       2.499717766113463e-08,
+       8.255131689338668e-09
+      ],
+      "max_rel": [
+       1.947127140492791e-11,
+       1.829986333376758e-10,
+       2.3220453416401873e-09
+      ],
+      "env_ratio": [
+       0.0019471044957212462,
+       0.018298523740601494,
+       0.23155320954341146
+      ]
+     },
+     "infected": {
+      "max_abs": [
+       2.499717766113463e-08
+      ],
+      "max_rel": [
+       1.829986333376758e-10
+      ],
+      "env_ratio": [
+       0.018298523740601494
+      ]
+     }
+    },
+    "outputs": {}
    }
   }
  ],
