@@ -471,16 +471,24 @@ TRUTH_ATOL = 1e-14
 REL_FLOOR = 1e-6
 
 
-def truth_backend(save_times: np.ndarray, t0: float, t1: float) -> Any:
+def truth_backend(save_times: np.ndarray, t0: float, t1: float, *, for_grad: bool = False) -> Any:
     """Dopri8 + PID(1e-12, 1e-14) that steps exactly onto every save time. (diffrax's Dopri8
     saves between steps with a cubic Hermite interpolant, about 1e-10 accurate, which would
-    otherwise be the limit of the truth.)"""
+    otherwise be the limit of the truth.)
+
+    ``for_grad=True`` differentiates with ``DirectAdjoint`` (backprop through the accepted
+    steps) instead of diffrax's default ``RecursiveCheckpointAdjoint``. Under the default, the
+    gradient through this PID solve is wrong by about 1% (P9_smooth d/d beta0 -736.26 against
+    -729.25 from central differences; the same model without ``step_ts`` gives -767.8), while
+    DirectAdjoint agrees with central differences to 1e-9 (card X3c). The values are unchanged.
+    """
     ts = np.unique(np.asarray(save_times, dtype=np.float64))
     ts = ts[(ts > t0) & (ts < t1)]
     ctrl = diffrax.PIDController(
         rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(ts) if len(ts) else None
     )
-    return Diffrax(diffrax.Dopri8(), stepsize_controller=ctrl)
+    adjoint = diffrax.DirectAdjoint() if for_grad else None
+    return Diffrax(diffrax.Dopri8(), stepsize_controller=ctrl, adjoint=adjoint)
 
 
 def _cols(a: np.ndarray, timed: bool) -> np.ndarray:
@@ -1107,7 +1115,7 @@ def build_p7() -> Case:
 
     bm = make_bm()
     # Same model with a tight Dopri8 solve: the truth for the likelihood and its gradient.
-    bm_truth = make_bm(solver=truth_backend(np.arange(1.0, 60.0), 0.0, 60.0))
+    bm_truth = make_bm(solver=truth_backend(np.arange(1.0, 60.0), 0.0, 60.0, for_grad=True))
 
     def extra(case: Case, arrays: dict, meta: dict) -> None:
         names = list(bm.prior_names())
@@ -1153,8 +1161,8 @@ def build_p7() -> Case:
                 "grad": "L5.grad (points x sites): jax.grad of BayesianModel.log_likelihood "
                 "w.r.t. the draws",
                 "truth": "TRUTH.L5.{log_likelihood,grad}: the same at the same points with "
-                "run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14; TRUTH.L5.err_* are the "
-                "absolute differences from the default-tolerance values",
+                "run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14, adjoint=DirectAdjoint; "
+                "TRUTH.L5.err_* are the absolute differences from the default-tolerance values",
             },
         }
 
@@ -1327,7 +1335,7 @@ def _p9_case(variant: str) -> Case:
     bm = p9m.bayesian_model(summer4, cm, data["obs"], outputs=outputs)
     bm_truth = p9m.bayesian_model(
         summer4, cm, data["obs"], outputs=outputs,
-        run_extra={"solver": truth_backend(np.arange(1.0, 210.0), 0.0, 210.0)},
+        run_extra={"solver": truth_backend(np.arange(1.0, 210.0), 0.0, 210.0, for_grad=True)},
     )
 
     def extra(case: Case, arrays: dict, meta: dict) -> None:
@@ -1455,12 +1463,66 @@ def export_case(name: str, out_root: Path) -> Path:
     return out
 
 
+TRUTH_L5_NOTE = (
+    "TRUTH.L5.{log_likelihood,grad}: the same model at the same points with run_kwargs "
+    "solver=Dopri8 (PID rtol 1e-12, atol 1e-14, step_ts at the save times) and "
+    "adjoint=DirectAdjoint. diffrax's default RecursiveCheckpointAdjoint gives a gradient wrong by "
+    "about 1% through this solve (card X3c); DirectAdjoint matches central differences of the "
+    "same log-likelihood to 1e-9. TRUTH.L5.err_* are the absolute differences from the "
+    "default-tolerance values."
+)
+
+
+def _l5_draws(name: str, bm: Any) -> list[dict[str, Any]]:
+    names = list(bm.prior_names())
+    if name == "P7":
+        return [{n: jnp.asarray(x, dtype=jnp.float64) for n in names} for x in (0.3, 0.5, 0.9)]
+    return [
+        {n: jnp.asarray(p[n], dtype=jnp.float64) for n in names}
+        for p in p9m.L5_POINTS().values()
+    ]
+
+
+def refresh_truth_l5(name: str, out_root: Path) -> None:
+    """Recompute only the ``TRUTH.L5.*`` arrays (and the meta notes that describe them) of an
+    existing export, leaving every other array and meta field as it is."""
+    case = BUILDERS[name]()
+    out = out_root / name
+    with np.load(out / "arrays.npz") as z:
+        arrays = {k: z[k] for k in z.files}
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    t_lls, t_grads = [], []
+    names = list(case.bm.prior_names())
+    for d in _l5_draws(name, case.bm):
+        t_lls.append(float(case.bm_truth.log_likelihood(d, strict=True)))
+        g = jax.grad(lambda x: case.bm_truth.log_likelihood(x, strict=True))(d)
+        t_grads.append([float(g[n]) for n in names])
+    old = arrays["TRUTH.L5.grad"]
+    arrays["TRUTH.L5.log_likelihood"] = np.asarray(t_lls, dtype=np.float64)
+    arrays["TRUTH.L5.grad"] = np.asarray(t_grads, dtype=np.float64)
+    arrays["TRUTH.L5.err_log_likelihood"] = np.abs(arrays["L5.log_likelihood"] - np.asarray(t_lls))
+    arrays["TRUTH.L5.err_grad"] = np.abs(arrays["L5.grad"] - np.asarray(t_grads))
+    if name == "P7":
+        meta["l5"]["keys"]["truth"] = TRUTH_L5_NOTE
+    else:
+        meta["p9"]["truth_l5"] = TRUTH_L5_NOTE
+    np.savez(out / "arrays.npz", **arrays)
+    with open(out / "meta.json", "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1)
+        fh.write("\n")
+    print(f"{name}: TRUTH.L5 refreshed; max |new - old| grad "
+          f"{np.abs(arrays['TRUTH.L5.grad'] - old).max():.4g}")
+    print(f"{name}: old grad {old.tolist()}\n{name}: new grad {arrays['TRUTH.L5.grad'].tolist()}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--all", action="store_true", help="export every case")
     ap.add_argument("--case", action="append", default=[], help="case name (repeatable)")
     ap.add_argument("--out", type=Path, default=OUT_ROOT, help="output root")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--truth-l5", action="store_true",
+                    help="only recompute TRUTH.L5.* of the --case cases (P7, P9_*) in place")
     args = ap.parse_args()
     if args.list:
         print("\n".join(BUILDERS))
@@ -1469,7 +1531,10 @@ def main() -> int:
     if not names:
         ap.error("give --all or --case NAME")
     for n in names:
-        export_case(n, args.out)
+        if args.truth_l5:
+            refresh_truth_l5(n, args.out)
+        else:
+            export_case(n, args.out)
     return 0
 
 

@@ -951,7 +951,8 @@
    "passed": true
   },
   "smooth_reference": null,
-  "data": "np.random.default_rng(9): gamma(20, mu/20) -> poisson, per group in order; expected = P9_linear cases_<g> at true_params, default solver"
+  "data": "np.random.default_rng(9): gamma(20, mu/20) -> poisson, per group in order; expected = P9_linear cases_<g> at true_params, default solver",
+  "truth_l5": "TRUTH.L5.{log_likelihood,grad}: the same model at the same points with run_kwargs solver=Dopri8 (PID rtol 1e-12, atol 1e-14, step_ts at the save times) and adjoint=DirectAdjoint. diffrax's default RecursiveCheckpointAdjoint gives a gradient wrong by about 1% through this solve (card X3c); DirectAdjoint matches central differences of the same log-likelihood to 1e-9. TRUTH.L5.err_* are the absolute differences from the default-tolerance values."
  },
  "notes": []
 }
