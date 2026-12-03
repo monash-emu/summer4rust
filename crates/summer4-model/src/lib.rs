@@ -15,6 +15,7 @@ pub mod join;
 pub mod lower;
 pub mod model;
 pub mod prepared;
+pub mod save;
 pub mod split;
 pub mod tape;
 pub mod topo;
@@ -36,5 +37,9 @@ pub use join::{
 pub use lower::{MixingCheck, RunLayout, StepLayout};
 pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel};
 pub use prepared::{Prepared, StepWs};
+pub use save::{
+    PlanOptions, SaveAxis, SaveLayout, SavePlan, SaveRequest, SaveSlot, SaveTape, SavedModel,
+    expand,
+};
 pub use split::{DynamicSplit, Proportions, SplitSpec, SplitValue};
 pub use topo::{CaptureInfo, collect_captures, flow_rate_refs, topo_sort};

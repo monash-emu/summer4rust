@@ -228,11 +228,13 @@ impl CompiledModel {
 
 // ------------------------------------------------------------------ the analysis
 
-/// Analyse every root of the model (called by `FlowModel::compile`).
+/// Analyse every root of the model (called by `FlowModel::compile` and `plan_saves`), then the
+/// saved-expression roots `saves` (key, expression).
 pub(crate) fn analyze(
     flows: &[FlowEdges],
     init: Option<&InitialPopulation>,
     layout: &ParamLayout,
+    saves: &[(Arc<str>, NodeRef)],
 ) -> Analysis {
     let mut cx = Cx {
         layout,
@@ -257,6 +259,10 @@ pub(crate) fn analyze(
         for r in init_roots(pop) {
             cx.root(&r, &RootLoc::Init);
         }
+    }
+    // Card M5a: saved expressions are roots too (`RootLoc::Save`).
+    for (key, root) in saves {
+        cx.root(root, &RootLoc::Save(key.clone()));
     }
     Analysis {
         diagnostics: cx.out,

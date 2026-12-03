@@ -162,6 +162,41 @@ pub enum ModelError {
     // ---- condition diagnostics (card C1)
     #[error("{message}")]
     HardConditionsRefused { message: String },
+    // ---- saves and closed roots (card M5a)
+    #[error(
+        "eval_closed only evaluates parameter-only expressions (constants and parameters, including exp, log, tanh and pow of them). This expression depends on time, compartment state, or another flow, so it has to be evaluated inside the vector field."
+    )]
+    ClosedNotRun { repr: String },
+    #[error("save times of '{key}' must be finite, non-decreasing and >= t0 ({reason}).")]
+    BadSaveTimes { key: String, reason: String },
+    #[error("solver '{name}' is not available yet (D7); use 'tsit5' or 'euler'.")]
+    SolverNotInMvp { name: String },
+    #[error("Unknown solver '{name}'. Known names: 'euler', 'heun', 'tsit5', 'dopri5'.")]
+    UnknownSolver { name: String },
+    #[error("dt must be > 0, got {dt}.")]
+    DtNotPositive { dt: String },
+    #[error("t1 must be >= t0.")]
+    T1BeforeT0,
+    #[error("this model has no save tape; call plan_saves first.")]
+    NoSaveTape,
+    #[error("GroupedOutput {name} not captured. Known: {known}.")]
+    GroupedOutputUnknown { name: String, known: String },
+    #[error("Flow {name} not in SaveContext.flows.")]
+    FlowNotSaved { name: String },
+    #[error("FlowMass flows {a} and {b} do not share selected dims after where/group_by.")]
+    FlowMassDims { a: String, b: String },
+    #[error(
+        "A saved expression evaluated to values grouped by [{prop}], but its over= is {over}. Pass SavedExpr(expr, over={prop_name}) (or check the expression)."
+    )]
+    SavedExprOver {
+        prop: String,
+        over: String,
+        prop_name: String,
+    },
+    #[error(
+        "A saved expression must give one value, or one per trait of a property; this one has shape {shape}. Save per-compartment or per-edge values with Compartments or FlowMass."
+    )]
+    SavedExprShape { shape: String },
 }
 
 impl ModelError {
@@ -175,7 +210,10 @@ impl ModelError {
             UnknownFlow { .. }
             | UnknownFlowKnown { .. }
             | ChainUnknownTrait { .. }
-            | UnknownFlowRefs { .. } => PyExc::KeyError,
+            | UnknownFlowRefs { .. }
+            | GroupedOutputUnknown { .. }
+            | FlowNotSaved { .. } => PyExc::KeyError,
+            SavedExprOver { .. } | SavedExprShape { .. } => PyExc::TypeError,
             _ => PyExc::ValueError,
         }
     }

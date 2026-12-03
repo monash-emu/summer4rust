@@ -11,8 +11,11 @@ use summer4_taxonomy::{EdgeMap, PropertyMap, str_repr};
 
 use crate::error::ModelError;
 use crate::flow::FlowEdges;
+use crate::init::InitialPopulation;
 use crate::lower::{Lowered, RunLayout, StepLayout};
+use crate::model::{ActualizedModel, CompileOptions};
 use crate::prepared::Prepared;
+use crate::save::SaveTape;
 use crate::tape::{Slot, Tape};
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -36,7 +39,19 @@ pub struct CompiledModel {
     n_h: usize,
     /// Hard-site diagnostics and the calibration opt-in (card C1, `diagnostics.rs`).
     pub(crate) analysis: crate::diagnostics::Analysis,
-    // Card M5: `save: Option<SaveTape>` goes here (the save tape shares the step prefix).
+    /// The save tape (card M5a): `Some` on a model built by [`CompiledModel::plan_saves`]; its
+    /// instructions start with the step tape's.
+    pub(crate) save: Option<SaveTape>,
+    /// What `plan_saves` re-lowers from.
+    pub(crate) src: Option<Arc<Source>>,
+}
+
+/// The actualized model, initial population and options a compiled model came from.
+#[derive(Debug)]
+pub(crate) struct Source {
+    pub(crate) am: ActualizedModel,
+    pub(crate) init: Option<InitialPopulation>,
+    pub(crate) opts: CompileOptions,
 }
 
 impl CompiledModel {
@@ -66,6 +81,8 @@ impl CompiledModel {
             captures,
             n_h,
             analysis: Default::default(),
+            save: lowered.save,
+            src: None,
         }
     }
 
@@ -121,6 +138,11 @@ impl CompiledModel {
     /// Number of hoisted values `n_h` (the length of `H`).
     pub fn n_h(&self) -> usize {
         self.n_h
+    }
+
+    /// The save tape, when this model was built by [`CompiledModel::plan_saves`].
+    pub fn save_tape(&self) -> Option<&SaveTape> {
+        self.save.as_ref()
     }
 
     /// The run tape (input `p`, outputs `H`).

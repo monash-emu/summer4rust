@@ -9,7 +9,7 @@ use summer4_taxonomy::{Property, PropertyMap, Selector, str_repr};
 
 use crate::actualize::actualize;
 use crate::adjust::Adjustment;
-use crate::compiled::CompiledModel;
+use crate::compiled::{CompiledModel, Source};
 use crate::error::ModelError;
 use crate::flow::{Flow, FlowEdges};
 use crate::init::InitialPopulation;
@@ -204,21 +204,40 @@ impl FlowModel {
     /// `CompiledModel::prepare` needs no explicit `y0`; its parameters join the layout.
     pub fn compile(&self, opts: &CompileOptions) -> Result<CompiledModel> {
         let am = self.actualize(opts)?;
-        let mut paths: Vec<ParamPath> = am
-            .flows
-            .iter()
-            .flat_map(|f| f.roots())
-            .flat_map(|r| r.param_paths())
-            .collect();
-        if let Some(pop) = &self.init {
-            paths.extend(pop.param_paths());
-        }
+        let paths = model_param_paths(&am, self.init.as_ref());
         let params = ParamLayout::new(paths, &opts.param_shapes)?;
-        let lowered = lower_model(&am, &params, self.init.as_ref())?;
-        let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params);
-        let mut cm =
-            CompiledModel::new(am.pmap.clone(), params, am.order.clone(), am.flows, lowered);
+        let lowered = lower_model(&am, &params, self.init.as_ref(), None)?;
+        let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params, &[]);
+        let mut cm = CompiledModel::new(
+            am.pmap.clone(),
+            params,
+            am.order.clone(),
+            am.flows.clone(),
+            lowered,
+        );
         cm.analysis = analysis;
+        cm.src = Some(Arc::new(Source {
+            am,
+            init: self.init.clone(),
+            opts: opts.clone(),
+        }));
         Ok(cm)
     }
+}
+
+/// Every parameter path read by the flows' expressions and the initial population.
+pub(crate) fn model_param_paths(
+    am: &ActualizedModel,
+    init: Option<&InitialPopulation>,
+) -> std::collections::BTreeSet<ParamPath> {
+    let mut paths: std::collections::BTreeSet<ParamPath> = am
+        .flows
+        .iter()
+        .flat_map(|f| f.roots())
+        .flat_map(|r| r.param_paths())
+        .collect();
+    if let Some(pop) = init {
+        paths.extend(pop.param_paths());
+    }
+    paths
 }

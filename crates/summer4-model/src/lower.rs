@@ -38,6 +38,7 @@ use crate::error::ModelError;
 use crate::flow::{FlowEdges, FlowKind};
 use crate::init::InitialPopulation;
 use crate::model::ActualizedModel;
+use crate::save::{SaveLayout, SavePlan, SaveSlot, SaveTape};
 use crate::split::DynamicSplit;
 use crate::tape::{
     CmpOp, CodeId, IdxId, InputKind, Instr, MaskId, Slot, TableId, Tape, TapeBuilder,
@@ -45,6 +46,8 @@ use crate::tape::{
 
 #[path = "lower_epi.rs"]
 mod lower_epi;
+#[path = "lower_save.rs"]
+mod lower_save;
 
 pub use lower_epi::MixingCheck;
 
@@ -438,6 +441,8 @@ pub struct RunLayout {
     /// Initial state output: the slot holding `y0` when the model has an initial population
     /// (the run tape ends in `InitY0`), else `None`. [`crate::Prepared`] reads `y0` from here.
     pub y0: Option<Slot>,
+    /// Run-workspace slot of each closed root (card M5a), in the order given.
+    pub closed: Vec<Slot>,
 }
 
 /// Where the step tape keeps its pieces.
@@ -465,6 +470,16 @@ pub(crate) struct Lowered {
     pub step: Tape,
     pub run_layout: RunLayout,
     pub step_layout: StepLayout,
+    /// The save tape and its layout, when lowered with [`LowerExtras`].
+    pub save: Option<SaveTape>,
+}
+
+/// Save requests and closed roots appended to the step and run tapes (card M5a).
+pub(crate) struct LowerExtras<'e> {
+    /// The expanded save plan.
+    pub saves: &'e SavePlan,
+    /// Run-stage expressions evaluated once per run.
+    pub closed: &'e [NodeRef],
 }
 
 /// Lower an actualized model. `params` is the flat parameter layout of its expressions.
@@ -472,10 +487,11 @@ pub(crate) fn lower_model(
     am: &ActualizedModel,
     params: &ParamLayout,
     init: Option<&InitialPopulation>,
+    extras: Option<&LowerExtras<'_>>,
 ) -> Result<Lowered> {
-    let first = Lowerer::new(am, params, init, None).walk()?;
+    let first = Lowerer::new(am, params, init, extras, None).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
-    let second = Lowerer::new(am, params, init, Some(n_h)).walk()?;
+    let second = Lowerer::new(am, params, init, extras, Some(n_h)).walk()?;
     debug_assert_eq!(first.h_slots, second.h_slots);
     Ok(second.into_lowered())
 }
@@ -499,7 +515,11 @@ struct Lowerer<'a> {
     captures: IndexMap<Arc<str>, (Kind, Slot)>,
     mixing_checks: Vec<MixingCheck>,
     init: Option<&'a InitialPopulation>,
+    extras: Option<&'a LowerExtras<'a>>,
     // filled by `walk`
+    n_step: usize,
+    saves: IndexMap<Arc<str>, SaveSlot>,
+    closed: Vec<Slot>,
     dy: Slot,
     mass: Vec<Slot>,
     y0: Option<Slot>,
@@ -537,12 +557,29 @@ impl<'a> Walked<'a> {
             p: l.p_slot,
             h_slots: self.h_slots,
             y0: l.y0,
+            closed: l.closed,
+        };
+        let full = l.step.tb.finish();
+        let (step, save) = if l.extras.is_some() {
+            // The step tape is the save tape's prefix: same layout and pools, so one workspace
+            // serves both.
+            let mut step = full.clone();
+            step.instrs = full.instrs[..l.n_step].into();
+            let width = l.saves.values().map(|s| s.width).sum();
+            let layout = SaveLayout {
+                requests: l.saves,
+                width,
+            };
+            (step, Some(SaveTape { tape: full, layout }))
+        } else {
+            (full, None)
         };
         Lowered {
             run: l.run.tb.finish(),
-            step: l.step.tb.finish(),
+            step,
             run_layout,
             step_layout,
+            save,
         }
     }
 }
@@ -569,6 +606,7 @@ impl<'a> Lowerer<'a> {
         am: &'a ActualizedModel,
         params: &'a ParamLayout,
         init: Option<&'a InitialPopulation>,
+        extras: Option<&'a LowerExtras<'a>>,
         h_total: Option<usize>,
     ) -> Self {
         let mut run = Em::new();
@@ -594,6 +632,10 @@ impl<'a> Lowerer<'a> {
             captures: IndexMap::new(),
             mixing_checks: Vec::new(),
             init,
+            extras,
+            n_step: 0,
+            saves: IndexMap::new(),
+            closed: Vec::new(),
             dy: Slot { off: 0, len: 0 },
             mass: Vec::new(),
             y0: None,
@@ -1155,6 +1197,27 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.dy = dy;
+        // Card M5a: closed roots (run tape, not hoisted), then the save requests, appended to
+        // the step tape after the `dy` block.
+        self.n_step = self.step.tb.n_instrs();
+        if let Some(ex) = self.extras {
+            for node in ex.closed {
+                if summer4_expr::stage(node) != StageKind::Run {
+                    return Err(ModelError::ClosedNotRun {
+                        repr: node.py_repr(),
+                    });
+                }
+                let v = self.lower(node)?;
+                let s = self.run_slot(&v);
+                self.closed.push(s);
+            }
+            let mut offset = 0;
+            for (key, req) in &ex.saves.requests {
+                let slot = self.lower_save(&req.what, offset)?;
+                offset += slot.width;
+                self.saves.insert(key.clone(), slot);
+            }
+        }
         let h_slots = self.h_slots.clone();
         Ok(Walked { low: self, h_slots })
     }

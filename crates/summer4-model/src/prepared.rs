@@ -22,6 +22,8 @@ pub struct Prepared<'m> {
     /// `y0` came from the caller: its cotangent is the caller's business.
     y0_explicit: bool,
     run_ws: Vec<f64>,
+    /// Closed roots of a planned model, concatenated (card M5a).
+    closed: Vec<f64>,
 }
 
 /// Scratch memory of one solve: the step workspace (constants and `H` filled) and its adjoint.
@@ -68,8 +70,14 @@ impl<'m> Prepared<'m> {
             Some(y) => y.to_vec(),
             None => run_ws[rl.y0.expect("checked above").range()].to_vec(),
         };
+        let closed = rl
+            .closed
+            .iter()
+            .flat_map(|s| run_ws[s.range()].iter().copied())
+            .collect();
         Ok(Prepared {
             model,
+            closed,
             p: p.to_vec(),
             h,
             y0,
@@ -96,6 +104,64 @@ impl<'m> Prepared<'m> {
     /// The initial state.
     pub fn y0(&self) -> &[f64] {
         &self.y0
+    }
+
+    /// The closed roots' values (`PlanOptions::closed`), concatenated, in order.
+    pub fn closed(&self) -> &[f64] {
+        &self.closed
+    }
+
+    /// Write `t` and `y`, run the whole save tape and copy every request's slot into `s`
+    /// (length `layout.width`). Does not allocate.
+    ///
+    /// # Panics
+    /// If the model has no save tape (build one with `CompiledModel::plan_saves`).
+    pub fn save(&self, ws: &mut StepWs, t: f64, y: &[f64], s: &mut [f64]) {
+        let st = self.model.save.as_ref().expect("model has no save tape");
+        let l = self.model.step_layout();
+        ws.vals[l.t.at(0)] = t;
+        ws.vals[l.y.range()].copy_from_slice(y);
+        st.tape.forward(&mut ws.vals);
+        debug_assert_eq!(s.len(), st.layout.width);
+        for r in st.layout.requests.values() {
+            s[r.offset..r.offset + r.width].copy_from_slice(&ws.vals[r.slot.range()]);
+        }
+    }
+
+    /// The vector-Jacobian product of [`Prepared::save`]: forward at `(t, y)`, seed every
+    /// request slot with its part of `s_bar` (`+=`, since two requests can share a slot),
+    /// reverse the whole save tape, then **accumulate** `y_bar += d/dy` and `h_bar += d/dH`.
+    ///
+    /// # Panics
+    /// If the model has no save tape.
+    pub fn save_vjp(
+        &self,
+        ws: &mut StepWs,
+        t: f64,
+        y: &[f64],
+        s_bar: &[f64],
+        y_bar: &mut [f64],
+        h_bar: &mut [f64],
+    ) {
+        let st = self.model.save.as_ref().expect("model has no save tape");
+        let l = self.model.step_layout();
+        ws.vals[l.t.at(0)] = t;
+        ws.vals[l.y.range()].copy_from_slice(y);
+        st.tape.forward(&mut ws.vals);
+        ws.adj.fill(0.0);
+        debug_assert_eq!(s_bar.len(), st.layout.width);
+        for r in st.layout.requests.values() {
+            for i in 0..r.width {
+                ws.adj[r.slot.at(i)] += s_bar[r.offset + i];
+            }
+        }
+        st.tape.reverse(&ws.vals, &mut ws.adj);
+        for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
+            *b += a;
+        }
+        for (b, a) in h_bar.iter_mut().zip(&ws.adj[l.h.range()]) {
+            *b += a;
+        }
     }
 
     /// Write `t` and `y` into `ws` and run the step tape forward. Read `dy`, the flow masses

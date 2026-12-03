@@ -225,6 +225,11 @@ impl TapeBuilder {
         self.instrs.push(instr);
     }
 
+    /// Number of instructions pushed so far.
+    pub fn n_instrs(&self) -> usize {
+        self.instrs.len()
+    }
+
     /// Finish into a [`Tape`].
     pub fn finish(self) -> Tape {
         Tape {
