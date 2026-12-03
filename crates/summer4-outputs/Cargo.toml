@@ -10,3 +10,9 @@ description = "Outputs of a summer4rust run: the Output type, its post kernels w
 summer4-taxonomy = { path = "../summer4-taxonomy" }
 summer4-expr = { path = "../summer4-expr" }
 thiserror = "2"
+libm = "0.2"
+summer4-solve = { path = "../summer4-solve" }
+
+[dev-dependencies]
+ndarray = "0.16"
+ndarray-npy = { version = "0.9", default-features = false, features = ["npz"] }
