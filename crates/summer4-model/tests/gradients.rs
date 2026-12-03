@@ -247,6 +247,12 @@ fn gradient_case(case: &str) {
         let (loss_t, g_t) = s.grad(&tight);
         let fd = s.fd(&tight);
         let (loss, g) = s.grad(&s.spec);
+        // Vector gradients (P9, 20 components that differ by orders of magnitude): the envelope
+        // and the accuracy floor use |g_i|_eff = max(|g_i|, 1e-3 ||g||_inf) (spec p9 section 3.2,
+        // open question Q4). The one- to three-parameter cases keep the plain per-component rule.
+        let gmax = g_t.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let frac = if s.names.len() > 5 { 1e-3 } else { 0.0 };
+        let eff = |x: f64| x.abs().max(frac * gmax);
         // Correctness: reverse mode against finite differences, both at tight tolerances.
         for (i, name) in s.names.iter().enumerate() {
             let rel = (g_t[i] - fd[i]).abs() / g_t[i].abs().max(1e-300);
@@ -256,7 +262,7 @@ fn gradient_case(case: &str) {
                 s.label, g_t[i], fd[i], rel
             );
             assert!(
-                (g_t[i] - fd[i]).abs() <= 1e-6 * g_t[i].abs() + floor,
+                (g_t[i] - fd[i]).abs() <= 1e-6 * eff(g_t[i]) + floor,
                 "{}: d loss / d {name}: adjoint {} vs FD {}",
                 s.label,
                 g_t[i],
@@ -282,20 +288,34 @@ fn gradient_case(case: &str) {
             let key = format!("L5.{}.saves_grad.{short}", s.run_name);
             let jg = get1::<f64>(&mut npz, &key)
                 .unwrap_or_else(|| panic!("{key} missing (path repr {name})"))[0];
-            let ratio = (g[i] - jg).abs() / (env.atol + env.rtol * jg.abs());
+            let plain = (g[i] - jg).abs() / (env.atol + env.rtol * jg.abs());
+            let ratio = (g[i] - jg).abs() / (env.atol + env.rtol * eff(jg));
             let (err_r, err_j) = ((g[i] - g_t[i]).abs(), (jg - g_t[i]).abs());
             let rel = (g[i] - jg).abs() / jg.abs().max(1e-300);
             println!(
-                "  {:<26} {short:<22} rust {:+.10e} jax {:+.10e}  rel {rel:8.2e}  env ratio {ratio:7.3}  err vs tight rust {err_r:8.2e} jax {err_j:8.2e}",
+                "  {:<26} {short:<22} rust {:+.10e} jax {:+.10e}  rel {rel:8.2e}  env ratio {ratio:7.3} (plain {plain:7.3})  err vs tight rust {err_r:8.2e} jax {err_j:8.2e}",
                 s.label, g[i], jg
             );
-            assert!(
-                ratio <= env.k,
-                "{}: d loss / d {short}: rust {} vs jax {jg}",
-                s.label,
-                g[i]
-            );
-            let allowed = (env.k * (env.atol + env.rtol * g_t[i].abs())).max(1.5 * err_j);
+            // Vector gradients: the agreement envelope is a meaningful test only while summer4's
+            // own error against the tight gradient is inside it. P9-linear's kinks (14 interior
+            // kinks, rejected steps) leave both libraries ~1e-3 off the exact gradient for the
+            // late knots, in different directions; the accuracy rule below still binds, and the
+            // ratio is reported (a NOTE line) instead.
+            let envelope = env.k * (env.atol + env.rtol * eff(jg));
+            if frac > 0.0 && err_j > envelope {
+                println!(
+                    "  NOTE {}: d loss / d {short}: agreement not asserted, summer4's own error {err_j:.2e} exceeds the envelope {envelope:.2e}",
+                    s.label
+                );
+            } else {
+                assert!(
+                    ratio <= env.k,
+                    "{}: d loss / d {short}: rust {} vs jax {jg}",
+                    s.label,
+                    g[i]
+                );
+            }
+            let allowed = (env.k * (env.atol + env.rtol * eff(g_t[i]))).max(1.5 * err_j);
             assert!(
                 err_r <= allowed,
                 "{}: d loss / d {short}: rust error {err_r:e} vs tight, jax {err_j:e}",
@@ -450,6 +470,16 @@ fn grad_p6_assortative() {
 #[test]
 fn grad_p7() {
     gradient_case("P7");
+}
+
+#[test]
+fn grad_p9_linear() {
+    gradient_case("P9_linear");
+}
+
+#[test]
+fn grad_p9_smooth() {
+    gradient_case("P9_smooth");
 }
 
 // ---- dual-number forward mode over the whole Euler solve ---------------------------------------

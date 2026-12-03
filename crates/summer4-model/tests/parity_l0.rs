@@ -13,6 +13,7 @@ use ndarray::{Array2, OwnedRepr};
 use summer4_model::{CompileOptions, FlowModel};
 use summer4_parity::models::*;
 use summer4_parity::npz::*;
+use summer4_parity::p9::{BetaShape, KNOT_SPACING, N_KNOTS, contact_matrix, p9, population};
 
 fn close(a: &[f64], b: &[f64], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: length");
@@ -157,6 +158,49 @@ fn parity_l0_p5b_adjust() {
 #[test]
 fn parity_l0_p6_proportionate() {
     check("P6_proportionate", &mixing_model(vec![1.0; 9]));
+}
+
+#[test]
+fn parity_l0_p9_linear() {
+    check("P9_linear", &p9(BetaShape::Linear, 16));
+}
+
+#[test]
+fn parity_l0_p9_smooth() {
+    check("P9_smooth", &p9(BetaShape::Smooth, 16));
+}
+
+/// The Rust generators against `P9.{mixing,population,knot_times}`: at most 4 ulp per entry
+/// (`|a - b| <= 4 eps max(|a|, |b|)`), spec section 3.2.
+#[test]
+fn p9_generators_match_the_export() {
+    for shape in [BetaShape::Linear, BetaShape::Smooth] {
+        let case = shape.case();
+        let Some((_, mut npz)) = open_case(case) else {
+            continue;
+        };
+        let ulps = |a: &[f64], b: &[f64], what: &str| {
+            assert_eq!(a.len(), b.len(), "{case}/{what}: length");
+            let mut worst = 0.0_f64;
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                let u = if x == y {
+                    0.0
+                } else {
+                    (x - y).abs() / (f64::EPSILON * x.abs().max(y.abs()))
+                };
+                assert!(u <= 4.0, "{case}/{what}[{i}]: {x:e} vs {y:e} ({u:.2} eps)");
+                worst = worst.max(u);
+            }
+            println!("{case}/{what}: max {worst:.2} eps over {} entries", a.len());
+        };
+        let mixing = get1::<f64>(&mut npz, "P9.mixing").unwrap();
+        ulps(&contact_matrix(16), &mixing, "mixing");
+        let pop = get1::<f64>(&mut npz, "P9.population").unwrap();
+        ulps(&population(16), &pop, "population");
+        let kt = get1::<f64>(&mut npz, "P9.knot_times").unwrap();
+        let ours: Vec<f64> = (0..N_KNOTS).map(|k| KNOT_SPACING * k as f64).collect();
+        ulps(&ours, &kt, "knot_times");
+    }
 }
 
 #[test]
