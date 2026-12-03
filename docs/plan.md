@@ -16,7 +16,7 @@ The four research tracks were written in parallel and reached the same core desi
 | SIMD and parallelism? | A single state vector (40–1,500 states) is gather/scatter-bound, so SIMD within one RHS is marginal. SIMD pays **across ensembles** (several parameter sets in structure-of-arrays lanes, like a vmapped solve). Use stable `wide`/`fearless_simd`; `std::simd` is still nightly. Callers own parallelism; release the GIL. `f64::algebraic_*` is stable since 1.98. | C §4–6 |
 | Python and numpyro? | PyO3 0.29 + maturin + `numpy`, abi3 wheels. MVP: a JAX `custom_vjp` whose forward pass and VJP are `pure_callback`s into Rust, batch-aware. Later fast path: XLA FFI through a thin shim (no Rust crate implements XLA FFI handlers). Native NUTS (nuts-rs/nutpie) is a later option. | [D](research/D-python-interop-pixi.md) |
 | pixi? | Stable Rust 1.100.1 from conda-forge, with clippy, rustfmt and sccache (verified on the build laptop). No Enzyme on conda-forge: an `enzyme` pixi environment bootstraps a pinned nightly with rustup. A `parity` environment holds a pinned summer4 and the JAX stack. | D §3 |
-| What does "same output" mean? | Five parity levels, from compiled structure (exact) through vector field (1e-12), trajectories and outputs (target ~1e-9 when the step sequences coincide; acceptance bar rtol 1e-6) to log-likelihood and gradient. See [decisions/open.md](decisions/open.md) D5. | A §5.3, C §6 |
+| What does "same output" mean? | Not exact parity ([0005](decisions/0005-equivalence-not-exact-parity.md)). Structure is exact. Numerics are judged by accuracy against a high-accuracy reference (no worse than summer4), agreement within the solver's tolerance envelope, correct gradients, and unchanged inference. | A §5.3, C §6, maintainers |
 
 One finding changes the scope: summer4 `main` (v0.3.0a6) has only partly landed the unified lazy
 idiom. The stage is still `Literal["run", "step"]` and `OutputExpr` is still a second expression
@@ -97,7 +97,7 @@ inference, test assertions), then implementation:
   wrapper (batched via `vmap_method`); numpyro calibrates P7 end to end.
 - Parity P5, P6, P7 at levels L0–L5.
 
-**MVP accepted when** P1–P3 and P5–P7 pass L0–L5 at the agreed tolerances and P7 calibrates with
+**MVP accepted when** P1–P3 and P5–P7 are equivalent under decision 0005 (exact structure; accuracy, envelope, gradient and inference checks) and P7 calibrates with
 numpyro through the Rust model, with a measured speed-up over JAX reported.
 
 ### Phase 4: scale and performance

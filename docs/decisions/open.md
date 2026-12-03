@@ -20,20 +20,7 @@ toolchain needed for releases. Enzyme lives in an optional `enzyme` pixi environ
 nightly installed by rustup, and its CI job may fail without blocking.
 *Recommendation:* adopt. (Research B Q1, C Q7, D Q5.)
 
-**D5. What "same output" means.** Parity levels against JAX-compiled summer4:
-
-| Level | Compared | Tolerance |
-|---|---|---|
-| L0 | compiled structure (index arrays, weights, order) | exact |
-| L1 | hoisted run-stage values, y0 | rtol 1e-14 |
-| L2 | vector field at sampled (t, y) | rtol 1e-12 |
-| L3–L4 | trajectories and outputs (Tsit5 + PID), plus step counts | acceptance rtol 1e-6 / atol 1e-9·scale; ~1e-9 expected when step sequences coincide |
-| L5 | log-likelihood; gradient | value rtol 1e-6; gradient rtol 1e-5 |
-
-Bit-for-bit agreement with XLA is not a goal: XLA fuses FMAs and has its own `exp`/`log`.
-Gradients come from a frozen-step discrete adjoint, which matches diffrax's default adjoint
-because diffrax stops gradients through the step-size choice.
-*Recommendation:* adopt these tolerances. (Research A Q8, Q9, Q13; C Q1.)
+**D5.** Replaced by [0005](0005-equivalence-not-exact-parity.md): structure is exact; numerics are judged by accuracy against a high-accuracy reference (no worse than summer4), agreement within the solver's tolerance envelope, correct gradients, and unchanged inference (IS efficiency ≥ 0.99, posterior agreement).
 
 **D6. How numpyro reaches Rust in the MVP.** Rust provides model outputs and their VJP as a JAX
 `custom_vjp` (forward and backward are `pure_callback`s, batch-aware for `vmap` over chains).
