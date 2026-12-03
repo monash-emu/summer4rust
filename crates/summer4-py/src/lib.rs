@@ -6,6 +6,9 @@
 
 pub mod convert;
 pub mod errors;
+pub mod expr;
+pub mod flows;
+pub mod model;
 pub mod taxonomy;
 
 use pyo3::prelude::*;
@@ -14,5 +17,8 @@ use pyo3::prelude::*;
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     taxonomy::register(m)?;
+    expr::register(m)?;
+    flows::register(m)?;
+    model::register(m)?;
     Ok(())
 }
