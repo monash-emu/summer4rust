@@ -1,8 +1,10 @@
 //! Dev-only parity helpers shared by the summer4rust test suites: the npz reader for
 //! `parity/refs/models/<case>` and the ladder model builders. Not published.
 
+pub mod equivalence;
 pub mod models;
 pub mod npz;
+pub mod plans;
 
 use summer4_taxonomy::{Property, Selector};
 

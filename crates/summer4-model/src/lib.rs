@@ -15,6 +15,7 @@ pub mod join;
 pub mod lower;
 pub mod model;
 pub mod prepared;
+pub mod run;
 pub mod save;
 pub mod split;
 pub mod tape;
@@ -37,6 +38,7 @@ pub use join::{
 pub use lower::{MixingCheck, RunLayout, StepLayout};
 pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel};
 pub use prepared::{Prepared, StepWs};
+pub use run::{End, RawResult, RawSave, RunSpec, SaveGroup, SaveSchedule, SolverChoice};
 pub use save::{
     PlanOptions, SaveAxis, SaveLayout, SavePlan, SaveRequest, SaveSlot, SaveTape, SavedModel,
     expand,
