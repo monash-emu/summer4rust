@@ -128,5 +128,48 @@ class LinkTests(unittest.TestCase):
             self.assertNotIn("</script><script", h)
 
 
+class PhaseAndReportTests(unittest.TestCase):
+    def nodes(self):
+        n = extract()
+        n["A-aaa11122"]["phase"] = "Phase A"
+        n["A-bbb11122"]["phase"] = "Phase A"
+        n["A-ccc11122"]["phase"] = "Phase B"
+        return n
+
+    def test_mermaid_and_dot_group_by_phase(self):
+        n = self.nodes()
+        m = P.render_mermaid(n, {})
+        self.assertIn('subgraph PH_Phase_A["Phase A"]', m)
+        self.assertIn('subgraph PH_Phase_B["Phase B"]', m)
+        # the parallel group sits inside its phase
+        self.assertLess(m.index("PH_Phase_A"), m.index("subgraph P_"))
+        self.assertLess(m.index("subgraph P_"), m.index("PH_Phase_B"))
+        self.assertIn("cluster_PH_Phase_A", P.render_dot(n, {}))
+
+    def test_markdown_subset(self):
+        import report as R
+        meta, body = R.md_to_html("---\nnode: S-1\n---\n# T\n\n1. **Bold** `a<b`:\n   - one;\n   - two.\n\n   More text.\n2. Next\n", 2)
+        self.assertEqual(meta, {"node": "S-1"})
+        self.assertIn("<h3>T</h3>", body)
+        self.assertIn("<ol><li><p><strong>Bold</strong> <code>a&lt;b</code>:</p><ul><li>one;</li><li>two.</li></ul><p>More text.</p></li><li>Next</li></ol>", body)
+
+    def test_report_renders_without_private_data(self):
+        import report as R
+        with tempfile.TemporaryDirectory() as d:
+            n = self.nodes()
+            sess = Path(d) / "provenance" / "sessions"
+            sess.mkdir(parents=True)
+            (sess / "s.md").write_text("# Session\n\n## Goal\n\nTest.\n")
+            n["S-11111111"]["summary"] = ["provenance/sessions/s.md", "provenance/sessions/missing.md"]
+            page = R.render_report(n, {}, d)
+        self.assertIn("<title>", page)
+        self.assertIn('id="phase-a"', page)
+        self.assertIn("<h4>Goal</h4>", page)
+        self.assertIn("not found", page)
+        self.assertIn('<svg class="timeline"', page)
+        for _, pat in P.PRIVATE_PATTERNS:
+            self.assertIsNone(pat.search(page.replace(d, "")), pat.pattern)
+
+
 if __name__ == "__main__":
     unittest.main()
