@@ -3,25 +3,15 @@
 Decisions the maintainers need to make. Each has a recommendation. Once a decision is made, it
 moves to its own record in this folder (`NNNN-<slug>.md`), and this list keeps a one-line pointer.
 
-Phase 1 of the [plan](../plan.md) doesn't depend on any of these. Phase 2 needs D1–D3.
+Phase 1 of the [plan](../plan.md) doesn't depend on any of these. Phase 2 needs D3 (D1 and D2 are decided).
 
 ## Blocking phase 2
 
-**D1. Port summer4's planned unified idiom, not today's `main`.**
-summer4 v0.3.0a6 has landed only part of the unified lazy idiom: stages are still
-`Literal["run", "step"]` with no post stage, and `OutputExpr` is still a second expression
-language. The plan (`plans/unified-lazy-idiom.plan.md`, steps 36–38 and 43) makes rate
-expressions the only expression type, with stages `Run <: Step <: Post` checked by type.
-*Recommendation:* port the planned design. Rust's typed `Expr<S>` gives the stage typing summer4
-plans (step 43). Risk: if summer4 changes its plan, we follow. (Research A, Q1 and B6, B8.)
+**D1.** Accepted: [0001](0001-port-planned-unified-idiom.md).
 
-**D2. How Python users define models.**
-(a) Build in summer4 and export to Rust (needs summer4 and JAX installed). (b) A summer4-like
-Python API backed by Rust classes. (c) Both.
-*Recommendation:* (b) as the product, with (a) kept only as the parity tool (`tools/export_summer4.py`).
-(Research A Q2, D Q1.)
+**D2.** Accepted: [0002](0002-python-api-backed-by-rust.md).
 
-**D3. Python callables inside models** (`defer`, `Transform`, `prepare_fn`, FOI `kind=callable`,
+**D3. Python callables inside models** — partly decided: models are pure Rust ([0003](0003-pure-rust-models.md)); the built-in `Where` is still under discussion. (`defer`, `Transform`, `prepare_fn`, FOI `kind=callable`,
 `defer` over outputs).
 These can't run inside compiled Rust with gradients.
 *Recommendation:*
@@ -95,3 +85,24 @@ with a NOTICE crediting summer4.
 **D11. Minimum versions.** Python ≥ 3.11 for the bindings (abi3), JAX 0.6 to latest in the parity
 environment, Rust ≥ 1.98. Wheels for macOS arm64 and Linux x86_64 first.
 *Recommendation:* adopt.
+
+## From research E (labelled arrays)
+
+**D12. Outputs are our own small type, with optional axis-kind typestate.** No labelled-array or
+AD-tensor crate in the core: summer4's `Output` is time plus one strata axis labelled by a
+`PropertyMap`, and its ops are gathers, segment sums and banded maps along time with exact
+transpose VJPs on our own tape. Optional typestate on axis kind (`Timed`/`Untimed`;
+`Compartments`/`Edges`/`Groups`) turns summer4's run-time errors (`at_times` on a time-free
+output, `sum_by` on edges without `side`) into compile errors for Rust-authored code. That breaks
+from summer4's single `Output` class. *Recommendation:* own type, adopt the typestate.
+
+**D13. Data and dataframes stay at the edges.** Polars, Arrow and DataFusion have no AD. Targets are
+handed in from Python by default; Polars/Arrow loading and export are optional cargo features.
+Results return as numpy arrays plus labels, with xarray/pandas built in a thin Python layer.
+*Recommendation:* adopt.
+
+Smaller questions to settle when the outputs card is specified (research E §7):
+- rolling windows with `min_periods`: keep summer4's NaN rows (zero gradient) or return a mask;
+- the `-1e30` failure sentinel: keep it, or also return an explicit failure flag on the Rust path;
+- how exactly `to_frame()` column names and `to_pandas()` datetime indexes must match;
+- a special-functions dependency (`lgamma`, `digamma`) for NegativeBinomial2 gradients.
