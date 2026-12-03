@@ -113,3 +113,23 @@ preserving. The ones that need a maintainer's eye:
   intended upstream.
 - **N6, N16:** array parameter shapes are declared at compile time; extra (unused) parameters need
   a policy (error, warning or ignore).
+
+## Jump times outside parity runs
+
+**D14. Pass C0 and step-interpolation breakpoints to the solver as jump times in native models.**
+Parity runs of summer4 models keep summer4's behaviour (no jump times). For models authored in
+summer4rust, a solver option `jumps: Auto | Off` (default `Auto`) feeds the breakpoints of
+`step` and `linear` interpolation, and of hard time switches, to the controller as `jump_ts`.
+- *For:* no rejected steps around kinks (summer4's design note: 97 steps with 49 rejected became
+  45 with 6 rejected on linear input data); each smooth piece is integrated at full order; the
+  step sequence is more stable as parameters move, so less gradient noise at about `rtol`; and
+  with the adjoint differentiating through jump-pinned step boundaries (card S-J), correct
+  gradients for breakpoints that are parameters, including `step`, whose gradient is otherwise
+  exactly zero.
+- *Against:* dense knots (a daily data table) cap the step size at the knot spacing, which can
+  cost more steps than adaptive stepping over gentle kinks. The likelihood is still kinked when
+  a calibrated breakpoint crosses a save or observation time, and Hessians are still
+  discontinuous. Calibrated breakpoints must stay ordered.
+- *Recommendation:* `Auto` with a density guard: pin only breakpoints sparser than a threshold,
+  or those that are parameters. Steer calibrated changes to smooth Hermite interpolation and ramps
+  (0004), which need no jump times and also give smooth Hessians.
