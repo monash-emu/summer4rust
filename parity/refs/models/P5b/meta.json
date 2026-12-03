@@ -1,0 +1,249 @@
+{
+ "schema_version": 1,
+ "case": "P5b",
+ "source": "docs/guide/05-stratification.ipynb (cells 14-16)",
+ "description": "Ragged stratification (stage x focus on 'active') = 4 compartments, dynamic split {low: 1-p, high: p}, Multiply(where=focus['high']) with a Param. Default Tsit5/PID, dt 1.0, t in [0, 60].",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "stage",
+   "traits": [
+    "incipient",
+    "active",
+    "cleared"
+   ]
+  },
+  {
+   "name": "focus",
+   "traits": [
+    "low",
+    "high"
+   ]
+  }
+ ],
+ "compartments": [
+  "stage=incipient",
+  "stage=active_focus=low",
+  "stage=active_focus=high",
+  "stage=cleared"
+ ],
+ "flow_order": [
+  "clearance",
+  "progression"
+ ],
+ "flows": [
+  {
+   "name": "clearance",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "FieldRef(path=('clearance_rate',))",
+   "adjustments": [
+    "Multiply(value=FieldRef(path=('high_focus_clearance',)), where=Trait(property='focus', name='high', code=1), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0"
+   ]
+  },
+  {
+   "name": "progression",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "FieldRef(path=('progression_rate',))",
+   "adjustments": [],
+   "adjust_masks": [],
+   "dynamic_split": {
+    "names": [
+     "focus"
+    ],
+    "traits": [
+     [
+      "low",
+      "high"
+     ]
+    ],
+    "values": [
+     [
+      "BinOp(op='sub', left=Const(value=1.0), right=FieldRef(path=('prop_infectious',)))",
+      "FieldRef(path=('prop_infectious',))"
+     ]
+    ],
+    "n_groups": 1
+   }
+  }
+ ],
+ "hoist_table": [
+  {
+   "slot": 0,
+   "part": "value",
+   "node": "BinOp(op='sub', left=Const(value=1.0), right=FieldRef(path=('prop_infectious',)))"
+  }
+ ],
+ "init_plan": {
+  "prop_names": [
+   "stage",
+   "focus"
+  ],
+  "base_selectors": [
+   "Trait(property='stage', name='incipient', code=0)"
+  ],
+  "n_splits": 0
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "progression_rate": 0.1,
+    "prop_infectious": 0.3,
+    "clearance_rate": 0.2,
+    "high_focus_clearance": 0.5
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 60.0,
+    "dt": 1.0,
+    "steps": 60,
+    "max_steps": 4096,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 33,
+    "accepted": 31,
+    "rejected": 2,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      61,
+      4
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "progression_by_focus",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      61,
+      2
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "active_by_focus",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      61,
+      2
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "progression_by_focus",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      61,
+      2
+     ],
+     "labels": [
+      "focus=low",
+      "focus=high"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "active_by_focus",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      61,
+      2
+     ],
+     "labels": [
+      "focus=low",
+      "focus=high"
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "output_set": {
+    "progression_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(('side', 'dest'),), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='progression', where=None, group_by=None), name=None, value=...",
+    "active_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=Compartments(where=Trait(property='stage', name='active', code=1), group_by=None), name=Non..."
+   }
+  }
+ ],
+ "notes": []
+}

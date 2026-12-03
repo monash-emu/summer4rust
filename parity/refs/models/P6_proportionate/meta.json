@@ -1,0 +1,242 @@
+{
+ "schema_version": 1,
+ "case": "P6_proportionate",
+ "source": "docs/guide/06-mixing.ipynb (cells 2-8)",
+ "description": "SIR x age(3) = 9 compartments; FOI group_by=age with a static row-normalised MixingMatrix (proportionate); TraitChain ageing (rates 1/15, 1/45); default EVERYTHING plan on the dt=1 grid (201 saves); default Tsit5/PID; t in [0, 200].",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "state",
+   "traits": [
+    "S",
+    "I",
+    "R"
+   ]
+  },
+  {
+   "name": "age",
+   "traits": [
+    "child",
+    "adult",
+    "elder"
+   ]
+  }
+ ],
+ "compartments": [
+  "state=S_age=child",
+  "state=S_age=adult",
+  "state=S_age=elder",
+  "state=I_age=child",
+  "state=I_age=adult",
+  "state=I_age=elder",
+  "state=R_age=child",
+  "state=R_age=adult",
+  "state=R_age=elder"
+ ],
+ "flow_order": [
+  "ageing",
+  "infection",
+  "recovery"
+ ],
+ "flows": [
+  {
+   "name": "ageing",
+   "kind": "transition",
+   "n_edges": 6,
+   "absolute": false,
+   "rate": "Const(value=1.0)",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "infection",
+   "kind": "transition",
+   "n_edges": 3,
+   "absolute": false,
+   "rate": "ForceOfInfection(name='foi', infectious=Trait(property='state', name='I', code=1), group_by=Property(name='age', traits=('child', 'adult', 'elder')), mixing=MixingMatrix(prop=Property(name='age', traits=('child', 'adult', 'elder')), matrix=ArrayConst(value=array([[0.33333333, 0.33333333, 0.33333333],\n       [0.33333333, 0.33333333, 0.33333333],\n       [0.33333333, 0.33333333, 0.33333333]])), normalize=<MixingNormalize.ROWS: 'rows'>, check_reciprocal=False, _static=array([[0.33333333, 0.33333333, 0.33333333],\n       [0.33333333, 0.33333333, 0.33333333],\n       [0.33333333, 0.33333333, 0.3333...",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "recovery",
+   "kind": "transition",
+   "n_edges": 3,
+   "absolute": false,
+   "rate": "Const(value=0.2)",
+   "adjustments": [],
+   "adjust_masks": []
+  }
+ ],
+ "hoist_table": [],
+ "init_plan": {
+  "prop_names": [
+   "state",
+   "age"
+  ],
+  "base_selectors": [
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='child', code=0))",
+   "And(left=Trait(property='state', name='I', code=1), right=Trait(property='age', name='child', code=0))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='adult', code=1))",
+   "And(left=Trait(property='state', name='S', code=0), right=Trait(property='age', name='elder', code=2))"
+  ],
+  "n_splits": 0
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "contact_rate": 0.6
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 200.0,
+    "dt": 1.0,
+    "steps": 200,
+    "max_steps": 12800,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 109,
+    "accepted": 104,
+    "rejected": 5,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      201,
+      9
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "ageing",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      201,
+      6
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "infection",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      201,
+      3
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "recovery",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      201,
+      3
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "foi",
+     "dims": [
+      "time",
+      "age"
+     ],
+     "shape": [
+      201,
+      3
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "infection_by_age_source",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      201,
+      3
+     ],
+     "labels": [
+      "age=child",
+      "age=adult",
+      "age=elder"
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   }
+  }
+ ],
+ "notes": []
+}
