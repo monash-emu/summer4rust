@@ -106,3 +106,20 @@ Smaller questions to settle when the outputs card is specified (research E §7):
 - the `-1e30` failure sentinel: keep it, or also return an explicit failure flag on the Rust path;
 - how exactly `to_frame()` column names and `to_pandas()` datetime indexes must match;
 - a special-functions dependency (`lgamma`, `digamma`) for NegativeBinomial2 gradients.
+
+## From the phase-2 spec (`docs/specs/expr-model-tape.md`)
+
+The design agent found more break candidates (N1–N16 in the spec). Most are small or behaviour-
+preserving. The ones that need a maintainer's eye:
+
+- **N3 (overrides B18):** summer4 picks entry-flow weight groups from the rate expression's
+  *syntax*. A rule based on value kinds (B18 as written) would give different numbers for rates
+  wrapped in `TableInterp`, a unary op or an interpolation. *Recommendation:* keep summer4's rule
+  for parity; withdraw B18.
+- **N4 (summer4 bug):** `Split` mapping weights are stacked in key order but indexed by trait code.
+  Rust uses trait order. *Recommendation:* report upstream; summer4rust matches summer4 once fixed.
+- **N5:** a scalar `Reduce(where)` keeps only rows where the selector is True, while a grouped
+  `Reduce` and the force of infection keep True and Unknown. Ported as is; worth confirming it's
+  intended upstream.
+- **N6, N16:** array parameter shapes are declared at compile time; extra (unused) parameters need
+  a policy (error, warning or ignore).
