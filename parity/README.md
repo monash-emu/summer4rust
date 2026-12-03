@@ -86,6 +86,34 @@ the target and likelihood description (`l5`).
 | `L4.<run>.<output>`, `.times` | L4 | evaluated `OutputSet` outputs (and `Result` post-ops) |
 | `L5.theta`, `L5.log_likelihood`, `L5.grad`, `L5.obs_*` | L5 (P7) | log-likelihood and its gradient at 3 parameter points |
 | `L5.<run>.loss`, `L5.<run>.grad_scale` | L5-like (P1) | gradient of the y0-scale loss from `tests/helpers/loss.py` |
+| `L5.<run>.saves_loss`, `.saves_grad.<param>` (0-d) | L5-like (P2, P5a, P6 x2 main; P7 truth) | `jax.grad` of `sum_key sum(w * saves[key])`, `w[i][j] = 1 + 0.01 i + 0.1 j` (`i` the time index, `j` the row-major flat index over the trailing axes) |
+| `L5.<run>.outputs_loss`, `.outputs_grad.<param>` (0-d) | L5-like (P5a main, P7 truth) | the same loss over the evaluated `OutputSet` outputs |
+
+`meta.json` also holds `diffrax_result_codes` (`successful`, `max_steps_reached`).
+
+## Special functions: `refs/special.npz`
+
+Written by `tools/export_special.py` (JAX 0.6, numpyro 0.18, float64) for the Rust special
+functions and likelihood kernels: `x`, `gammaln`, `digamma` (207 points, 1e-3 to 1e5, with 0.5, 1, 2
+and 7.999, 8, 8.001); `betaln.{a,b,value,da,db}` (30 x 30 grid, `[i_a, j_b]`); and per
+likelihood `normal`, `poisson`, `negbin` (50 triples each, `y = 0` included): `.y`, `.mu`,
+`.scale`, `.logp`, `.dmu`, `.dscale`. JAX's `betaln` is exact to rounding for `max(a, b) < 8`;
+for `max(a, b) >= 8` its `algdiv` series differs from the exact value by up to about 1e-6, so a Rust
+port must copy JAX's formula to match it.
+
+## Posterior: `refs/posterior/P7.json`
+
+Written by `tools/export_posterior.py`: summer4's own numpyro NUTS on P7 (4 chains, vectorized,
+500 warmup, 1000 draws, `PRNGKey(0)`, default tree depth). Per site: `mean`, `sd`, `q05`, `q50`,
+`q95`, `ess`, `mcse_mean`, `r_hat`; plus divergences and wall time.
+
+## Reproducibility
+
+Two runs of the same exporter agree to rounding, not bitwise: XLA's CPU reductions are not
+bitwise reproducible, and the PID step-size controller amplifies that into accepted step times
+that differ by up to ~2e-9 between runs (`lotka_tsit5_tight`; 2.6e-10 for `lotka_tsit5`), while
+states and gradients agree to ~1e-13. Step times are therefore not a tight target; compare
+states, not step times, below rtol ~1e-7. The sanity tests check reproducibility at those levels.
 
 Public API only. Not reachable: adjustment multiplier values as arrays, the initial-population
 split plan internals, and expression trees as data (only `repr` strings are exported).

@@ -120,6 +120,10 @@
    "expression trees as structured data; only repr strings"
   ]
  },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
  "runs": [
   {
    "name": "main",

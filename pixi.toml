@@ -44,7 +44,9 @@ JAX_ENABLE_X64 = "1"
 JAX_PLATFORMS = "cpu"
 
 [feature.parity.tasks]
-parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all", description = "Regenerate every parity reference (solver and summer4 model exports)" }
+parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all && python tools/export_special.py && python tools/export_posterior.py", description = "Regenerate every parity reference (solver, summer4 model exports, special functions, P7 posterior)" }
+special-ref = { cmd = "python tools/export_special.py", description = "Regenerate parity/refs/special.npz (JAX/numpyro special functions and likelihood kernels)" }
+posterior-ref = { cmd = "python tools/export_posterior.py", description = "Regenerate parity/refs/posterior/P7.json (summer4 numpyro NUTS on P7, about 2 minutes)" }
 smooth-ref = { cmd = "python tools/export_smooth.py", description = "Regenerate parity/refs/smooth from summer4 smooth.py at the pinned commit (set SUMMER4_REPO or SMOOTH_PY, else it downloads it)" }
 parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
 
