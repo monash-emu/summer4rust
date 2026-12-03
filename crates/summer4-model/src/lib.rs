@@ -7,6 +7,7 @@
 pub mod actualize;
 pub mod adjust;
 pub mod compiled;
+pub mod diagnostics;
 pub mod error;
 pub mod flow;
 pub mod init;
@@ -21,6 +22,7 @@ pub mod topo;
 pub use actualize::{CHAIN_RATE_PRECEDENCE, actualize, entry_group_property};
 pub use adjust::{Adjustment, canonical_adjustments};
 pub use compiled::CompiledModel;
+pub use diagnostics::{Diagnostic, DiscontinuityOn, HardSource, JumpSource, RootLoc, Severity};
 pub use error::ModelError;
 pub use flow::{EntryFlow, ExitFlow, Flow, FlowEdges, FlowKind, PairCodes, TransitionFlow};
 pub use init::{

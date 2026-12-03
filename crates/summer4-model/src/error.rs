@@ -159,6 +159,9 @@ pub enum ModelError {
     NotScalar { what: String, kind: String },
     #[error("MixingMatrix for {prop} is not reciprocal: max |K_ab N_a - K_ba N_b| = {max_diff}.")]
     NotReciprocal { prop: String, max_diff: String },
+    // ---- condition diagnostics (card C1)
+    #[error("{message}")]
+    HardConditionsRefused { message: String },
 }
 
 impl ModelError {
