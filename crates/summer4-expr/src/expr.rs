@@ -6,13 +6,14 @@ use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::sync::Arc;
 
-use summer4_taxonomy::{Property, Selector};
+use summer4_taxonomy::{EdgeSelector, Property, Selector, Side};
 
 use crate::error::ExprError;
 use crate::foi::ForceOfInfection;
-use crate::node::{FlowReduce, InterpKind, NdArray, Node, NodeRef, py_float_repr};
+use crate::node::{F64Bits, FlowReduce, InterpKind, NdArray, Node, NodeRef, py_float_repr};
 use crate::ops::{BinaryOp, UnaryOp};
 use crate::param::ParamPath;
+use crate::post::{IntegrateRule, OutputSelector, PostOpKind, PropName, Quantity, RollingHow};
 use crate::stage::{AtMost, Join, Post, Run, Stage, StageKind, Step, stage};
 
 /// A rate expression whose stage `S` is checked by the compiler.
@@ -205,8 +206,264 @@ impl From<Expr<Run>> for Expr<Post> {
     }
 }
 impl From<Expr<Step>> for Expr<Post> {
+    /// A step expression becomes a saved-expression leaf (`Saved(SavedExpr)`), so it is solved
+    /// for and saved, then read after the run.
     fn from(e: Expr<Step>) -> Self {
-        e.up()
+        e.saved()
+    }
+}
+impl From<Quantity> for Expr<Post> {
+    fn from(q: Quantity) -> Self {
+        Expr::from_parts(Node::Saved(q))
+    }
+}
+
+impl Expr<Step> {
+    /// Save this expression over the run and read it after the solve (a `SavedExpr` leaf).
+    pub fn saved(self) -> Expr<Post> {
+        Expr::from_parts(Node::Saved(Quantity::SavedExpr {
+            expr: self.node,
+            over: None,
+        }))
+    }
+}
+
+/// A saved quantity as a post expression (a `Saved` leaf).
+pub fn saved(q: Quantity) -> Expr<Post> {
+    q.into()
+}
+
+/// `Compartments(where=where_)`, ungrouped.
+pub fn compartments(where_: Option<Selector>) -> Expr<Post> {
+    saved(Quantity::Compartments {
+        where_,
+        group_by: None,
+    })
+}
+
+/// `FlowMass(flow)`.
+pub fn flow_mass(flow: &str) -> Expr<Post> {
+    saved(Quantity::FlowMass {
+        flows: [Arc::<str>::from(flow)].into_iter().collect(),
+        where_: None,
+        group_by: None,
+    })
+}
+
+/// `outputs.ref(name)`: another output of the set, by name.
+///
+/// A post-stage expression is not a step expression, so it cannot be a flow rate or an
+/// adjustment value (decision 0001):
+///
+/// ```compile_fail
+/// use summer4_expr::{Expr, Step, output_ref};
+/// let _rate: Expr<Step> = output_ref("x").into();
+/// ```
+///
+/// ```compile_fail
+/// use summer4_expr::{Expr, Step, output_ref};
+/// fn flow_rate(_: impl Into<Expr<Step>>) {}
+/// flow_rate(output_ref("x"));
+/// ```
+///
+/// Mixing stages joins to `Post`; a step operand is saved, a run operand is a closed root:
+///
+/// ```
+/// use summer4_expr::{Expr, Post, output_ref, param, time};
+/// let e: Expr<Post> = output_ref("x") * param("beta") + time();
+/// assert!(e.coerce().is_ok());
+/// ```
+pub fn output_ref(name: &str) -> Expr<Post> {
+    Expr::from_parts(Node::OutputRef(Arc::from(name)))
+}
+
+/// Rewrite `node` so every maximal non-post subtree below a post node is a leaf: a `Step`
+/// subtree becomes `Saved(SavedExpr)`, a `Run` subtree stays (a closed root of the post tape).
+fn coerce_node(node: &NodeRef) -> Result<NodeRef, ExprError> {
+    match stage(node) {
+        StageKind::Run => Ok(node.clone()),
+        StageKind::Step => Ok(Arc::new(Node::Saved(Quantity::SavedExpr {
+            expr: node.clone(),
+            over: None,
+        }))),
+        StageKind::Post => Ok(match &**node {
+            Node::Saved(_) | Node::OutputRef(_) => node.clone(),
+            Node::Unary { op, arg } => Arc::new(Node::Unary {
+                op: *op,
+                arg: coerce_node(arg)?,
+            }),
+            Node::Binary { op, lhs, rhs } => Arc::new(Node::Binary {
+                op: *op,
+                lhs: coerce_node(lhs)?,
+                rhs: coerce_node(rhs)?,
+            }),
+            Node::PostOp { op, arg } => Arc::new(Node::PostOp {
+                op: op.clone(),
+                arg: coerce_node(arg)?,
+            }),
+            other => {
+                let r = other.py_repr();
+                let name = r.split('(').next().unwrap_or("this node").to_string();
+                return Err(ExprError::PostUnsupported { node: name });
+            }
+        }),
+    }
+}
+
+impl Expr<Post> {
+    fn post_op(&self, op: PostOpKind) -> Expr<Post> {
+        Expr::from_parts(Node::PostOp {
+            op,
+            arg: self.node.clone(),
+        })
+    }
+
+    /// Rewrite maximal non-post subtrees as the post tape expects (spec §6.3): an `Expr<Step>`
+    /// operand becomes a saved-expression leaf; an `Expr<Run>` operand stays and is a closed
+    /// root. Idempotent. Fails for a post node that is neither arithmetic, a unary function nor
+    /// a post op (an interpolation of an output, say).
+    pub fn coerce(&self) -> Result<Expr<Post>, ExprError> {
+        Ok(Expr::from_parts_ref(coerce_node(&self.node)?))
+    }
+
+    /// True when the tree has a saved leaf, an output reference or a post op (it denotes an
+    /// output, not a bare constant or run-stage value).
+    pub fn is_output(&self) -> bool {
+        stage(&self.node) == StageKind::Post
+    }
+
+    /// Saved-quantity leaves in pre-order (`children()` order), with repeats.
+    pub fn leaves(&self) -> Vec<Quantity> {
+        let mut out = Vec::new();
+        walk(&self.node, &mut |n| {
+            if let Node::Saved(q) = n {
+                out.push(q.clone());
+            }
+        });
+        out
+    }
+
+    /// Names of the outputs this expression refers to, in walk order, with repeats.
+    pub fn refs(&self) -> Vec<Arc<str>> {
+        let mut out = Vec::new();
+        walk(&self.node, &mut |n| {
+            if let Node::OutputRef(r) = n {
+                out.push(r.clone());
+            }
+        });
+        out
+    }
+
+    /// `select(sel)` on compartments (or group or property traits).
+    pub fn select(&self, sel: Selector) -> Expr<Post> {
+        self.post_op(PostOpKind::Select(OutputSelector::Compartments(sel)))
+    }
+
+    /// `select(sel)` on edges.
+    pub fn select_edges(&self, sel: EdgeSelector) -> Expr<Post> {
+        self.post_op(PostOpKind::Select(OutputSelector::Edges(sel)))
+    }
+
+    /// `select(mask)` with a boolean mask over the strata axis.
+    pub fn select_mask(&self, mask: &[bool]) -> Expr<Post> {
+        self.post_op(PostOpKind::Select(OutputSelector::Mask(mask.into())))
+    }
+
+    /// `sum_by(*props)`; with no properties, the total.
+    pub fn sum_by<P: PropName>(&self, props: &[P]) -> Expr<Post> {
+        if props.is_empty() {
+            return self.total();
+        }
+        self.post_op(PostOpKind::SumBy {
+            props: props.iter().map(|p| p.prop_name()).collect(),
+            side: None,
+        })
+    }
+
+    /// `sum_by(*props, side=side)`.
+    pub fn sum_by_side<P: PropName>(&self, props: &[P], side: Side) -> Expr<Post> {
+        self.post_op(PostOpKind::SumBy {
+            props: props.iter().map(|p| p.prop_name()).collect(),
+            side: Some(side),
+        })
+    }
+
+    /// `sum_by()`: sum over the strata axis.
+    pub fn total(&self) -> Expr<Post> {
+        self.post_op(PostOpKind::Total)
+    }
+
+    /// `rolling(window, how, center, min_periods)`.
+    pub fn rolling(
+        &self,
+        window: usize,
+        how: RollingHow,
+        center: bool,
+        min_periods: Option<usize>,
+    ) -> Expr<Post> {
+        self.post_op(PostOpKind::Rolling {
+            window,
+            how,
+            center,
+            min_periods,
+        })
+    }
+
+    /// `cumsum(start, end)` (model times).
+    pub fn cumsum(&self, start: Option<f64>, end: Option<f64>) -> Expr<Post> {
+        self.post_op(PostOpKind::CumSum {
+            start: start.map(F64Bits),
+            end: end.map(F64Bits),
+        })
+    }
+
+    /// `cumulative_integral(start, end)` (model times).
+    pub fn cumulative_integral(&self, start: Option<f64>, end: Option<f64>) -> Expr<Post> {
+        self.post_op(PostOpKind::CumulativeIntegral {
+            start: start.map(F64Bits),
+            end: end.map(F64Bits),
+        })
+    }
+
+    /// `midpoint()`.
+    pub fn midpoint(&self) -> Expr<Post> {
+        self.post_op(PostOpKind::Midpoint)
+    }
+
+    /// `integrate_intervals(rule)`.
+    pub fn integrate_intervals(&self, rule: IntegrateRule) -> Expr<Post> {
+        self.post_op(PostOpKind::IntegrateIntervals(rule))
+    }
+
+    /// `integrate(rule)`.
+    pub fn integrate(&self, rule: IntegrateRule) -> Expr<Post> {
+        self.post_op(PostOpKind::Integrate(rule))
+    }
+
+    /// `at(t)`.
+    pub fn at(&self, t: f64) -> Expr<Post> {
+        self.post_op(PostOpKind::At(F64Bits(t)))
+    }
+
+    /// `at_times(ts)`.
+    pub fn at_times(&self, ts: &[f64]) -> Expr<Post> {
+        self.post_op(PostOpKind::AtTimes(
+            ts.iter().copied().map(F64Bits).collect(),
+        ))
+    }
+}
+
+impl<S: Stage> Expr<S> {
+    /// A pointwise unary function by op.
+    pub fn unary_op(&self, op: UnaryOp) -> Expr<S> {
+        self.unary(op)
+    }
+}
+
+fn walk(node: &NodeRef, f: &mut dyn FnMut(&Node)) {
+    f(node);
+    for c in node.children() {
+        walk(c, f);
     }
 }
 impl<S: Stage> From<f64> for Expr<S> {

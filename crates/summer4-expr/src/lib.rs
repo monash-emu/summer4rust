@@ -25,8 +25,9 @@ pub use cond::{
 };
 pub use error::ExprError;
 pub use expr::{
-    Expr, Operand, array, capture, constant, field, flow_ref, foi, gaussian_pulse, linear, lookup,
-    param, piecewise, reduce, reduce_by, sigmoidal, state, step, table_interp, time,
+    Expr, Operand, array, capture, compartments, constant, field, flow_mass, flow_ref, foi,
+    gaussian_pulse, linear, lookup, output_ref, param, piecewise, reduce, reduce_by, saved,
+    sigmoidal, state, step, table_interp, time,
 };
 pub use foi::{
     FoiKind, ForceOfInfection, InfectiousnessNormalize, MixingMatrix, MixingNormalize, MixingSource,

@@ -1,5 +1,6 @@
-//! Post-stage data types used by nodes (spec §2.9, §7). `PostOpKind` is an outline: the full
-//! output spec is Phase 3 and may extend it.
+//! Post-stage data types used by nodes (spec §2.9, §6.1): saved quantities and the post ops of
+//! `Expr<Post>`. Start and end times of an op are model times; the post tape resolves them
+//! against the output's save axis.
 
 use std::sync::Arc;
 
@@ -56,21 +57,32 @@ pub enum IntegrateRule {
     Simpson,
 }
 
-/// Post-stage operations (summer4 plan step 38 names, `results/output.py` semantics).
+/// Which columns of an output a `select` keeps.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum OutputSelector {
+    /// Compartment (or group, or property) traits where the selector is Kleene-true.
+    Compartments(Selector),
+    /// Edges where the edge selector is true.
+    Edges(EdgeSelector),
+    /// An explicit boolean mask over the strata axis.
+    Mask(Arc<[bool]>),
+}
+
+/// Post-stage operations (`results/output.py` semantics; spec §6.1).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PostOpKind {
-    /// Gather compartments matching a selector.
-    Select(Selector),
-    /// Segment sum over properties, optionally on one side of edges.
+    /// Keep some columns of the strata axis.
+    Select(OutputSelector),
+    /// Segment sum over properties (non-empty), optionally on one side of the edges.
     SumBy {
         /// Property names kept.
         props: Box<[Arc<str>]>,
         /// Edge side, for flow quantities.
         side: Option<Side>,
     },
-    /// Sum over the last axis.
+    /// Sum over the strata axis.
     Total,
-    /// Rolling window.
+    /// Rolling window along time.
     Rolling {
         /// Window length.
         window: usize,
@@ -78,38 +90,76 @@ pub enum PostOpKind {
         how: RollingHow,
         /// Centre the window.
         center: bool,
-        /// Minimum observations (NaN below).
-        min_periods: usize,
+        /// Minimum observations (NaN below); `None` is `window`.
+        min_periods: Option<usize>,
     },
-    /// Cumulative sum over `[i0, i1)`.
+    /// Cumulative sum over the save window `[start, end]`.
     CumSum {
-        /// First index.
-        i0: usize,
-        /// End index.
-        i1: usize,
+        /// First model time kept.
+        start: Option<F64Bits>,
+        /// Last model time kept.
+        end: Option<F64Bits>,
     },
-    /// Cumulative trapezoid integral over `[i0, i1)`.
+    /// Cumulative trapezoid integral over `[start, end]`.
     CumulativeIntegral {
-        /// First index.
-        i0: usize,
-        /// End index.
-        i1: usize,
+        /// First model time.
+        start: Option<F64Bits>,
+        /// Last model time.
+        end: Option<F64Bits>,
     },
-    /// Midpoint values.
+    /// summer2's midpoint convention for flows.
     Midpoint,
-    /// Integrate between interval ends.
+    /// One integral per save interval.
     IntegrateIntervals(IntegrateRule),
-    /// Integrate over `[i0, i1)`.
-    Integrate {
-        /// Rule.
-        rule: IntegrateRule,
-        /// First index.
-        i0: usize,
-        /// End index.
-        i1: usize,
-    },
+    /// The integral over the whole axis (time-free result).
+    Integrate(IntegrateRule),
     /// Linear interpolation at times.
     AtTimes(Arc<[F64Bits]>),
-    /// Value at one time.
+    /// The value at the nearest save time (time-free result).
     At(F64Bits),
+}
+
+impl PostOpKind {
+    /// The method name summer4 uses in its error messages.
+    pub fn method(&self) -> &'static str {
+        match self {
+            PostOpKind::Select(_) => "select",
+            PostOpKind::SumBy { .. } => "sum_by",
+            PostOpKind::Total => "total",
+            PostOpKind::Rolling { .. } => "rolling",
+            PostOpKind::CumSum { .. } => "cumsum",
+            PostOpKind::CumulativeIntegral { .. } => "cumulative_integral",
+            PostOpKind::Midpoint => "midpoint",
+            PostOpKind::IntegrateIntervals(_) => "integrate_intervals",
+            PostOpKind::Integrate(_) => "integrate",
+            PostOpKind::AtTimes(_) => "at_times",
+            PostOpKind::At(_) => "at",
+        }
+    }
+}
+
+/// Something naming a property: a `&str`, a `String` or a [`Property`] (by reference).
+pub trait PropName {
+    /// The property's name.
+    fn prop_name(&self) -> Arc<str>;
+}
+impl PropName for &str {
+    fn prop_name(&self) -> Arc<str> {
+        Arc::from(*self)
+    }
+}
+impl PropName for String {
+    fn prop_name(&self) -> Arc<str> {
+        Arc::from(self.as_str())
+    }
+}
+impl PropName for &Property {
+    fn prop_name(&self) -> Arc<str> {
+        self.name_arc().clone()
+    }
+}
+impl PropName for Property {
+    fn prop_name(&self) -> Arc<str> {
+        self.name_arc().clone()
+    }
 }

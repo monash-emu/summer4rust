@@ -119,6 +119,11 @@ pub enum ExprError {
     UnknownFlow { name: String },
     #[error("Kind inference is not defined for post-stage node {node}.")]
     PostKind { node: &'static str },
+    #[error(
+        "A post-stage expression cannot go through {node}: only arithmetic, unary functions and \
+         post operations apply to outputs."
+    )]
+    PostUnsupported { node: String },
     #[error("Parameters have no field {}.", .path.py_repr())]
     MissingParam { path: ParamPath },
     #[error("Parameter {} has shape {}, expected {}.", .path.py_repr(), shape_repr(.got), shape_repr(.expected))]

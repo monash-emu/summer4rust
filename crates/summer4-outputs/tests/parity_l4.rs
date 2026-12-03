@@ -9,9 +9,10 @@
 //! `parity/refs` is absent.
 
 use summer4_expr::ParamPath;
+use summer4_expr::{compartments, constant, flow_mass, output_ref};
 use summer4_model::{CompileOptions, RunSpec, SavePlan};
 use summer4_outputs::likelihood::{Aggregate, FAILURE_LOGLIK, Likelihood, LogLikStatus};
-use summer4_outputs::{OutputSet, PostExpr, ProblemBuilder, Target, TargetSet};
+use summer4_outputs::{OutputSet, ProblemBuilder, Target, TargetSet};
 use summer4_parity::equivalence::assert_equivalent;
 use summer4_parity::npz::{get1, open_case};
 use summer4_parity::outputs::{l4_names, load_output_refs, run_params, tsit5_run};
@@ -30,51 +31,42 @@ fn outputs_for(case: &str) -> OutputSet {
                 "predator_birth",
                 "predator_death",
             ] {
-                o.set(f, PostExpr::flow_mass(f).sum_by(&[]), true).unwrap();
+                o.set(f, flow_mass(f).total(), true).unwrap();
             }
         }
         "P5a" => {
             let state = prop("state", &["S", "I", "R"]);
-            o.set(
-                "infectious",
-                PostExpr::compartments(Some(sel(&state, "I"))),
-                true,
-            )
-            .unwrap();
+            o.set("infectious", compartments(Some(sel(&state, "I"))), true)
+                .unwrap();
             o.set(
                 "infectious_by_age",
-                PostExpr::output_ref("infectious").sum_by(&["age"]),
+                output_ref("infectious").sum_by(&["age"]),
                 true,
             )
             .unwrap();
-            o.set(
-                "infectious_total",
-                PostExpr::output_ref("infectious").sum_by(&[]),
-                true,
-            )
-            .unwrap();
+            o.set("infectious_total", output_ref("infectious").total(), true)
+                .unwrap();
             o.set(
                 "population_by_age",
-                PostExpr::compartments(None).sum_by(&["age"]),
+                compartments(None).sum_by(&["age"]),
                 true,
             )
             .unwrap();
             o.set(
                 "prevalence_by_age",
-                PostExpr::output_ref("infectious_by_age")
-                    / PostExpr::output_ref("population_by_age"),
+                output_ref("infectious_by_age") / output_ref("population_by_age"),
                 true,
             )
             .unwrap();
             o.set(
                 "incidence_by_age",
-                PostExpr::flow_mass("infection").sum_by_side(&["age"], Side::Dest),
+                flow_mass("infection").sum_by_side(&["age"], Side::Dest),
                 true,
             )
             .unwrap();
             o.set(
                 "infected_so_far",
-                PostExpr::output_ref("incidence_by_age").cumulative_integral(None, None),
+                output_ref("incidence_by_age").cumulative_integral(None, None),
                 true,
             )
             .unwrap();
@@ -83,13 +75,13 @@ fn outputs_for(case: &str) -> OutputSet {
             let stage = prop("stage", &["incipient", "active", "cleared"]);
             o.set(
                 "progression_by_focus",
-                PostExpr::flow_mass("progression").sum_by_side(&["focus"], Side::Dest),
+                flow_mass("progression").sum_by_side(&["focus"], Side::Dest),
                 true,
             )
             .unwrap();
             o.set(
                 "active_by_focus",
-                PostExpr::compartments(Some(sel(&stage, "active"))).sum_by(&["focus"]),
+                compartments(Some(sel(&stage, "active"))).sum_by(&["focus"]),
                 true,
             )
             .unwrap();
@@ -97,18 +89,14 @@ fn outputs_for(case: &str) -> OutputSet {
         "P6_proportionate" | "P6_assortative" => {
             o.set(
                 "infection_by_age_source",
-                PostExpr::flow_mass("infection").sum_by_side(&["age"], Side::Source),
+                flow_mass("infection").sum_by_side(&["age"], Side::Source),
                 true,
             )
             .unwrap();
         }
         "P7" => {
-            o.set(
-                "new_infections",
-                PostExpr::flow_mass("infection").sum_by(&[]),
-                true,
-            )
-            .unwrap();
+            o.set("new_infections", flow_mass("infection").total(), true)
+                .unwrap();
         }
         _ => unreachable!(),
     }
@@ -325,13 +313,12 @@ fn failed_solve_gives_the_failure_value_and_status() {
 #[test]
 fn bindings_plan_topo_and_errors() {
     let mut o = OutputSet::new();
-    assert!(o.set("", PostExpr::flow_mass("f"), true).is_err());
-    let e = o.set("c", PostExpr::constant(2.0), true).unwrap_err();
+    assert!(o.set("", flow_mass("f"), true).is_err());
+    let e = o.set("c", constant(2.0), true).unwrap_err();
     assert!(e.to_string().contains("is a constant"), "{e}");
-    o.set("a", PostExpr::flow_mass("f").total(), true).unwrap();
-    o.set("b", PostExpr::output_ref("a") * 2.0, true).unwrap();
-    o.set("a2", PostExpr::flow_mass("f").total(), false)
-        .unwrap();
+    o.set("a", flow_mass("f").total(), true).unwrap();
+    o.set("b", output_ref("a") * 2.0, true).unwrap();
+    o.set("a2", flow_mass("f").total(), false).unwrap();
     // a and a2 read the same quantity: one binding, keyed by the first name.
     let b = o.bindings();
     assert_eq!(b.len(), 1);
@@ -340,7 +327,7 @@ fn bindings_plan_topo_and_errors() {
     let plan = o.plan(&SavePlan::default()).unwrap();
     assert_eq!(plan.requests.len(), 1);
     // A different quantity under a taken key is refused.
-    let base = SavePlan::default().with("a", PostExpr::flow_mass("g").leaves()[0].clone());
+    let base = SavePlan::default().with("a", flow_mass("g").leaves()[0].clone());
     assert!(
         o.plan(&base)
             .unwrap_err()
@@ -349,14 +336,14 @@ fn bindings_plan_topo_and_errors() {
     );
     // Cycles and missing names.
     let mut c = OutputSet::new();
-    c.set("x", PostExpr::output_ref("y"), true).unwrap();
-    c.set("y", PostExpr::output_ref("x"), true).unwrap();
+    c.set("x", output_ref("y"), true).unwrap();
+    c.set("y", output_ref("x"), true).unwrap();
     assert_eq!(
         c.topo().unwrap_err().to_string(),
         "OutputSet cycle: x -> y -> x."
     );
     let mut m = OutputSet::new();
-    m.set("x", PostExpr::output_ref("nope"), true).unwrap();
+    m.set("x", output_ref("nope"), true).unwrap();
     assert_eq!(
         m.topo().unwrap_err().to_string(),
         "OutputSet has no output 'nope'. Known: ['x']."
@@ -377,7 +364,7 @@ fn aggregate_and_fan_out_naming() {
     let names = o
         .fan_out(
             "n",
-            &PostExpr::compartments(None),
+            &compartments(None),
             &[vec![age.clone()], vec![age.clone(), state.clone()]],
             None,
             false,
@@ -403,7 +390,7 @@ fn aggregate_and_fan_out_naming() {
     let dup = OutputSet::new()
         .fan_out(
             "n",
-            &PostExpr::compartments(None),
+            &compartments(None),
             &[vec![age]],
             None,
             false,
@@ -421,14 +408,14 @@ fn aggregate_and_fan_out_naming() {
 fn target_contribute_and_errors() {
     let t = Target::new("k", &[3.0, 1.0], &[1.0, 2.0]).unwrap();
     assert!(Target::new("k", &[1.0], &[1.0, 2.0]).is_err());
-    let plan = SavePlan::default().with("a", PostExpr::flow_mass("f").leaves()[0].clone());
+    let plan = SavePlan::default().with("a", flow_mass("f").leaves()[0].clone());
     let e = t.contribute(&plan).unwrap_err();
     assert!(
         e.to_string()
             .contains("is not in the save plan and no quantity was given. Known keys: ['a']."),
         "{e}"
     );
-    let q = PostExpr::flow_mass("f").leaves()[0].clone();
+    let q = flow_mass("f").leaves()[0].clone();
     let p1 = t
         .clone()
         .with_quantity(q.clone())

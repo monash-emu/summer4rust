@@ -9,49 +9,60 @@ use crate::axes::{AxisName, Labels, Strata, TimeAxis};
 use crate::error::{OutputError, Result};
 use crate::output::{OutMeta, Output};
 
+/// The axes of a save with `width` values per time on `ts`, following its [`SaveAxis`]
+/// (compartments, edges of a flow, a group-by, a property or none). No values are needed, so
+/// the post tape can be compiled before any run.
+///
+/// `model` is the model the save was planned on (its edge maps label `Edges` axes).
+pub fn save_meta(
+    ts: &Arc<[f64]>,
+    width: usize,
+    axis: &SaveAxis,
+    model: &CompiledModel,
+) -> Result<OutMeta> {
+    let strata = match axis {
+        SaveAxis::Scalar => None,
+        SaveAxis::Compartments(pm) => Some(Strata {
+            name: AxisName::Compartment,
+            width,
+            labels: Some(Labels::Map(pm.clone())),
+        }),
+        SaveAxis::Group(pm) => Some(Strata {
+            name: AxisName::Group,
+            width,
+            labels: Some(Labels::Map(pm.clone())),
+        }),
+        SaveAxis::Edges { flow, rows } => {
+            let map = model
+                .edges(flow)
+                .map_err(|e| OutputError::Model(e.to_string()))?;
+            Some(Strata {
+                name: AxisName::Edge,
+                width,
+                labels: Some(Labels::Edges {
+                    map: Arc::new(map.clone()),
+                    rows: rows.clone(),
+                }),
+            })
+        }
+        SaveAxis::Prop(p) => Some(Strata {
+            name: AxisName::Prop(p.name_arc().clone()),
+            width,
+            labels: None,
+        }),
+    };
+    Ok(OutMeta {
+        times: TimeAxis::new(ts.clone()),
+        timed: true,
+        strata,
+    })
+}
+
 impl Output {
     /// The output of one raw save: times are the save's own, the strata axis follows the save's
-    /// [`SaveAxis`] (compartments, edges of a flow, a group-by, a property or none).
-    ///
-    /// `model` is the model the save was planned on (its edge maps label `Edges` axes). Rows the
-    /// solver never reached stay `+inf`.
+    /// [`SaveAxis`] (see [`save_meta`]). Rows the solver never reached stay `+inf`.
     pub fn from_raw(save: &RawSave, model: &CompiledModel) -> Result<Output> {
-        let strata = match &save.axis {
-            SaveAxis::Scalar => None,
-            SaveAxis::Compartments(pm) => Some(Strata {
-                name: AxisName::Compartment,
-                width: save.width,
-                labels: Some(Labels::Map(pm.clone())),
-            }),
-            SaveAxis::Group(pm) => Some(Strata {
-                name: AxisName::Group,
-                width: save.width,
-                labels: Some(Labels::Map(pm.clone())),
-            }),
-            SaveAxis::Edges { flow, rows } => {
-                let map = model
-                    .edges(flow)
-                    .map_err(|e| OutputError::Model(e.to_string()))?;
-                Some(Strata {
-                    name: AxisName::Edge,
-                    width: save.width,
-                    labels: Some(Labels::Edges {
-                        map: Arc::new(map.clone()),
-                        rows: rows.clone(),
-                    }),
-                })
-            }
-            SaveAxis::Prop(p) => Some(Strata {
-                name: AxisName::Prop(p.name_arc().clone()),
-                width: save.width,
-                labels: None,
-            }),
-        };
-        let meta = OutMeta {
-            times: TimeAxis::new(save.ts.clone()),
-            timed: true,
-            strata,
-        };
+        let meta = save_meta(&save.ts, save.width, &save.axis, model)?;
         Output::new(meta, save.values.clone())
     }
 }

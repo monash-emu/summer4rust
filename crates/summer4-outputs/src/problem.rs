@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
+use summer4_expr::{ExtraParams, NdArray, NodeRef, ParamPath, ParamValues};
 use summer4_model::{CompiledModel, PlanOptions, RawResult, RunSpec, SavePlan, SavedModel};
 use summer4_solve::Status;
 
@@ -21,6 +21,7 @@ use crate::error::{OutputError, Result};
 use crate::likelihood::{LogLikStatus, Scale, apply_failure_rule};
 use crate::output::Output;
 use crate::outputset::OutputSet;
+use crate::post_tape::{PostTape, closed_lens, dedup_closed};
 use crate::targets::TargetSet;
 
 /// What [`Problem::forward`] writes.
@@ -150,10 +151,36 @@ impl<'a> ProblemBuilder<'a> {
                 plan
             }
         };
+        let mut roots: Vec<NodeRef> = match self.outputs {
+            Some(outs) => outs.closed_roots(&outs.keys())?,
+            None => Vec::new(),
+        };
+        for t in &targets.targets {
+            if let Some(Scale::Expr(e)) = t.likelihood.as_ref().and_then(|l| l.scale()) {
+                roots.push(e.node().clone());
+            }
+        }
+        let closed = dedup_closed(&roots);
         let saved = self
             .model
-            .plan_saves(&plan, &PlanOptions::default())
+            .plan_saves(
+                &plan,
+                &PlanOptions {
+                    closed: closed.clone(),
+                    ..PlanOptions::default()
+                },
+            )
             .map_err(|e| OutputError::Model(e.to_string()))?;
+        let tape = match self.outputs {
+            Some(outs) => Some(PostTape::compile(
+                outs,
+                &outs.keys(),
+                &saved,
+                &self.run,
+                &closed,
+            )?),
+            None => None,
+        };
         let layout = saved.params();
         let unknown: Vec<String> = self
             .free
@@ -192,6 +219,8 @@ impl<'a> ProblemBuilder<'a> {
             saved,
             run: self.run,
             outputs: self.outputs.cloned(),
+            closed,
+            tape,
             targets: targets.clone(),
             free,
             n_theta: at,
@@ -218,6 +247,8 @@ pub struct Problem {
     saved: SavedModel,
     run: RunSpec,
     outputs: Option<OutputSet>,
+    closed: Vec<NodeRef>,
+    tape: Option<PostTape>,
     targets: TargetSet,
     free: Vec<FreeParam>,
     n_theta: usize,
@@ -295,39 +326,86 @@ impl Problem {
     /// Solve at `theta` and return the raw saves (a failed solve is not an error: read
     /// `status`).
     pub fn run_raw(&self, theta: &[f64]) -> Result<RawResult> {
+        Ok(self.run_full(theta)?.0)
+    }
+
+    /// [`Problem::run_raw`] and the closed roots' values (concatenated, in [`Problem::closed_roots`]
+    /// order).
+    pub fn run_full(&self, theta: &[f64]) -> Result<(RawResult, Vec<f64>)> {
         let p = self.bind(theta)?;
         let prepared = self
             .saved
             .prepare(&p, self.y0.as_deref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
-        self.saved
+        let raw = self
+            .saved
             .run(&prepared, &self.run)
-            .map_err(|e| OutputError::Model(e.to_string()))
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        Ok((raw, prepared.closed().to_vec()))
     }
 
-    fn outputs_of(&self, raw: &RawResult) -> Result<IndexMap<Arc<str>, Output>> {
-        match &self.outputs {
-            None => Ok(IndexMap::new()),
-            Some(o) => o.evaluate(raw, self.saved.model(), Some(&o.keys())),
-        }
+    /// The closed roots (run-stage expressions the outputs and likelihood scales read), in the
+    /// order of the model's run layout.
+    pub fn closed_roots(&self) -> &[NodeRef] {
+        &self.closed
+    }
+
+    /// The compiled post tape of the output set, if the problem has one.
+    pub fn post_tape(&self) -> Option<&PostTape> {
+        self.tape.as_ref()
+    }
+
+    fn outputs_of(&self, raw: &RawResult, closed: &[f64]) -> Result<IndexMap<Arc<str>, Output>> {
+        let (Some(o), Some(tape)) = (&self.outputs, &self.tape) else {
+            return Ok(IndexMap::new());
+        };
+        let saves: Vec<&[f64]> = tape
+            .save_keys()
+            .iter()
+            .map(|k| {
+                raw.saves
+                    .get(k)
+                    .map(|s| s.values.as_slice())
+                    .ok_or_else(|| OutputError::key(format!("the result has no save '{k}'.")))
+            })
+            .collect::<Result<_>>()?;
+        let mut ws = tape.new_ws();
+        tape.forward(&mut ws, &saves, closed)?;
+        o.keys()
+            .into_iter()
+            .map(|n| Ok((n.clone(), tape.to_output(&ws, &n)?)))
+            .collect()
     }
 
     /// The named outputs (all names, hidden included) and the raw result at `theta`.
     pub fn evaluate(&self, theta: &[f64]) -> Result<Evaluated> {
-        let raw = self.run_raw(theta)?;
-        let outputs = self.outputs_of(&raw)?;
+        let (raw, closed) = self.run_full(theta)?;
+        let outputs = self.outputs_of(&raw, &closed)?;
         Ok(Evaluated { outputs, raw })
     }
 
-    fn resolve_scale(scale: Option<&Scale>) -> Result<f64> {
+    fn resolve_scale(&self, scale: Option<&Scale>, closed: &[f64]) -> Result<f64> {
         match scale {
             None => Ok(0.0),
             Some(Scale::Fixed(v)) => Ok(*v),
-            Some(Scale::Expr(_)) => Err(OutputError::Model(
-                "a likelihood scale given as a parameter expression needs closed roots, which \
-                 arrive with card O4."
-                    .into(),
-            )),
+            Some(Scale::Expr(e)) => {
+                let i = self
+                    .closed
+                    .iter()
+                    .position(|c| **c == **e.node())
+                    .ok_or_else(|| {
+                        OutputError::Model("a likelihood scale is not a closed root.".into())
+                    })?;
+                let lens = closed_lens(self.saved.model());
+                let at: usize = lens[..i].iter().sum();
+                if lens[i] != 1 {
+                    return Err(OutputError::value(format!(
+                        "a likelihood scale must be a scalar, but its expression has {} values.",
+                        lens[i]
+                    )));
+                }
+                Ok(closed[at])
+            }
         }
     }
 
@@ -352,12 +430,13 @@ impl Problem {
         )))
     }
 
-    fn score(&self, raw: &RawResult) -> Result<Scored> {
-        let outputs = self.outputs_of(raw)?;
+    fn score(&self, raw: &RawResult, closed: &[f64]) -> Result<Scored> {
+        let outputs = self.outputs_of(raw, closed)?;
         let mut total = 0.0;
         let mut parts = Vec::with_capacity(self.targets.targets.len());
         for t in &self.targets.targets {
-            let scale = Self::resolve_scale(t.likelihood.as_ref().and_then(|l| l.scale()))?;
+            let scale =
+                self.resolve_scale(t.likelihood.as_ref().and_then(|l| l.scale()), closed)?;
             let src = self.source_of(&t.key, &outputs, raw)?;
             let lp = t.log_prob(&src, scale)?;
             total += lp.ll;
@@ -369,16 +448,16 @@ impl Problem {
     /// The target log-likelihood at `theta` with summer4's failure rule: a failed solve or a
     /// non-finite density gives `-1e30` and a status saying why.
     pub fn log_likelihood(&self, theta: &[f64]) -> Result<LogLik> {
-        let raw = self.run_raw(theta)?;
-        self.log_likelihood_of(&raw)
+        let (raw, closed) = self.run_full(theta)?;
+        self.log_likelihood_of(&raw, &closed)
     }
 
-    fn log_likelihood_of(&self, raw: &RawResult) -> Result<LogLik> {
+    fn log_likelihood_of(&self, raw: &RawResult, closed: &[f64]) -> Result<LogLik> {
         if raw.status != Status::Success {
             let (value, status) = apply_failure_rule(0.0, Some(raw.status), &mut []);
             return Ok(LogLik { value, status });
         }
-        let (ll, _) = self.score(raw)?;
+        let (ll, _) = self.score(raw, closed)?;
         let (value, status) = apply_failure_rule(ll, Some(raw.status), &mut []);
         Ok(LogLik { value, status })
     }
@@ -386,13 +465,13 @@ impl Problem {
     /// Fill `out` (length [`Problem::export_len`]) with the export vector at `theta`. Returns
     /// whether the solve succeeded; on failure the values are still written (`+inf` rows).
     pub fn forward(&self, theta: &[f64], out: &mut [f64]) -> Result<bool> {
-        let raw = self.run_raw(theta)?;
+        let (raw, closed) = self.run_full(theta)?;
         let ok = raw.status == Status::Success;
         let mut w = Vec::new();
         match &self.export {
-            Export::LogLik => w.push(self.log_likelihood_of(&raw)?.value),
+            Export::LogLik => w.push(self.log_likelihood_of(&raw, &closed)?.value),
             Export::Targets => {
-                let (_, parts) = self.score(&raw)?;
+                let (_, parts) = self.score(&raw, &closed)?;
                 for (t, (pred, scale)) in self.targets.targets.iter().zip(parts) {
                     w.extend(pred);
                     if t.likelihood.as_ref().is_some_and(|l| l.scale().is_some()) {
@@ -401,7 +480,7 @@ impl Problem {
                 }
             }
             Export::Outputs(names) => {
-                let outputs = self.outputs_of(&raw)?;
+                let outputs = self.outputs_of(&raw, &closed)?;
                 for n in names {
                     let o = outputs.get(n).ok_or_else(|| unknown_output(n))?;
                     w.extend_from_slice(&o.values);

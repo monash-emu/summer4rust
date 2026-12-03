@@ -1,7 +1,7 @@
 //! [`OutputSet`]: named post-stage outputs over a run's saves, with summer2-style requests as
 //! sugar (spec §6.2; summer4 `results/outputset.py`).
 //!
-//! Each name holds a [`PostExpr`]. [`OutputSet::plan`] adds one save request per distinct saved
+//! Each name holds an `Expr<Post>` (coerced: a step operand is a saved-expression leaf, a run operand a closed root). [`OutputSet::plan`] adds one save request per distinct saved
 //! quantity the expressions read; [`OutputSet::evaluate`] computes outputs from a
 //! [`RawResult`] by running each expression eagerly (see [`crate::postexpr`]).
 
@@ -10,12 +10,15 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use summer4_expr::post::Quantity;
+use summer4_expr::stage::{StageKind, stage};
+use summer4_expr::{Expr, NodeRef, Post, compartments, flow_mass, output_ref};
 use summer4_model::{CompiledModel, RawResult, SavePlan, SaveRequest};
 use summer4_taxonomy::{EdgeSelector, Property, Selector, Side, Trait};
 
 use crate::error::{OutputError, Result};
 use crate::output::Output;
-use crate::postexpr::PostExpr;
+use crate::post_tape::{ClosedRoot, PostTape, closed_lens, dedup_closed};
+use crate::raw::save_meta;
 
 /// Which values a flow request reads (`outputset.py` `FlowValues`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -59,7 +62,7 @@ impl Default for Naming {
     }
 }
 
-fn names_repr(names: &[Arc<str>]) -> String {
+pub(crate) fn names_repr(names: &[Arc<str>]) -> String {
     format!(
         "[{}]",
         names
@@ -117,7 +120,7 @@ fn stratum_name(naming: &Naming, name: &str, traits: &[Trait]) -> Result<String>
 #[derive(Clone, Debug, Default)]
 pub struct OutputSet {
     order: Vec<Arc<str>>,
-    exprs: HashMap<Arc<str>, PostExpr>,
+    exprs: HashMap<Arc<str>, Expr<Post>>,
     hidden: HashSet<Arc<str>>,
     /// Default values of flow requests.
     pub flow_values: FlowValues,
@@ -133,13 +136,21 @@ impl OutputSet {
 
     /// Assign `value` to `name` (`outputs[name] = value`), kept (visible) unless `keep` is false.
     /// A new name goes last; reassigning replaces the expression.
-    pub fn set(&mut self, name: &str, value: impl Into<PostExpr>, keep: bool) -> Result<PostExpr> {
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: impl Into<Expr<Post>>,
+        keep: bool,
+    ) -> Result<Expr<Post>> {
         if name.is_empty() {
             return Err(OutputError::value(
                 "Output name must be a non-empty string, got ''.",
             ));
         }
-        let value = value.into();
+        let value: Expr<Post> = value.into();
+        let value = value
+            .coerce()
+            .map_err(|e| OutputError::value(e.to_string()))?;
         if !value.is_output() {
             return Err(OutputError::value(format!(
                 "Output '{name}' is a constant (it reads only parameters), not a time series. \
@@ -161,12 +172,12 @@ impl OutputSet {
     }
 
     /// `set(name, value, keep = true)`.
-    pub fn insert(&mut self, name: &str, value: impl Into<PostExpr>) -> Result<PostExpr> {
+    pub fn insert(&mut self, name: &str, value: impl Into<Expr<Post>>) -> Result<Expr<Post>> {
         self.set(name, value, true)
     }
 
     /// The expression of `name`.
-    pub fn get(&self, name: &str) -> Result<&PostExpr> {
+    pub fn get(&self, name: &str) -> Result<&Expr<Post>> {
         self.exprs.get(name).ok_or_else(|| {
             OutputError::key(format!(
                 "OutputSet has no output '{name}'. Known: {}.",
@@ -176,8 +187,8 @@ impl OutputSet {
     }
 
     /// `outputs.ref(name)`: a reference expression (checked when evaluated).
-    pub fn output_ref(&self, name: &str) -> PostExpr {
-        PostExpr::output_ref(name)
+    pub fn output_ref(&self, name: &str) -> Expr<Post> {
+        output_ref(name)
     }
 
     /// Every name, in assignment order.
@@ -236,8 +247,8 @@ impl OutputSet {
         by: &[Vec<Property>],
         naming: Option<&Naming>,
         keep: bool,
-    ) -> Result<PostExpr> {
-        let leaf = PostExpr::compartments(None);
+    ) -> Result<Expr<Post>> {
+        let leaf = compartments(None);
         let base = match where_ {
             Some(w) => leaf.select(w),
             None => leaf,
@@ -262,9 +273,9 @@ impl OutputSet {
         side: Side,
         naming: Option<&Naming>,
         keep: bool,
-    ) -> Result<PostExpr> {
+    ) -> Result<Expr<Post>> {
         let values = values.unwrap_or(self.flow_values);
-        let leaf = PostExpr::flow_mass(flow);
+        let leaf = flow_mass(flow);
         let sel = match (source, dest) {
             (Some(s), Some(d)) => Some(EdgeSelector::Source(s) & EdgeSelector::Dest(d)),
             (Some(s), None) => Some(EdgeSelector::Source(s)),
@@ -283,16 +294,16 @@ impl OutputSet {
     }
 
     /// Left-to-right sum of the named outputs (`aggregate`).
-    pub fn aggregate(&mut self, name: &str, sources: &[&str], keep: bool) -> Result<PostExpr> {
+    pub fn aggregate(&mut self, name: &str, sources: &[&str], keep: bool) -> Result<Expr<Post>> {
         let Some((first, rest)) = sources.split_first() else {
             return Err(OutputError::value(format!(
                 "aggregate('{name}') needs at least one source. summer2 gave zeros for an empty \
                  list; write 0.0 * outputs.ref(<any output>) for that."
             )));
         };
-        let mut expr = PostExpr::output_ref(first);
+        let mut expr = output_ref(first);
         for s in rest {
-            expr = expr + PostExpr::output_ref(s);
+            expr = expr + output_ref(s);
         }
         self.set(name, expr, keep)
     }
@@ -304,8 +315,8 @@ impl OutputSet {
         source: &str,
         start: Option<f64>,
         keep: bool,
-    ) -> Result<PostExpr> {
-        let e = PostExpr::output_ref(source).cumulative_integral(start, None);
+    ) -> Result<Expr<Post>> {
+        let e = output_ref(source).cumulative_integral(start, None);
         self.set(name, e, keep)
     }
 
@@ -316,8 +327,8 @@ impl OutputSet {
         source: &str,
         start: Option<f64>,
         keep: bool,
-    ) -> Result<PostExpr> {
-        let e = PostExpr::output_ref(source).cumsum(start, None);
+    ) -> Result<Expr<Post>> {
+        let e = output_ref(source).cumsum(start, None);
         self.set(name, e, keep)
     }
 
@@ -328,7 +339,7 @@ impl OutputSet {
     pub fn fan_out(
         &mut self,
         name: &str,
-        expr: &PostExpr,
+        expr: &Expr<Post>,
         by: &[Vec<Property>],
         side: Option<Side>,
         midpoint: bool,
@@ -341,8 +352,8 @@ impl OutputSet {
             let pnames: Vec<&str> = grouping.iter().map(|p| p.name()).collect();
             let group_name = format!("{name}[{}]", pnames.join(","));
             let mut grouped = match side {
-                None => expr.sum_by(&pnames),
-                Some(s) => expr.sum_by_side(&pnames, s),
+                None => expr.sum_by(pnames.as_slice()),
+                Some(s) => expr.sum_by_side(pnames.as_slice(), s),
             };
             if midpoint {
                 grouped = grouped.midpoint();
@@ -369,7 +380,7 @@ impl OutputSet {
                          grouping property in the template."
                     )));
                 }
-                let e = PostExpr::output_ref(&group_name)
+                let e = output_ref(&group_name)
                     .select(sel.expect("non-empty grouping"))
                     .total();
                 self.set(&stratum, e, keep)?;
@@ -493,75 +504,112 @@ impl OutputSet {
             .map(|(_, k)| k)
     }
 
+    // --- closure, closed roots ------------------------------------------------------------
+
+    /// `wanted` and every output they read, transitively.
+    pub fn closure(&self, wanted: &[Arc<str>]) -> Result<HashSet<Arc<str>>> {
+        let mut needed: HashSet<Arc<str>> = HashSet::new();
+        let mut stack: Vec<Arc<str>> = wanted.to_vec();
+        while let Some(n) = stack.pop() {
+            if needed.insert(n.clone()) {
+                stack.extend(self.get(&n)?.refs());
+            }
+        }
+        Ok(needed)
+    }
+
+    /// The closed roots the outputs `wanted` (and what they read) need: the maximal run-stage
+    /// subtrees (other than literal numbers) of their expressions, in topological order and
+    /// pre-order, deduplicated structurally. Pass them (with any other closed roots) to
+    /// `PlanOptions::closed` before planning the saves.
+    pub fn closed_roots(&self, wanted: &[Arc<str>]) -> Result<Vec<NodeRef>> {
+        fn walk(n: &NodeRef, out: &mut Vec<NodeRef>) {
+            if stage(n) != StageKind::Post {
+                if !matches!(**n, summer4_expr::Node::Const(_)) {
+                    out.push(n.clone());
+                }
+                return;
+            }
+            for c in n.children() {
+                walk(c, out);
+            }
+        }
+        let needed = self.closure(wanted)?;
+        let mut roots = Vec::new();
+        for name in self.topo()? {
+            if needed.contains(&name) {
+                walk(self.get(&name)?.node(), &mut roots);
+            }
+        }
+        Ok(dedup_closed(&roots))
+    }
+
     // --- evaluation -----------------------------------------------------------------------
 
-    /// Compute `names` (default: the kept outputs) from `raw`. Every name an output needs is
-    /// computed too but only `names` are returned, in assignment order. `model` is the
-    /// planned model the raw result came from.
+    /// Compute `names` (default: the kept outputs) from `raw`, for an output set that reads no
+    /// run-stage expression. See [`OutputSet::evaluate_closed`].
     pub fn evaluate(
         &self,
         raw: &RawResult,
         model: &CompiledModel,
         names: Option<&[Arc<str>]>,
     ) -> Result<IndexMap<Arc<str>, Output>> {
+        self.evaluate_closed(raw, model, names, &[], &[])
+    }
+
+    /// Compute `names` (default: the kept outputs) from `raw`. Every name an output needs is
+    /// computed too but only `names` are returned, in assignment order. `model` is the
+    /// planned model the raw result came from; `closed_roots` are the roots it was planned
+    /// with and `closed_values` their values (`Prepared::closed()`).
+    ///
+    /// This compiles a [`PostTape`] and runs it once; a caller that evaluates repeatedly
+    /// compiles once with [`PostTape::compile`].
+    pub fn evaluate_closed(
+        &self,
+        raw: &RawResult,
+        model: &CompiledModel,
+        names: Option<&[Arc<str>]>,
+        closed_roots: &[NodeRef],
+        closed_values: &[f64],
+    ) -> Result<IndexMap<Arc<str>, Output>> {
         let wanted: Vec<Arc<str>> = match names {
             Some(n) => n.to_vec(),
             None => self.kept(),
         };
-        for n in &wanted {
-            self.get(n)?;
+        let closed_roots = dedup_closed(closed_roots);
+        let lens = if closed_roots.is_empty() {
+            Vec::new()
+        } else {
+            closed_lens(model)
+        };
+        if lens.len() != closed_roots.len() {
+            return Err(OutputError::value(format!(
+                "the model has {} closed roots but {} were given.",
+                lens.len(),
+                closed_roots.len()
+            )));
         }
-        // closure over refs
-        let mut needed: HashSet<Arc<str>> = HashSet::new();
-        let mut stack: Vec<Arc<str>> = wanted.clone();
-        while let Some(n) = stack.pop() {
-            if needed.insert(n.clone()) {
-                stack.extend(self.get(&n)?.refs());
-            }
-        }
-        let bindings = self.bindings();
-        let leaf_cache: std::cell::RefCell<HashMap<Arc<str>, Output>> = Default::default();
-        let leaf = |q: &Quantity| -> Result<Output> {
-            let key = bindings
-                .iter()
-                .find(|(e, _)| e == q)
-                .map(|(_, k)| k.clone())
-                .ok_or_else(|| OutputError::key(format!("no save key is bound to {q:?}.")))?;
-            if let Some(o) = leaf_cache.borrow().get(&key) {
-                return Ok(o.clone());
-            }
-            let save = raw.saves.get(&key).ok_or_else(|| {
+        let pairs: Vec<ClosedRoot> = closed_roots.into_iter().zip(lens).collect();
+        let meta_of = |key: &str| -> Result<crate::output::OutMeta> {
+            let save = raw.saves.get(key).ok_or_else(|| {
                 OutputError::key(format!(
                     "the result has no save '{key}'; build the save plan with OutputSet::plan."
                 ))
             })?;
-            let o = Output::from_raw(save, model)?;
-            leaf_cache.borrow_mut().insert(key, o.clone());
-            Ok(o)
+            save_meta(&save.ts, save.width, &save.axis, model)
         };
-        let computed: std::cell::RefCell<HashMap<Arc<str>, Output>> = Default::default();
-        for name in self.topo()? {
-            if !needed.contains(&name) {
-                continue;
-            }
-            let refs = |n: &str| -> Result<Output> {
-                computed.borrow().get(n).cloned().ok_or_else(|| {
-                    OutputError::key(format!(
-                        "OutputSet has no output '{n}'. Known: {}.",
-                        names_repr(&self.order)
-                    ))
-                })
-            };
-            let v = self.exprs[&name].eval(&leaf, &refs)?;
-            let out = v.out("output")?;
-            computed.borrow_mut().insert(name, out);
-        }
-        let computed = computed.into_inner();
-        Ok(self
-            .order
+        let tape = PostTape::compile_with(self, &wanted, &pairs, &meta_of)?;
+        let saves: Vec<&[f64]> = tape
+            .save_keys()
+            .iter()
+            .map(|k| raw.saves[k].values.as_slice())
+            .collect();
+        let mut ws = tape.new_ws();
+        tape.forward(&mut ws, &saves, closed_values)?;
+        self.order
             .iter()
             .filter(|n| wanted.contains(n))
-            .map(|n| (n.clone(), computed[n].clone()))
-            .collect())
+            .map(|n| Ok((n.clone(), tape.to_output(&ws, n)?)))
+            .collect()
     }
 }
