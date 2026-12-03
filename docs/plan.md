@@ -118,3 +118,19 @@ overhead ever matters.
 Each session writes a summarised transcript to `provenance/sessions/`, the agent and session
 hierarchy goes into `provenance/graph.jsonl`, and every commit names its nodes in a `Provenance:`
 trailer. See [../provenance/README.md](../provenance/README.md).
+
+## Follow-ups found during implementation
+
+- `CompiledModel::allow_hard_conditions(self)` consumes the model and `CompiledModel` isn't
+  `Clone`. The Python wrapper therefore recompiles. Add a `&self` form, or make `CompiledModel`
+  cheaply cloneable (an `Arc` inside).
+- There's no unchecked way to build `Expr<Run>` from a node, so the Python binding, not
+  `host_plan`, rejects an initial-population base value that isn't run-stage.
+- `initial_state` flattens parameters before checking for an initial population, so a missing
+  parameter raises `KeyError` before the "no initial population" `ValueError`.
+- `DynFn::out_kind` has no `KindCtx`, so registry elementwise functions can't check array lengths
+  against the compartment count.
+- `PropertyMap` keeps its query cache in a `Mutex` inside itself. Using it as a hash key trips
+  clippy's `mutable_key_type`.
+- Dopri5 for P1's second exported run (D20).
+- An `Informational` diagnostic for calibrated time switches once jump times (card S-J) land.
