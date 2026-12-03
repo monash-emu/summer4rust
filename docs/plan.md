@@ -16,7 +16,7 @@ The four research tracks were written in parallel and reached the same core desi
 | SIMD and parallelism? | A single state vector (40–1,500 states) is gather/scatter-bound, so SIMD within one RHS is marginal. SIMD pays **across ensembles** (several parameter sets in structure-of-arrays lanes, like a vmapped solve). Use stable `wide`/`fearless_simd`; `std::simd` is still nightly. Callers own parallelism; release the GIL. `f64::algebraic_*` is stable since 1.98. | C §4–6 |
 | Python and numpyro? | PyO3 0.29 + maturin + `numpy`, abi3 wheels. MVP: a JAX `custom_vjp` whose forward pass and VJP are `pure_callback`s into Rust, batch-aware. Later fast path: XLA FFI through a thin shim (no Rust crate implements XLA FFI handlers). Native NUTS (nuts-rs/nutpie) is a later option. | [D](research/D-python-interop-pixi.md) |
 | pixi? | Stable Rust 1.100.1 from conda-forge, with clippy, rustfmt and sccache (verified on the build laptop). No Enzyme on conda-forge: an `enzyme` pixi environment bootstraps a pinned nightly with rustup. A `parity` environment holds a pinned summer4 and the JAX stack. | D §3 |
-| What does "same output" mean? | Five parity levels, from compiled structure (exact) through vector field (1e-12), trajectories and outputs (target ~1e-9 when the step sequences coincide; acceptance bar rtol 1e-6) to log-likelihood and gradient. See [decisions/open.md](decisions/open.md) D5. | A §5.3, C §6 |
+| What does "same output" mean? | Not exact parity ([0005](decisions/0005-equivalence-not-exact-parity.md)). Structure is exact. Numerics are judged by accuracy against a high-accuracy reference (no worse than summer4), agreement within the solver's tolerance envelope, correct gradients, and unchanged inference. | A §5.3, C §6, maintainers |
 
 One finding changes the scope: summer4 `main` (v0.3.0a6) has only partly landed the unified lazy
 idiom. The stage is still `Literal["run", "step"]` and `OutputExpr` is still a second expression
@@ -59,7 +59,29 @@ checks, commits and records provenance.
 
 Order: 1a and 1b first (they unblock everything else), then 1c and 1d.
 
-### Phase 2: expressions and models (after D1–D3)
+**Status (2026-12-03): phase 1 done.**
+- 1a: step counts match diffrax exactly on all six solver references; saves and adjoint gradients
+  agree to about 1e-14.
+- 1b: references for P1, P2, P3, P5 (three variants), P6 (two) and P7.
+- 1c: 67 tests, with L0 property-map parity on every exported case.
+- 1d: Enzyme correct in every probe, about 1.12x the hand-written VJP's cost (indicative).
+
+Resolved: the solver references' accepted step *times* differ from ours by up to 2.5e-9
+relative, while states agree to 1e-14. The cause is not our solver. Two runs of the same JAX
+reference code in separate processes disagree by up to 5.6e-10 relative: XLA:CPU reductions are not
+bitwise reproducible, and the PID controller amplifies the rounding noise into step times. Step
+times are compared at rtol 1e-7 and step counts exactly.
+
+Note for card O2: JAX's `betaln` (the b ≥ 8 branch, `algdiv`) differs from the exact value by up to
+6.9e-5 relative. Under decision 0005 summer4rust uses the accurate value (from lgamma) and is scored
+against mpmath, not against JAX.
+
+### Phase 2: expressions and models (D1–D3 decided)
+
+Cards and their order are in `docs/specs/expr-model-tape.md` §10 and
+`docs/specs/conditions-and-hermite.md` §6. Change from the spec: there is no export loader (card
+L1). summer4 can export expression trees only as text, so the parity tests rebuild each ladder
+model with the Rust builder API. This also exercises the builder.
 
 An Opus spec first (types, tape instruction set with VJP rules, workspace plan, value-kind
 inference, test assertions), then implementation:
@@ -75,7 +97,7 @@ inference, test assertions), then implementation:
   wrapper (batched via `vmap_method`); numpyro calibrates P7 end to end.
 - Parity P5, P6, P7 at levels L0–L5.
 
-**MVP accepted when** P1–P3 and P5–P7 pass L0–L5 at the agreed tolerances and P7 calibrates with
+**MVP accepted when** P1–P3 and P5–P7 are equivalent under decision 0005 (exact structure; accuracy, envelope, gradient and inference checks) and P7 calibrates with
 numpyro through the Rust model, with a measured speed-up over JAX reported.
 
 ### Phase 4: scale and performance
@@ -96,3 +118,23 @@ overhead ever matters.
 Each session writes a summarised transcript to `provenance/sessions/`, the agent and session
 hierarchy goes into `provenance/graph.jsonl`, and every commit names its nodes in a `Provenance:`
 trailer. See [../provenance/README.md](../provenance/README.md).
+
+## Follow-ups found during implementation
+
+- `CompiledModel::allow_hard_conditions(self)` consumes the model and `CompiledModel` isn't
+  `Clone`. The Python wrapper therefore recompiles. Add a `&self` form, or make `CompiledModel`
+  cheaply cloneable (an `Arc` inside).
+- There's no unchecked way to build `Expr<Run>` from a node, so the Python binding, not
+  `host_plan`, rejects an initial-population base value that isn't run-stage.
+- `initial_state` flattens parameters before checking for an initial population, so a missing
+  parameter raises `KeyError` before the "no initial population" `ValueError`.
+- `DynFn::out_kind` has no `KindCtx`, so registry elementwise functions can't check array lengths
+  against the compartment count.
+- `PropertyMap` keeps its query cache in a `Mutex` inside itself. Using it as a hash key trips
+  clippy's `mutable_key_type`.
+- Dopri5 for P1's second exported run (D20).
+- An `Informational` diagnostic for calibrated time switches once jump times (card S-J) land.
+- ~~Grouped captures lacked trait labels in `to_frame()`~~ — fixed (`SaveAxis::Prop` saves now carry the property's map); the live D18 check passes.
+- `build_problem` (Python) leaks each native `Problem` (`Box::leak`) so cached tapes can borrow it.
+  That's fine for one calibration but leaks memory if many problems are built. Hold it in an `Arc` instead.
+- Run the strict P7 bench when the laptop is awake: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p7`.

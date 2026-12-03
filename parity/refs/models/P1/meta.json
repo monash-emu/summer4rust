@@ -1,0 +1,306 @@
+{
+ "schema_version": 1,
+ "case": "P1",
+ "source": "tests/helpers/loss.py::analytic_sir_model; tests/test_solvers.py",
+ "description": "Linear S->I->R (rates 0.3, 0.1), constant rates, analytic S = 999 exp(-0.3 t); Euler dt=1e-4 x 10000 steps and dopri5 rtol 1e-8 / atol 1e-10.",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "state",
+   "traits": [
+    "S",
+    "I",
+    "R"
+   ]
+  }
+ ],
+ "compartments": [
+  "state=S",
+  "state=I",
+  "state=R"
+ ],
+ "flow_order": [
+  "infection",
+  "recovery"
+ ],
+ "flows": [
+  {
+   "name": "infection",
+   "kind": "transition",
+   "n_edges": 1,
+   "absolute": false,
+   "rate": "Const(value=0.3)",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "recovery",
+   "kind": "transition",
+   "n_edges": 1,
+   "absolute": false,
+   "rate": "Const(value=0.1)",
+   "adjustments": [],
+   "adjust_masks": []
+  }
+ ],
+ "hoist_table": [],
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
+ "runs": [
+  {
+   "name": "euler",
+   "params": {},
+   "solver": {
+    "backend": "Euler",
+    "name": "euler",
+    "t0": 0.0,
+    "t1": 1.0,
+    "dt": 0.0001,
+    "steps": 10000,
+    "max_steps": null,
+    "throw": false,
+    "method": "euler",
+    "controller": {
+     "class": "fixed step",
+     "dt": 0.0001
+    }
+   },
+   "stats": {
+    "num_steps": 10000,
+    "accepted": null,
+    "rejected": null,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      5,
+      3
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "infected",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      5,
+      1
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "note": "fixed step: boundaries are t0 + k*dt, k = 0..steps"
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 11,
+    "summer4_rtol": null,
+    "summer4_atol": null,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.003330407427370119,
+       0.004317204929520813,
+       0.0009867975058526213
+      ],
+      "max_rel": [
+       4.500079878530625e-06,
+       1.9116294969043505e-05,
+       0.00036375661986767235
+      ]
+     },
+     "infected": {
+      "max_abs": [
+       0.004317204929520813
+      ],
+      "max_rel": [
+       1.9116294969043505e-05
+      ]
+     }
+    },
+    "outputs": {}
+   }
+  },
+  {
+   "name": "dopri5",
+   "params": {},
+   "solver": {
+    "backend": "Diffrax",
+    "name": "dopri5",
+    "t0": 0.0,
+    "t1": 1.0,
+    "dt": 0.1,
+    "steps": 10,
+    "max_steps": 4096,
+    "throw": false,
+    "method": "dopri5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-08,
+     "atol": 1e-10,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 10,
+    "accepted": 9,
+    "rejected": 1,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      5,
+      3
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "infected",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      5,
+      1
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.dopri5.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 5,
+    "summer4_rtol": 1e-08,
+    "summer4_atol": 1e-10,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       1.6742319530749228e-08,
+       2.499717766113463e-08,
+       8.255131689338668e-09
+      ],
+      "max_rel": [
+       1.947127140492791e-11,
+       1.829986333376758e-10,
+       2.3220453416401873e-09
+      ],
+      "env_ratio": [
+       0.0019471044957212462,
+       0.018298523740601494,
+       0.23155320954341146
+      ]
+     },
+     "infected": {
+      "max_abs": [
+       2.499717766113463e-08
+      ],
+      "max_rel": [
+       1.829986333376758e-10
+      ],
+      "env_ratio": [
+       0.018298523740601494
+      ]
+     }
+    },
+    "outputs": {}
+   }
+  }
+ ],
+ "l5_gradient": {
+  "description": "loss(scale) = mean((sum_I(at_times(TS)) - TARGET)^2) with y0_I scaled by `scale`; value and d loss / d scale at scale = 1 (L5.<run>.loss, L5.<run>.grad_scale)",
+  "target": [
+   200.0,
+   180.0,
+   160.0,
+   140.0,
+   120.0
+  ],
+  "times": [
+   0.0,
+   0.25,
+   0.5,
+   0.75,
+   1.0
+  ],
+  "runs": {
+   "euler": {
+    "scale": 1.0
+   },
+   "dopri5": {
+    "scale": 1.0
+   }
+  }
+ },
+ "notes": []
+}

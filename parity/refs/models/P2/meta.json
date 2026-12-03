@@ -1,0 +1,374 @@
+{
+ "schema_version": 1,
+ "case": "P2",
+ "source": "docs/guide/01-basic-model.ipynb (cells 4-14)",
+ "description": "SIR with whole-population frequency-dependent FOI, Params, initial population 990/10, default Tsit5 + PID(1e-6, 1e-9), dt 0.1, 101 saves on [0, 100], contact-rate sweep.",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "state",
+   "traits": [
+    "S",
+    "I",
+    "R"
+   ]
+  }
+ ],
+ "compartments": [
+  "state=S",
+  "state=I",
+  "state=R"
+ ],
+ "flow_order": [
+  "infection",
+  "recovery"
+ ],
+ "flows": [
+  {
+   "name": "infection",
+   "kind": "transition",
+   "n_edges": 1,
+   "absolute": false,
+   "rate": "ForceOfInfection(name='infection', infectious=Trait(property='state', name='I', code=1), group_by=None, mixing=None, kind=<FOIKind.FREQUENCY: 'frequency'>, contact_rate=FieldRef(path=('contact_rate',)), denominator=None, infectiousness=None, normalize_infectiousness=None, exponent=None)",
+   "adjustments": [],
+   "adjust_masks": []
+  },
+  {
+   "name": "recovery",
+   "kind": "transition",
+   "n_edges": 1,
+   "absolute": false,
+   "rate": "FieldRef(path=('recovery_rate',))",
+   "adjustments": [],
+   "adjust_masks": []
+  }
+ ],
+ "hoist_table": [],
+ "init_plan": {
+  "prop_names": [
+   "state"
+  ],
+  "base_selectors": [
+   "Trait(property='state', name='S', code=0)",
+   "Trait(property='state', name='I', code=1)"
+  ],
+  "n_splits": 0
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "contact_rate": 0.5,
+    "recovery_rate": 0.2
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 100.0,
+    "dt": 0.1,
+    "steps": 1000,
+    "max_steps": 64000,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 56,
+    "accepted": 54,
+    "rejected": 2,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      3
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "l5_gradients": {
+    "weights": "w[i][j] = 1 + 0.01 i + 0.1 j (j flat over trailing axes)",
+    "saves": {
+     "loss": 166434.39258208743,
+     "grad": {
+      "contact_rate": 18005.539514992324,
+      "recovery_rate": -29826.418748845288
+     }
+    }
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 127,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.0004957191489438628,
+       0.0003339491295264452,
+       0.00021057189212569938
+      ],
+      "max_rel": [
+       1.3718993930470258e-06,
+       1.5725910260806948e-06,
+       1.030809990005859e-06
+      ],
+      "env_ratio": [
+       1.3718901401656085,
+       1.5725791278302022,
+       1.030804943919113
+      ]
+     }
+    },
+    "outputs": {}
+   }
+  },
+  {
+   "name": "sweep_0.3",
+   "params": {
+    "contact_rate": 0.3,
+    "recovery_rate": 0.2
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 100.0,
+    "dt": 0.1,
+    "steps": 1000,
+    "max_steps": 64000,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 29,
+    "accepted": 26,
+    "rejected": 3,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      3
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.sweep_0.3.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 102,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00026256458602347266,
+       8.952140453288848e-05,
+       0.00019810252894103542
+      ],
+      "max_rel": [
+       3.58441068812828e-07,
+       2.730426878345624e-06,
+       1.0502463262232296e-06
+      ],
+      "env_ratio": [
+       0.3584405794862728,
+       2.7302979353140464,
+       1.0502330272358305
+      ]
+     }
+    },
+    "outputs": {}
+   }
+  },
+  {
+   "name": "sweep_0.8",
+   "params": {
+    "contact_rate": 0.8,
+    "recovery_rate": 0.2
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 100.0,
+    "dt": 0.1,
+    "steps": 1000,
+    "max_steps": 64000,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 72,
+    "accepted": 71,
+    "rejected": 1,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      3
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.sweep_0.8.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 152,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00045581545569461923,
+       0.00046608521824964555,
+       0.0002244392519514804
+      ],
+      "max_rel": [
+       5.268236826450473e-06,
+       1.6182617714834474e-06,
+       6.113559229738787e-07
+      ],
+      "env_ratio": [
+       5.268131912673961,
+       1.6181830330074398,
+       0.6113530338884733
+      ]
+     }
+    },
+    "outputs": {}
+   }
+  }
+ ],
+ "notes": []
+}

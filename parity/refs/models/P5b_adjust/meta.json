@@ -1,0 +1,327 @@
+{
+ "schema_version": 1,
+ "case": "P5b_adjust",
+ "source": "docs/guide/05-stratification.ipynb (cell 18)",
+ "description": "Same as P5b but the split is written as Multiply(2*(1-p), where=Dest(focus['low'])) / Dest(focus['high']) adjustments. Should agree with P5b's active_by_focus.",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "stage",
+   "traits": [
+    "incipient",
+    "active",
+    "cleared"
+   ]
+  },
+  {
+   "name": "focus",
+   "traits": [
+    "low",
+    "high"
+   ]
+  }
+ ],
+ "compartments": [
+  "stage=incipient",
+  "stage=active_focus=low",
+  "stage=active_focus=high",
+  "stage=cleared"
+ ],
+ "flow_order": [
+  "clearance",
+  "progression"
+ ],
+ "flows": [
+  {
+   "name": "clearance",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "FieldRef(path=('clearance_rate',))",
+   "adjustments": [
+    "Multiply(value=FieldRef(path=('high_focus_clearance',)), where=Trait(property='focus', name='high', code=1), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0"
+   ]
+  },
+  {
+   "name": "progression",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "FieldRef(path=('progression_rate',))",
+   "adjustments": [
+    "Multiply(value=BinOp(op='mul', left=Const(value=2.0), right=BinOp(op='sub', left=Const(value=1.0), right=FieldRef(path=('prop_infectious',)))), where=Dest(inner=Trait(property='focus', name='low', code=0)), precedence=None)",
+    "Multiply(value=BinOp(op='mul', left=Const(value=2.0), right=FieldRef(path=('prop_infectious',))), where=Dest(inner=Trait(property='focus', name='high', code=1)), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0",
+    "adjust_mask.1"
+   ]
+  }
+ ],
+ "hoist_table": [
+  {
+   "slot": 0,
+   "part": "value",
+   "node": "BinOp(op='mul', left=Const(value=2.0), right=BinOp(op='sub', left=Const(value=1.0), right=FieldRef(path=('prop_infectious',))))"
+  },
+  {
+   "slot": 1,
+   "part": "value",
+   "node": "BinOp(op='mul', left=Const(value=2.0), right=FieldRef(path=('prop_infectious',)))"
+  }
+ ],
+ "init_plan": {
+  "prop_names": [
+   "stage",
+   "focus"
+  ],
+  "base_selectors": [
+   "Trait(property='stage', name='incipient', code=0)"
+  ],
+  "n_splits": 0
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "progression_rate": 0.1,
+    "prop_infectious": 0.3,
+    "clearance_rate": 0.2,
+    "high_focus_clearance": 0.5
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 60.0,
+    "dt": 1.0,
+    "steps": 60,
+    "max_steps": 4096,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 33,
+    "accepted": 31,
+    "rejected": 2,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      61,
+      4
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "progression_by_focus",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      61,
+      2
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "active_by_focus",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      61,
+      2
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "progression_by_focus",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      61,
+      2
+     ],
+     "labels": [
+      "focus=low",
+      "focus=high"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "active_by_focus",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      61,
+      2
+     ],
+     "labels": [
+      "focus=low",
+      "focus=high"
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "output_set": {
+    "progression_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(('side', 'dest'),), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='progression', where=None, group_by=None), name=None, value=...",
+    "active_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=Compartments(where=Trait(property='stage', name='active', code=1), group_by=None), name=Non..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 69,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       9.07558655427465e-06,
+       4.241607766175548e-05,
+       6.872823064441036e-06,
+       4.368646818875277e-05
+      ],
+      "max_rel": [
+       9.244908080959374e-07,
+       6.292691138991291e-07,
+       2.528184002000412e-07,
+       2.7519366418558325e-07
+      ],
+      "env_ratio": [
+       0.9241179922892633,
+       0.6289057579567201,
+       0.2528028009517545,
+       0.27518392588728113
+      ]
+     },
+     "progression_by_focus": {
+      "max_abs": [
+       6.352910588702798e-07,
+       2.72267596690412e-07
+      ],
+      "max_rel": [
+       9.244908079999597e-07,
+       9.244908081332621e-07
+      ],
+      "env_ratio": [
+       0.9191932505136543,
+       0.9122235663739988
+      ]
+     },
+     "active_by_focus": {
+      "max_abs": [
+       4.241607766175548e-05,
+       6.872823064441036e-06
+      ],
+      "max_rel": [
+       6.292691138991291e-07,
+       2.528184002000412e-07
+      ],
+      "env_ratio": [
+       0.6289057579567201,
+       0.2528028009517545
+      ]
+     }
+    },
+    "outputs": {
+     "progression_by_focus": {
+      "max_abs": [
+       6.352910588702798e-07,
+       2.72267596690412e-07
+      ],
+      "max_rel": [
+       9.244908079999597e-07,
+       9.244908081332621e-07
+      ]
+     },
+     "active_by_focus": {
+      "max_abs": [
+       4.241607766175548e-05,
+       6.872823064441036e-06
+      ],
+      "max_rel": [
+       6.292691138991291e-07,
+       2.528184002000412e-07
+      ]
+     }
+    }
+   }
+  }
+ ],
+ "notes": []
+}

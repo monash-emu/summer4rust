@@ -1,0 +1,27 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "summer4rust"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dynamic = ["version"]
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+jax = ["jax>=0.6", "numpyro>=0.18"]
+frames = ["polars>=1", "pandas>=2", "pyarrow>=17"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "summer4rust._native"
+profile = "release"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "summer4: needs `import summer4` (the pyparity environment)",
+    "jax: needs jax and numpyro (the pyparity environment)",
+    "e2e: slow end-to-end runs (calibrate-p7)",
+]

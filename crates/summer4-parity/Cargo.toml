@@ -1,0 +1,16 @@
+[package]
+name = "summer4-parity"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dev-only parity helpers (npz reader, ladder model builders) shared by the summer4rust test suites."
+publish = false
+
+[dependencies]
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+summer4-expr = { path = "../summer4-expr" }
+summer4-model = { path = "../summer4-model" }
+ndarray = "0.16"
+ndarray-npy = { version = "0.9", default-features = false, features = ["npz"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

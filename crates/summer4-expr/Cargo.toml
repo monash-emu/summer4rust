@@ -1,0 +1,22 @@
+[package]
+name = "summer4-expr"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Typed rate expressions (Run <: Step <: Post), value kinds, parameter layout and op kernels for summer4rust."
+
+[dependencies]
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+thiserror = "2"
+indexmap = "2"
+smallvec = "1"
+inventory = "0.3"
+num-dual = { version = "0.16", optional = true }
+
+[features]
+default = ["dual"]
+dual = ["dep:num-dual"]
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }

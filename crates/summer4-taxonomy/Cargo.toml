@@ -1,0 +1,21 @@
+[package]
+name = "summer4-taxonomy"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Properties, traits, selectors and property maps: the compartment taxonomy of summer4."
+
+[dependencies]
+thiserror = "2"
+unicode-ident = "1"
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+
+[features]
+serde = ["dep:serde"]
+
+[dev-dependencies]
+serde_json = "1"
+ndarray = "0.16"
+ndarray-npy = { version = "0.9", default-features = false, features = ["npz"] }
+proptest = "1"

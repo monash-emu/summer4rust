@@ -1,0 +1,243 @@
+//! The flow-model builder (`FlowModel`, spec section 3.2) and the actualized model that
+//! `compile` builds first (spec section 4.1-4.2). Lowering to tapes is card M2.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use summer4_expr::{Expr, FlowReduce, ParamLayout, ParamPath, Step, flow_ref};
+use summer4_taxonomy::{Property, PropertyMap, Selector, str_repr};
+
+use crate::actualize::actualize;
+use crate::adjust::Adjustment;
+use crate::compiled::{CompiledModel, Source};
+use crate::error::ModelError;
+use crate::flow::{Flow, FlowEdges};
+use crate::init::InitialPopulation;
+use crate::lower::lower_model;
+use crate::topo::{CaptureInfo, check_flow_stages, collect_captures, topo_sort};
+
+type Result<T> = std::result::Result<T, ModelError>;
+
+/// A reference to a declared flow, for use in later rate expressions.
+#[derive(Clone, Debug)]
+pub struct FlowHandle {
+    name: Arc<str>,
+}
+
+impl FlowHandle {
+    /// The flow's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The flow's per-edge mass (`FlowRef(name)`).
+    pub fn mass(&self) -> Expr<Step> {
+        flow_ref(&self.name, FlowReduce::Identity)
+    }
+
+    /// The flow's total mass (`FlowRef(name).sum_by()`).
+    pub fn sum(&self) -> Expr<Step> {
+        flow_ref(&self.name, FlowReduce::Sum)
+    }
+
+    /// The flow's mass summed over the traits of `p` (`FlowRef(name).sum_by(p)`).
+    pub fn sum_by(&self, p: &Property) -> Expr<Step> {
+        flow_ref(&self.name, FlowReduce::SumBy(p.name_arc().clone()))
+    }
+}
+
+/// Options of [`FlowModel::actualize`] (and, later, `compile`).
+#[derive(Clone, Debug)]
+pub struct CompileOptions {
+    /// Reject a flow that moves people along a property no selector binds (default `true`).
+    pub strict_pairing: bool,
+    /// Declared shapes of array parameters (break N6); unused until lowering.
+    pub param_shapes: BTreeMap<ParamPath, Vec<usize>>,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        CompileOptions {
+            strict_pairing: true,
+            param_shapes: BTreeMap::new(),
+        }
+    }
+}
+
+/// Named flows over one property map.
+#[derive(Clone, Debug)]
+pub struct FlowModel {
+    pmap: Arc<PropertyMap>,
+    flows: Vec<Flow>,
+    /// Initial population (set by `set_initial_population` in `init.rs`).
+    pub(crate) init: Option<InitialPopulation>,
+}
+
+/// Every flow of a model resolved against its map, in topological order, with capture metadata.
+#[derive(Clone, Debug)]
+pub struct ActualizedModel {
+    /// The compartment map the flows were resolved against.
+    pub pmap: Arc<PropertyMap>,
+    /// Flows in topological order.
+    pub flows: Vec<FlowEdges>,
+    /// Flow names in topological order.
+    pub order: Vec<Arc<str>>,
+    /// Captures in first-sight order.
+    pub captures: Vec<CaptureInfo>,
+}
+
+impl ActualizedModel {
+    /// The actualized flow called `name`.
+    pub fn flow(&self, name: &str) -> Option<&FlowEdges> {
+        self.flows.iter().find(|f| &*f.name == name)
+    }
+}
+
+impl FlowModel {
+    /// An empty model over `pmap`.
+    pub fn new(pmap: PropertyMap) -> Self {
+        FlowModel {
+            pmap: Arc::new(pmap),
+            flows: Vec::new(),
+            init: None,
+        }
+    }
+
+    /// The compartment map.
+    pub fn pmap(&self) -> &PropertyMap {
+        &self.pmap
+    }
+
+    /// The declared flows, in declaration order.
+    pub fn flows(&self) -> &[Flow] {
+        &self.flows
+    }
+
+    /// Register a named flow. Names must be unique.
+    pub fn add_flow(&mut self, flow: impl Into<Flow>) -> Result<FlowHandle> {
+        let flow = flow.into();
+        if self.flows.iter().any(|f| f.name() == flow.name()) {
+            return Err(ModelError::DuplicateFlow {
+                name: str_repr(flow.name()),
+            });
+        }
+        let handle = FlowHandle {
+            name: flow.name().clone(),
+        };
+        self.flows.push(flow);
+        Ok(handle)
+    }
+
+    fn index_of(&self, name: &str) -> Result<usize> {
+        self.flows
+            .iter()
+            .position(|f| &**f.name() == name)
+            .ok_or_else(|| ModelError::UnknownFlow {
+                name: str_repr(name),
+                known: self
+                    .flows
+                    .iter()
+                    .map(|f| str_repr(f.name()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })
+    }
+
+    /// The declared flow called `name`.
+    pub fn flow(&self, name: &str) -> Result<&Flow> {
+        Ok(&self.flows[self.index_of(name)?])
+    }
+
+    /// Mutable access to a declared flow (replaces `update_flow`).
+    pub fn flow_mut(&mut self, name: &str) -> Result<&mut Flow> {
+        let i = self.index_of(name)?;
+        Ok(&mut self.flows[i])
+    }
+
+    /// Append adjustments to a declared flow; precedence decides evaluation order.
+    pub fn adjust_flow(&mut self, name: &str, adj: Vec<Adjustment>) -> Result<FlowHandle> {
+        if adj.is_empty() {
+            return Err(ModelError::AdjustNeedsOne);
+        }
+        let flow = self.flow_mut(name)?;
+        flow.adjust_mut().extend(adj);
+        Ok(FlowHandle {
+            name: flow.name().clone(),
+        })
+    }
+
+    /// Stratify the model's map in place. Declared flows re-resolve at `actualize`/`compile`
+    /// time, so errors surface there, as in summer4.
+    pub fn stratify(&mut self, prop: Property, where_: Option<Selector>) -> Result<()> {
+        self.pmap = Arc::new(self.pmap.stratify(&prop, where_.as_ref())?);
+        Ok(())
+    }
+
+    /// Resolve every flow against the map, order them topologically, check stages and collect
+    /// captures (the front half of `compile`).
+    pub fn actualize(&self, opts: &CompileOptions) -> Result<ActualizedModel> {
+        if self.flows.is_empty() {
+            return Err(ModelError::NoFlows);
+        }
+        let resolved = self
+            .flows
+            .iter()
+            .map(|f| actualize(f, &self.pmap, opts.strict_pairing))
+            .collect::<Result<Vec<_>>>()?;
+        check_flow_stages(&resolved)?;
+        let flows = topo_sort(resolved)?;
+        let captures = collect_captures(&flows, &self.pmap)?;
+        let order = flows.iter().map(|f| f.name.clone()).collect();
+        Ok(ActualizedModel {
+            pmap: self.pmap.clone(),
+            flows,
+            order,
+            captures,
+        })
+    }
+
+    /// Compile to a [`CompiledModel`]: actualize, order, lower to the run and step tapes
+    /// (spec section 4). The flat parameter layout is the sorted set of parameter paths read by
+    /// the flows' expressions, with shapes from `opts.param_shapes` (scalar by default).
+    ///
+    /// An initial population, when set, is appended to the run tape (`InitY0`), so
+    /// `CompiledModel::prepare` needs no explicit `y0`; its parameters join the layout.
+    pub fn compile(&self, opts: &CompileOptions) -> Result<CompiledModel> {
+        let am = self.actualize(opts)?;
+        let paths = model_param_paths(&am, self.init.as_ref());
+        let params = ParamLayout::new(paths, &opts.param_shapes)?;
+        let lowered = lower_model(&am, &params, self.init.as_ref(), None)?;
+        let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params, &[]);
+        let mut cm = CompiledModel::new(
+            am.pmap.clone(),
+            params,
+            am.order.clone(),
+            am.flows.clone(),
+            lowered,
+        );
+        cm.analysis = analysis;
+        cm.src = Some(Arc::new(Source {
+            am,
+            init: self.init.clone(),
+            opts: opts.clone(),
+        }));
+        Ok(cm)
+    }
+}
+
+/// Every parameter path read by the flows' expressions and the initial population.
+pub(crate) fn model_param_paths(
+    am: &ActualizedModel,
+    init: Option<&InitialPopulation>,
+) -> std::collections::BTreeSet<ParamPath> {
+    let mut paths: std::collections::BTreeSet<ParamPath> = am
+        .flows
+        .iter()
+        .flat_map(|f| f.roots())
+        .flat_map(|r| r.param_paths())
+        .collect();
+    if let Some(pop) = init {
+        paths.extend(pop.param_paths());
+    }
+    paths
+}
