@@ -1,0 +1,18 @@
+[package]
+name = "summer4-model"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Flow declarations, builder, actualization (L0-exact) and tape lowering for summer4rust."
+
+[dependencies]
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+summer4-expr = { path = "../summer4-expr" }
+thiserror = "2"
+indexmap = "2"
+
+[dev-dependencies]
+serde_json = "1"
+ndarray = "0.16"
+ndarray-npy = { version = "0.9", default-features = false, features = ["npz"] }

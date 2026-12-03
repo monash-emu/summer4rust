@@ -13,8 +13,8 @@ sccache = "*"
 python = "3.13.*"
 
 [tasks]
-build = { cmd = "cargo build --workspace", description = "Build all crates (debug)" }
-test = { cmd = "cargo test --workspace", description = "Run all Rust tests" }
+build = { cmd = "cargo build", description = "Build all crates (debug)" }
+test = { cmd = "cargo test", description = "Run all Rust tests" }
 fmt = { cmd = "cargo fmt --all", description = "Format Rust code" }
 fmt-check = { cmd = "cargo fmt --all --check", description = "Check Rust formatting" }
 clippy = { cmd = "cargo clippy --workspace --all-targets -- -D warnings", description = "Lint Rust code" }
