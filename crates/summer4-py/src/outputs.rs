@@ -40,7 +40,7 @@ fn pe<E: AsPyErr>(e: E) -> PyErr {
     e.into_pyerr()
 }
 
-fn type_name(obj: &Bound<'_, PyAny>) -> String {
+pub(crate) fn type_name(obj: &Bound<'_, PyAny>) -> String {
     obj.get_type()
         .name()
         .map(|n| n.to_string())
@@ -95,7 +95,7 @@ fn quantity_obj(py: Python<'_>, q: Quantity) -> PyResult<Bound<'_, PyAny>> {
 }
 
 /// The save quantity an expression stands for (`Compartments(...)`, `FlowMass(...)`, ...).
-fn quantity_of(obj: &Bound<'_, PyAny>) -> PyResult<Quantity> {
+pub(crate) fn quantity_of(obj: &Bound<'_, PyAny>) -> PyResult<Quantity> {
     if let Ok(e) = obj.extract::<PyRef<'_, PyExpr>>()
         && let Node::Saved(q) = &*e.0
     {
@@ -1446,7 +1446,7 @@ fn expr_out(e: Expr<Post>) -> PyExpr {
 /// saves, `evaluate` after the solve.
 #[pyclass(name = "OutputSet", module = "summer4rust")]
 pub struct PyOutputSet {
-    inner: OutputSet,
+    pub(crate) inner: OutputSet,
     naming_obj: Py<PyAny>,
     err: ErrCell,
 }
@@ -1866,7 +1866,7 @@ struct Ran {
     method: Method,
 }
 
-fn solver_of(
+pub(crate) fn solver_of(
     solver: Option<&Bound<'_, PyAny>>,
     rtol: Option<f64>,
     atol: Option<f64>,

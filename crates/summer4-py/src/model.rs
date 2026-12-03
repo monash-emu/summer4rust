@@ -395,6 +395,12 @@ impl PyCompiledModel {
         Ok(out)
     }
 
+    /// Raise `ValueError` when this model has hard conditions on parameters and did not opt in
+    /// with `allow_hard_conditions()` (the gate every gradient entry point applies).
+    fn check_calibratable(&self) -> PyResult<()> {
+        self.inner.check_calibratable().map_err(AsPyErr::into_pyerr)
+    }
+
     /// A copy of this model that may be calibrated through hard conditions.
     fn allow_hard_conditions(&self, py: Python<'_>) -> PyResult<PyCompiledModel> {
         let model = self.model.clone();

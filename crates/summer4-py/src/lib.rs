@@ -4,6 +4,7 @@
 //! calls one of their methods (decision 0002). Each file below has one `register` function that
 //! adds its classes to the module.
 
+pub mod calibration;
 pub mod convert;
 pub mod errors;
 pub mod expr;
@@ -22,5 +23,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     flows::register(m)?;
     model::register(m)?;
     outputs::register(m)?;
+    calibration::register(m)?;
     Ok(())
 }
