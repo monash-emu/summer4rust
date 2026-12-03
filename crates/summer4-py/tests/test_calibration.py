@@ -75,14 +75,96 @@ def test_constructor_checks(refs):
     bm = build(s4, arrays)
     with pytest.raises(TypeError, match="preprocess"):
         s4.epi.BayesianModel(bm.compiled, {}, bm.priors, bm.targets, preprocess=lambda p: p)
-    with pytest.raises(ValueError, match="'save'"):
+    with pytest.raises(ValueError, match="must not include save="):
         build(s4, arrays, save=s4.SavePlan())
     with pytest.raises(ValueError, match="Duplicate prior name 'contact_rate'"):
         s4.epi.BayesianModel(
-            bm.compiled, {}, bm.priors * 2, bm.targets, outputs=bm.outputs, run_kwargs=bm.run_kwargs
+            bm.compiled, {}, [*bm.priors, s4.epi.Uniform("contact_rate", 0.2, 1.0)], bm.targets, outputs=bm.outputs, run_kwargs=bm.run_kwargs
         )
-    with pytest.raises(NotImplementedError, match="likelihood='numpyro'"):
-        s4.epi.BayesianModel(bm.compiled, {}, bm.priors, bm.targets, likelihood="numpyro")
+    with pytest.raises(ValueError, match="likelihood must be 'rust' or 'numpyro', got 'jax'"):
+        s4.epi.BayesianModel(bm.compiled, {}, bm.priors, bm.targets, likelihood="jax")
+
+
+def _numpyro_bm(refs):
+    _, arrays = refs("P7")
+    bm = build(s4, arrays)
+    return bm, s4.epi.BayesianModel(
+        bm.compiled,
+        {},
+        bm.priors,
+        bm.targets,
+        outputs=bm.outputs,
+        run_kwargs=bm.run_kwargs,
+        likelihood="numpyro",
+    )
+
+
+def test_numpyro_mode_exports_the_targets_and_has_the_same_native_gradient(refs):
+    bm, bn = _numpyro_bm(refs)
+    pr = bn.problem
+    assert pr.export == "targets" and pr.export_len == len(bm.targets.targets[0].times)
+    for x in POINTS:
+        a = bm.log_likelihood_and_grad({"contact_rate": x})
+        b = bn.log_likelihood_and_grad({"contact_rate": x})
+        assert a[0] == b[0] and a[1]["contact_rate"] == b[1]["contact_rate"]
+
+
+def test_vjp_of_the_targets_export_with_the_poisson_cotangent_is_the_loglik_gradient(refs):
+    bm, bn = _numpyro_bm(refs)
+    obs = bn.targets.targets[0].values
+    thetas = np.array([[0.3], [0.5], [0.9]])
+    pred, ok = bn.problem.forward_batch(thetas)
+    assert ok.tolist() == [1.0] * 3
+    cot = obs[None, :] / pred - 1.0
+    bar = bn.problem.vjp_batch(thetas, cot)
+    for i in range(3):
+        _, _, g = bm.problem.log_likelihood_and_grad(thetas[i])
+        assert abs(bar[i, 0] - g[0]) <= 1e-10 * max(1.0, abs(g[0]))
+
+
+def test_taped_forward_feeds_vjp_without_changing_values(refs):
+    bm, bn = _numpyro_bm(refs)
+    thetas = np.array([[0.3], [0.5], [0.9], [0.5]])
+    pred, ok = bn.problem.forward_batch(thetas)
+    tpred, tok = bn.problem.forward_taped_batch(thetas)
+    assert np.array_equal(pred, tpred) and np.array_equal(ok, tok)
+    cot = np.cos(np.arange(pred.size, dtype=float)).reshape(pred.shape)
+    hit = bn.problem.vjp_batch(thetas, cot)
+    # a fresh problem has an empty tape cache: the same answer, bit for bit
+    _, bn2 = _numpyro_bm(refs)
+    assert np.array_equal(hit, bn2.problem.vjp_batch(thetas, cot))
+    # the loglik export's value and gradient together
+    v, okg, g = bm.problem.forward_grad_batch(thetas)
+    assert okg.tolist() == [1.0] * 4
+    for i in range(4):
+        v1, _, g1 = bm.problem.log_likelihood_and_grad(thetas[i])
+        assert v[i, 0] == v1 and g[i, 0] == g1[0]
+
+
+def test_vjp_of_the_outputs_export_matches_finite_differences(refs):
+    from summer4rust._native import build_problem
+
+    bm, _ = _numpyro_bm(refs)
+    pr = build_problem(
+        bm.compiled,
+        bm.targets,
+        **{**bm.run_kwargs, "rtol": 1e-12, "atol": 1e-14},
+        outputs=bm.outputs,
+        free=[("contact_rate",)],
+        export="outputs",
+        export_names=["new_infections"],
+    )
+    m = pr.export_len
+    cot = np.sin(np.arange(m, dtype=float))[None, :]
+    x, h = 0.5, 1e-3
+
+    def f(t):
+        return float(pr.forward_batch(np.array([[t]]))[0][0] @ cot[0])
+
+    fd = (8 * (f(x + h) - f(x - h)) - (f(x + 2 * h) - f(x - 2 * h))) / (12 * h)
+    g = pr.vjp_batch(np.array([[x]]), cot)[0, 0]
+    # tight tolerances: the discretised-solve gradient is the derivative to about 1e-5
+    assert abs(g - fd) <= 1e-5 * max(1.0, abs(fd))
 
 
 def test_prior_valued_scale_becomes_a_site(refs):
@@ -141,7 +223,7 @@ def test_hard_thresholds_are_refused_unless_opted_in():
 
 
 def test_likelihood_validation():
-    with pytest.raises(ValueError, match="aggregate must be 'mean' or 'sum'"):
+    with pytest.raises(ValueError, match="Unknown likelihood aggregate 'median'. Known: 'mean', 'sum'"):
         s4.epi.Poisson("median")
     nl = s4.epi.NormalLikelihood.from_tolerance(np.array([10.0, -20.0]), 10.0)
     assert nl.sd == pytest.approx(0.10 * 15.0 / 1.96)

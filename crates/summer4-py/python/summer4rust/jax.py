@@ -46,51 +46,95 @@ def problem(
 def rust_function(problem):
     """``theta (n_free,) float64 -> (values (export_len,), ok ())`` with a Rust VJP.
 
-    Forward and backward are ``jax.pure_callback``s with ``vmap_method="broadcast_all"``: under
-    ``vmap`` every argument reaches the host with the full batch shape, the leading dimensions
-    are flattened into one ``(B, n)`` batch and Rust runs it in parallel with the GIL released.
-    ``jit``, ``grad``, ``vmap``, ``value_and_grad`` and their compositions work; second
-    derivatives do not (the backward callback has no VJP).
+    The primal and its callbacks are ``jax.pure_callback``s with ``vmap_method="broadcast_all"``:
+    under ``vmap`` every argument reaches the host with the full batch shape, the leading
+    dimensions are flattened into one ``(B, n)`` batch and Rust runs it in parallel with the GIL
+    released. ``jit``, ``grad``, ``vmap``, ``value_and_grad`` and their compositions work; second
+    derivatives do not.
+
+    One solve per differentiated call, not two:
+
+    * ``export="loglik"``: the forward rule returns the value and the gradient together
+      (``forward_grad_batch``); the backward rule scales the gradient by the cotangent and calls
+      nothing.
+    * ``export="targets"`` / ``"outputs"``: the forward rule solves once with a tape and keeps it
+      in the problem's tape cache (keyed by the bits of ``theta``); the backward callback finds
+      it there, and re-solves only on a cache miss.
+
+    A call that is not differentiated uses the tape-free ``forward_batch``.
     """
     n_theta, n_out = problem.n_free, problem.export_len
+    loglik = problem.export == "loglik"
     out_spec = (
         jax.ShapeDtypeStruct((n_out,), jnp.float64),
         jax.ShapeDtypeStruct((), jnp.float64),
     )
 
-    def _fwd_host(theta):
+    def _flat(theta):
         th = np.asarray(theta, dtype=np.float64)
-        batch = th.shape[:-1]
-        vals, ok = problem.forward_batch(np.ascontiguousarray(th.reshape(-1, n_theta)))
+        return th.shape[:-1], np.ascontiguousarray(th.reshape(-1, n_theta))
+
+    def _fwd_host(theta):
+        batch, th = _flat(theta)
+        vals, ok = problem.forward_batch(th)
         return vals.reshape(*batch, n_out), ok.reshape(batch)
 
+    def _fwd_taped_host(theta):
+        batch, th = _flat(theta)
+        vals, ok = problem.forward_taped_batch(th)
+        return vals.reshape(*batch, n_out), ok.reshape(batch)
+
+    def _fwd_grad_host(theta):
+        batch, th = _flat(theta)
+        vals, ok, grad = problem.forward_grad_batch(th)
+        return vals.reshape(*batch, n_out), ok.reshape(batch), grad.reshape(*batch, n_theta)
+
     def _bwd_host(theta, cot):
-        th = np.asarray(theta, dtype=np.float64)
-        batch = th.shape[:-1]
-        g = problem.vjp_batch(
-            np.ascontiguousarray(th.reshape(-1, n_theta)),
-            np.ascontiguousarray(np.asarray(cot, np.float64).reshape(-1, n_out)),
-        )
+        batch, th = _flat(theta)
+        g = problem.vjp_batch(th, np.ascontiguousarray(np.asarray(cot, np.float64).reshape(-1, n_out)))
         return g.reshape(*batch, n_theta)
 
-    @jax.custom_vjp
-    def f(theta):
+    def _check(theta):
         if theta.dtype != jnp.float64:
             raise TypeError(
                 "summer4rust's JAX bridge needs float64: theta has dtype "
                 f"{theta.dtype}. Enable x64 before building arrays."
             )
+
+    @jax.custom_vjp
+    def f(theta):
+        _check(theta)
         return jax.pure_callback(_fwd_host, out_spec, theta, vmap_method="broadcast_all")
 
-    def f_fwd(theta):
-        return f(theta), theta
+    if loglik:
+        grad_spec = jax.ShapeDtypeStruct((n_theta,), jnp.float64)
 
-    def f_bwd(theta, cts):
-        cot_vals, _cot_ok = cts  # `ok` carries no gradient
-        spec = jax.ShapeDtypeStruct(theta.shape, jnp.float64)
-        return (
-            jax.pure_callback(_bwd_host, spec, theta, cot_vals, vmap_method="broadcast_all"),
-        )
+        def f_fwd(theta):
+            _check(theta)
+            vals, ok, grad = jax.pure_callback(
+                _fwd_grad_host, (*out_spec, grad_spec), theta, vmap_method="broadcast_all"
+            )
+            return (vals, ok), grad
+
+        def f_bwd(grad, cts):
+            cot_vals, _cot_ok = cts  # `ok` carries no gradient
+            return (cot_vals[0] * grad,)
+
+    else:
+
+        def f_fwd(theta):
+            _check(theta)
+            out = jax.pure_callback(
+                _fwd_taped_host, out_spec, theta, vmap_method="broadcast_all"
+            )
+            return out, theta
+
+        def f_bwd(theta, cts):
+            cot_vals, _cot_ok = cts
+            spec = jax.ShapeDtypeStruct(theta.shape, jnp.float64)
+            return (
+                jax.pure_callback(_bwd_host, spec, theta, cot_vals, vmap_method="broadcast_all"),
+            )
 
     f.defvjp(f_fwd, f_bwd)
     return f
