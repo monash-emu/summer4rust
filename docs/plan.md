@@ -134,6 +134,4 @@ trailer. See [../provenance/README.md](../provenance/README.md).
   clippy's `mutable_key_type`.
 - Dopri5 for P1's second exported run (D20).
 - An `Informational` diagnostic for calibrated time switches once jump times (card S-J) land.
-- **Bug (found by the live D18 check):** grouped captures (e.g. P6's `foi`, grouped by `age`) come out
-  of `Output::from_raw` without trait labels, so `to_frame()` names the columns `v0, v1, …` where
-  summer4 uses `age=child, …`. Fix in `summer4-outputs` `raw.rs` after card O4b lands.
+- ~~Grouped captures lacked trait labels in `to_frame()`~~ — fixed (`SaveAxis::Prop` saves now carry the property's map); the live D18 check passes.
