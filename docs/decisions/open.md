@@ -133,3 +133,26 @@ summer4rust, a solver option `jumps: Auto | Off` (default `Auto`) feeds the brea
 - *Recommendation:* `Auto` with a density guard: pin only breakpoints sparser than a threshold,
   or those that are parameters. Steer calibrated changes to smooth Hermite interpolation and ramps
   (0004), which need no jump times and also give smooth Hessians.
+
+## From the phase-3 specs (`docs/specs/saves-outputs-likelihood.md`, `docs/specs/python-bindings.md`)
+
+New break candidates N17–N35 are listed in each spec. The questions below need the maintainers;
+the orchestrator's provisional default is in italics.
+
+- **D15. Python package name.** `summer4rust`, or also a namespace under `summer4`?
+  *Default: `summer4rust` only; no namespace.*
+- **D16. Rust likelihood as the default path.** Once L5 parity holds, should the numpyro bridge use
+  the Rust log-likelihood (faster) instead of Rust outputs plus numpyro likelihoods?
+  *Default: no for the MVP, opt-in flag; revisit after benchmarks.*
+- **D17. Save plan at compile time.** A model is compiled for one save plan, rather than re-lowered
+  per plan. *Default: plan at `compile()`.*
+- **D18. Research E's smaller questions** are settled provisionally in SOL §8:
+  - rolling windows keep summer4's NaN rows, with zero gradient;
+  - the `-1e30` failure sentinel stays and gains a status;
+  - `to_frame` names match summer4 byte for byte;
+  - no `statrs` dependency.
+
+  *Default: accept.*
+- **D19. Posterior comparison for the numpyro end-to-end test.**
+  *Default: means within an MCSE-based band, posterior sds within 15%; `chain_method="vectorized"`.*
+- **D20. Dopri5.** Needed only for P1's second exported run. *Default: a small solver card after M5b.*
