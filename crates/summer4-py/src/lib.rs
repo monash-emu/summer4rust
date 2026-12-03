@@ -9,6 +9,7 @@ pub mod errors;
 pub mod expr;
 pub mod flows;
 pub mod model;
+pub mod outputs;
 pub mod taxonomy;
 
 use pyo3::prelude::*;
@@ -20,5 +21,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     expr::register(m)?;
     flows::register(m)?;
     model::register(m)?;
+    outputs::register(m)?;
     Ok(())
 }

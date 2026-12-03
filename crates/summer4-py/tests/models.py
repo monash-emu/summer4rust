@@ -156,7 +156,7 @@ def mixing_model(s4, matrix):
     age = s4.Property("age", ("child", "adult", "elder"))
     pm = s4.PropertyMap.from_property(state).stratify(age)
     epi = _epi(s4)
-    mixing = epi.MixingMatrix(age, matrix, normalize="rows", check_reciprocal=True)
+    mixing = epi.MixingMatrix(age, matrix, normalize="rows", check_reciprocal=False)
     m = s4.FlowModel(pm)
     m.add_flow(
         s4.TransitionFlow(

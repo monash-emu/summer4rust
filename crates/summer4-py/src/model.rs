@@ -19,6 +19,7 @@ use crate::expr::{flow_ref_obj, ndarray_of};
 use crate::flows::{
     PyInitialPopulation, adjustment_of, comp_sel, flow_obj, flow_of, population_of,
 };
+use crate::outputs::{PyPropertyData, PyRunResult, run_py, state_data};
 use crate::taxonomy::{PyProperty, PyPropertyMap};
 
 // ------------------------------------------------------------------------------------------
@@ -409,12 +410,12 @@ impl PyCompiledModel {
         })
     }
 
-    /// The initial population evaluated at `params`, a float64 array of length `n_states`.
+    /// The initial population evaluated at `params`, as `PropertyData` over the compartment map.
     fn initial_state<'py>(
         &self,
         py: Python<'py>,
         params: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    ) -> PyResult<Py<PyPropertyData>> {
         let values = param_values(params)?;
         let flat = self
             .inner
@@ -425,7 +426,53 @@ impl PyCompiledModel {
             let prep = self.inner.prepare(&flat).map_err(AsPyErr::into_pyerr)?;
             prep.y0().to_vec()
         };
-        array1(py, y0)
+        state_data(py, y0, self.inner.pmap())
+    }
+
+    /// Integrate and return a `Result` (or, with `outputs=` an `OutputSet`, its evaluated
+    /// outputs). Exactly one of `t1` / `steps`. `solver` is `None` (Tsit5 with a PID controller,
+    /// rtol 1e-6 / atol 1e-9 unless overridden), `"euler"` or `"tsit5"`. A failed solve is not an
+    /// exception (`result.solver.ok` is `False`) unless `throw=True`.
+    #[pyo3(signature = (params, y0=None, *, t0, t1=None, dt, steps=None, save=None, solver=None,
+                        epoch=None, rtol=None, atol=None, max_steps=None, throw=None,
+                        outputs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        py: Python<'_>,
+        params: &Bound<'_, PyAny>,
+        y0: Option<&Bound<'_, PyAny>>,
+        t0: f64,
+        t1: Option<f64>,
+        dt: f64,
+        steps: Option<usize>,
+        save: Option<&Bound<'_, PyAny>>,
+        solver: Option<&Bound<'_, PyAny>>,
+        epoch: Option<&Bound<'_, PyAny>>,
+        rtol: Option<f64>,
+        atol: Option<f64>,
+        max_steps: Option<usize>,
+        throw: Option<bool>,
+        outputs: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyRunResult> {
+        run_py(
+            py,
+            &self.inner,
+            params,
+            y0,
+            t0,
+            t1,
+            dt,
+            steps,
+            save,
+            solver,
+            epoch,
+            rtol,
+            atol,
+            max_steps,
+            throw,
+            outputs,
+        )
     }
 
     /// The compiled structure of one flow as a dict of numpy arrays (L0 checks): `kind`,
