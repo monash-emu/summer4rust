@@ -10,8 +10,9 @@ Decision tags:
 - **No-Python rule (decided)**: nothing in a model's evaluation calls Python. Every summer4
   Python door (`defer`, `Transform`, `prepare_fn`, FOI `kind=callable`, `defer` over outputs) is
   replaced by built-in nodes plus the **named Rust function registry** (§2.8).
-- **[D3] proposal**: `Cond<S>` comparisons and `where_` (§2.7). Everything tagged [D3] can be
-  removed without touching the rest.
+- **[D3] decided** (0004): conditions and smooth Hermite interpolation are specified in
+  [conditions-and-hermite.md](conditions-and-hermite.md). The [D3] tags below mark the hard
+  `Where` path that addendum relies on.
 - **[D9]** API breaks B1, B2, B5, B6, B7, B10, B11, B13, B15, B18 are assumed adopted; new
   candidates are N1–N2 (taxonomy spec) and N3–N16 (§8).
 
@@ -267,46 +268,18 @@ pub enum ExtraParams { Ignore, Error }
   → `ParamShape { path, expected, got }`; extra entries: `Ignore` (default for the numpyro bridge,
   which passes likelihood scales too) or `ExtraParam` error. See open question Q6.
 
-### 2.7 `cond.rs` — run-time conditions [D3 proposal]
+### 2.7 `cond.rs` — conditions [D3 decided]
 
-Selectors choose **compartments and edges at compile time** (they become index arrays and masks).
-`Cond` chooses **values at run time** (per scalar or per element, from evaluated expressions). The
-two never mix: a `Cond` cannot select compartments, and a `Selector` cannot read a value.
+Superseded by [conditions-and-hermite.md](conditions-and-hermite.md) §2, which implements decision
+[0004](../decisions/0004-conditions-smooth-first.md):
+- smooth `SoftCond<S>` is the default, with `x.gt(at, width)` and `x.lt(at, width)`;
+- hard `Cond<S>` lives in `summer4::hard`;
+- `where_` blends soft conditions and selects with hard ones;
+- compile-time diagnostics and calibration refusal.
 
-```rust
-pub enum CmpOp { Lt, Le, Gt, Ge }                        // no Eq / Ne on floats (see below)
-pub enum CondNode { Cmp { op: CmpOp, lhs: NodeRef, rhs: NodeRef },
-                    And(Arc<CondNode>, Arc<CondNode>), Or(..), Not(Arc<CondNode>) }
-#[derive(Clone)] pub struct Cond<S: Stage> { node: Arc<CondNode>, _s: PhantomData<S> }
-
-impl<A: Stage> Expr<A> {
-    pub fn lt<B: Stage>(&self, rhs: impl Into<Expr<B>>) -> Cond<<A as Join<B>>::Out> where A: Join<B>;  // also le, gt, ge
-}
-impl<A: Join<B>, B: Stage> BitAnd<Cond<B>> for Cond<A> { type Output = Cond<A::Out>; }  // and BitOr
-impl<S: Stage> Not for Cond<S> { type Output = Cond<S>; }
-pub fn where_<C, A, B>(cond: Cond<C>, a: impl Into<Expr<A>>, b: impl Into<Expr<B>>)
-    -> Expr<<C as Join<<A as Join<B>>::Out>>::Out> where A: Join<B>, C: Join<<A as Join<B>>::Out>;
-```
-
-- `Cond` is not an `Expr`: there is no `Add` between `Cond` and `Expr`, so a condition can never be
-  added to a rate. No `Eq`/`Ne` on floats: exact float equality is fragile and has measure zero
-  under a solver; write `a.ge(x) & a.le(x)` if really meant.
-- Semantics per element (kinds broadcast as `Binary`): `Lt` is `a < b` (IEEE: any NaN → false);
-  `And`/`Or`/`Not` are boolean. `where_(c, a, b)` = `a` where `c`, else `b`; NaN in `a` or `b` is
-  passed through only from the taken branch.
-- Tape: a condition lowers to a **mask slot** of `S::cst(1.0)`/`S::cst(0.0)` (`CmpMask`,
-  `MaskAnd`, `MaskOr`, `MaskNot`); `Where` reads `mask.re() != 0.0`.
-- VJP: `a_bar += v` where taken, `b_bar += v` where not, **zero** to the condition's operands.
-- Gradient caveat (document in rustdoc and the Python docstring): a parameter used only as a
-  threshold inside a hard `where_` has zero gradient almost everywhere, so a sampler cannot
-  calibrate it; a condition on `t` or `y` makes the vector field discontinuous, and the adaptive
-  controller meets the jump with step rejections (parity of step counts with any other
-  implementation then depends on where the jump falls).
-- **Smooth alternative** (no new numerics): `smooth_where(x, x0, x1, a, b, sharpness) =
-  sigmoidal(x, [x0, x1], [a, b], sharpness)`, i.e. summer4's normalised sigmoid blend
-  (`compiled.py:222-236`, §5.6) from `a` at `x ≤ x0` to `b` at `x ≥ x1`. Gradients reach `x0`, `x1`,
-  `a`, `b` and `x` inside the transition. Provided as a documented helper in `ops.rs`; it builds a
-  plain `Interp` node.
+The tape side is unchanged from this spec. Hard conditions use `CmpMask`/`MaskAnd`/`MaskOr`/
+`MaskNot`/`Where` (§4.4, §5.1); soft conditions lower to existing elementwise instructions. The
+`Where`/`CondNode` entries below refer to hard conditions.
 
 ### 2.8 `registry.rs` — named Rust functions (replaces every Python door)
 
@@ -960,7 +933,7 @@ follows `Output._combine_outputs` (`output.py:342-362`).
 | N14 | FOI `kind=callable` on `GroupedRate`s | Elementwise registry fn of `(I_g, N_g)` | Adopt |
 | N15 | No `hoist=` / `fuse_*` compile flags needed | Flags not ported; results agree to rounding | Adopt |
 | N16 | Extra parameters are ignored | Ignored by default; strict mode optional | Decide (Q6) |
-| [D3] | Comparisons refused in rates (`DENY_OPS`) | `Cond<S>` + `where_` (no `eq`/`ne`), plus `smooth_where` | Proposal; see §2.7 |
+| [D3] | Comparisons refused in rates (`DENY_OPS`) | Smooth `SoftCond` by default, explicit `hard::` conditions, `Hermite` interpolators | Decided (0004); see conditions-and-hermite.md |
 
 ## 9. Open questions
 
@@ -972,7 +945,7 @@ follows `Output._combine_outputs` (`output.py:342-362`).
 6. Extra-parameter policy (N16).
 7. How Python users ship their own registry functions: built-ins only in the MVP wheel, or a
    documented "extension crate" template that links `summer4-py` and adds `register_fn!` entries?
-8. Should `smooth_where` also be offered as a `Cond`-level smoothing (`cond.smooth(width)`)?
+8. Conditions and Hermite questions: see conditions-and-hermite.md §7.
 
 ---
 
@@ -984,7 +957,10 @@ filtered tests plus `pixi run quick`; parity tests skip when `parity/refs` is ab
 | Card | Scope (files) | Depends on | Parallel with | Acceptance |
 |---|---|---|---|---|
 | **E1 expr core** | `summer4-expr`: `node stage expr ops kernels scalar kind param error foi post` | taxonomy | (taxonomy lane) | §10.1 tests X1–X6 |
-| **E2 registry + Cond** | `summer4-expr`: `registry.rs`, `cond.rs` | E1 | M1 or T1 | X7–X9 |
+| **E2 registry + conditions** | `summer4-expr`: `registry.rs`, `cond.rs` (see conditions-and-hermite.md §6) | E1 | M1 or T1 | X7–X9 and addendum §5.1, §5.4 |
+| **H1 Hermite** | addendum §6 | T1, E2 | M2, M3 | addendum §5.2, §5.3 |
+| **C1 condition diagnostics** | addendum §6 | M2 | M4 | addendum §5.1 |
+| **S-J jump_ts** (post-MVP, solve lane) | addendum §4 | M6 | — | addendum §6 |
 | **M1 actualize** | `summer4-model`: `flow split adjust join actualize topo model error` | E1 | T1 | port tests §10.1 M1; **L0** for P1, P2, P3, P5, P6, P7 (edge arrays, weights, scales, masks, pair codes, dynamic split, order) |
 | **T1 tape core** | `summer4-model/src/tape/*` (all instructions incl. `InitY0`, `DynSplit`) | E1 | M1, E2 | per-instruction tests X10–X12 |
 | **M2 lowering + system** | `lower.rs compiled.rs prepared.rs` (no FOI, no init) | M1, T1 | M3 | **L1–L2** for P1, P3, P5 (`y0` from the export); `rhs_vjp` dot test |
@@ -995,7 +971,7 @@ filtered tests plus `pixi run quick`; parity tests skip when `parity/refs` is ab
 | **O1 outputs** | `summer4-outputs` (separate Phase 3 spec) | M5 | M6 | **L4** named outputs P5, P6; **L5** P7 with likelihoods |
 | **L1 loader** | `summer4-parity`: meta.json node table → `Node`, declarations → `FlowModel` | E1, exporter | M1/T1 | loads all six cases |
 
-Dependency order: E1 → (M1 ∥ T1) → (E2, L1) → (M2 ∥ M3) → M4 → M5 → (M6 ∥ O1).
+Dependency order: E1 → (M1 ∥ T1) → (E2, L1) → (M2 ∥ M3) → (H1 ∥ M4) → C1 → M5 → (M6 ∥ O1) → S-J.
 
 ### 10.1 Test list (referenced by the cards)
 
@@ -1011,7 +987,7 @@ Ports keep summer4's test names (`tests/…`):
   `test_time_varying.py::test_all_const_breakpoints_must_increase`, `test_table_interp.py::test_table_columns_must_match_traits`.
 - **X7–X9 (E2)**: register/get/duplicate/unknown messages; elementwise fn VJP vs FD; array fn
   default VJP vs hand VJP; `inventory` registration visible; `Cond`: no `Add` impl (compile-fail
-  doctest), `where_` VJP routes to the taken branch, `smooth_where` equals `sigmoidal`.
+  doctest), `hard::where_` VJP routes to the taken branch; soft-condition tests in the addendum.
 - **X10–X12 (T1)**: for every instruction: forward on a hand case; `reverse` vs FD and vs
   `Dual64` forward; dot-product test `⟨J u, w⟩ = ⟨u, Jᵀ w⟩` (rtol 1e-12) on random inputs;
   `forward::<f64>` and `forward::<Dual64>` primal equality (bitwise); zero allocations after
