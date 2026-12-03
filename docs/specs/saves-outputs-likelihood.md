@@ -1,5 +1,12 @@
 # Spec: saves, gradients, outputs and likelihoods (cards M5, M6, O1–O4)
 
+> **Acceptance changed (2026-12-03):** decision 0005 replaces exact parity. Wherever this spec
+> gives an L1–L5 tolerance or asserts step counts or bitwise equality against JAX, read it as the
+> 0005 measure: accuracy against the high-accuracy reference (no worse than summer4), agreement
+> within `10·(atol + rtol·|y|)`, gradient correctness, and the inference check. Exact comparisons
+> become informational reports. Where JAX is less accurate (e.g. `betaln` for b ≥ 8), implement
+> the accurate method and record the deviation.
+
 Status: implementation spec, 2026-12-03 (phase 3). Source of truth for semantics: summer4 v0.3.0a6
 (D8); `file:line` references are paths in summer4 (`src/summer4/...`), numpyro 0.18 and JAX 0.6
 (summer4's `jax06` pins). Extends [expr-model-tape.md](expr-model-tape.md) (§4.8 saves, §6 the

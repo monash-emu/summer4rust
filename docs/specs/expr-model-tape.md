@@ -1,5 +1,12 @@
 # Spec: `summer4-expr`, `summer4-model` (tapes) and the `summer4-outputs` outline
 
+> **Acceptance changed (2026-12-03):** decision 0005 replaces exact parity. Wherever this spec
+> gives an L1–L5 tolerance or asserts step counts or bitwise equality against JAX, read it as the
+> 0005 measure: accuracy against the high-accuracy reference (no worse than summer4), agreement
+> within `10·(atol + rtol·|y|)`, gradient correctness, and the inference check. Exact comparisons
+> become informational reports. Where JAX is less accurate (e.g. `betaln` for b ≥ 8), implement
+> the accurate method and record the deviation.
+
 Status: implementation spec, 2026-12-03. Source of truth for semantics: summer4 v0.3.0a6 (D8);
 references are repo-relative paths in summer4. Depends on [taxonomy.md](taxonomy.md).
 

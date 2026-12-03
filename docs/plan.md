@@ -73,8 +73,8 @@ bitwise reproducible, and the PID controller amplifies the rounding noise into s
 times are compared at rtol 1e-7 and step counts exactly.
 
 Note for card O2: JAX's `betaln` (the b ≥ 8 branch, `algdiv`) differs from the exact value by up to
-6.9e-5 relative. NegativeBinomial2 parity therefore needs a verbatim port of JAX's algorithm, not an
-exact `betaln`.
+6.9e-5 relative. Under decision 0005 summer4rust uses the accurate value (from lgamma) and is scored
+against mpmath, not against JAX.
 
 ### Phase 2: expressions and models (D1–D3 decided)
 
