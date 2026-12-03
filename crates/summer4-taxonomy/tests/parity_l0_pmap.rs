@@ -48,10 +48,45 @@ fn row_selector(props: &[Property], matched: &BTreeSet<Vec<i16>>, i: usize) -> S
     out.unwrap_or(Selector::Nothing)
 }
 
+/// `json` with bare `NaN` / `Infinity` / `-Infinity` tokens outside strings replaced by `null`.
+/// Python's `json.dump` writes them (P9's rolling warm-up rows). A copy of
+/// `summer4_parity::npz::nulls_for_non_finite`: summer4-parity depends on this crate.
+fn nulls_for_non_finite(json: &str) -> String {
+    let b = json.as_bytes();
+    let mut out = String::with_capacity(json.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        if in_str {
+            if b[i] == b'\\' {
+                out.push(b[i] as char);
+                i += 1;
+            } else if b[i] == b'"' {
+                in_str = false;
+            }
+        } else if b[i] == b'"' {
+            in_str = true;
+        } else if let Some(n) = ["-Infinity", "Infinity", "NaN"]
+            .iter()
+            .find(|t| json[i..].starts_with(**t))
+            .map(|t| t.len())
+        {
+            out.push_str("null");
+            i += n;
+            continue;
+        }
+        let ch = json[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn check_case(dir: &std::path::Path) {
     let case = dir.file_name().unwrap().to_string_lossy().to_string();
-    let meta: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&nulls_for_non_finite(
+        &std::fs::read_to_string(dir.join("meta.json")).unwrap(),
+    ))
+    .unwrap();
     let props: Vec<Property> = meta["properties"]
         .as_array()
         .unwrap_or_else(|| panic!("{case}: meta.properties missing"))

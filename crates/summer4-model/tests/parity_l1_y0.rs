@@ -13,7 +13,7 @@ use ndarray_npy::NpzReader;
 use summer4_expr::{ParamLayout, param};
 use summer4_model::{FlowModel, InitSplit, InitWeight, InitWeights, InitialPopulation};
 use summer4_parity::models::*;
-use summer4_parity::npz::{case_dir, has};
+use summer4_parity::npz::{case_dir, has, read_meta};
 use summer4_taxonomy::{PropertyMap, Selector};
 
 fn check(case: &str, model: &FlowModel) {
@@ -22,8 +22,7 @@ fn check(case: &str, model: &FlowModel) {
         eprintln!("skipping {case}: {} is absent", dir.display());
         return;
     }
-    let meta: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+    let meta = read_meta(&dir);
     let mut npz = NpzReader::new(File::open(dir.join("arrays.npz")).unwrap()).unwrap();
     let pop = model.initial_population().unwrap();
     let layout = ParamLayout::new(pop.param_paths(), &Default::default()).unwrap();
