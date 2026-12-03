@@ -41,10 +41,7 @@ fn kind_of(e: &Expr<Run>, shapes: &[(&str, Vec<usize>)]) -> Result<Kind, ExprErr
 fn kind_drops_the_first_axis() {
     let shapes = [("v", vec![4]), ("m", vec![3, 5]), ("t", vec![2, 3, 4])];
     assert_eq!(kind_of(&param("v").item(2), &shapes), Ok(Kind::Scalar));
-    assert_eq!(
-        kind_of(&param("m").item(1), &shapes),
-        Ok(Kind::array(&[5]))
-    );
+    assert_eq!(kind_of(&param("m").item(1), &shapes), Ok(Kind::array(&[5])));
     assert_eq!(
         kind_of(&param("t").item(1), &shapes),
         Ok(Kind::array(&[3, 4]))
@@ -95,10 +92,7 @@ fn identity_and_repr() {
     let a = param("v").item(1);
     assert_eq!(a.node(), param("v").item(1).node());
     assert_ne!(a.node(), param("v").item(0).node());
-    assert_eq!(
-        a.node().py_repr(),
-        "Item(arg=FieldRef(path=('v',)), key=1)"
-    );
+    assert_eq!(a.node().py_repr(), "Item(arg=FieldRef(path=('v',)), key=1)");
 }
 
 // ---- the toy model
@@ -223,7 +217,10 @@ fn array_spelling_equals_scalar_spelling_bitwise() {
         named(b, &prep.run_vjp(&h_bar, &w))
     };
     let (ga, gs) = (grad(&a, &pa, &mut wa), grad(&s, &ps, &mut ws));
-    assert_eq!(bits(&[ga["rw[0]"], ga["rw[1]"]]), bits(&[gs["rw0"], gs["rw1"]]));
+    assert_eq!(
+        bits(&[ga["rw[0]"], ga["rw[1]"]]),
+        bits(&[gs["rw0"], gs["rw1"]])
+    );
     assert_eq!(ga["gamma"].to_bits(), gs["gamma"].to_bits());
     assert_eq!(ga["pop"].to_bits(), gs["pop"].to_bits());
     assert!(ga["rw[0]"] != 0.0 && ga["rw[1]"] != 0.0);

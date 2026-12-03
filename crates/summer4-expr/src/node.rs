@@ -502,16 +502,7 @@ impl PartialEq for Node {
                 f1.name() == f2.name() && same_all(a1, a2)
             }
             (Field { arg: a1, name: n1 }, Field { arg: a2, name: n2 }) => n1 == n2 && same(a1, a2),
-            (
-                Item {
-                    arg: a1,
-                    index: i1,
-                },
-                Item {
-                    arg: a2,
-                    index: i2,
-                },
-            ) => i1 == i2 && same(a1, a2),
+            (Item { arg: a1, index: i1 }, Item { arg: a2, index: i2 }) => i1 == i2 && same(a1, a2),
             (
                 Where {
                     cond: c1,
@@ -681,7 +672,9 @@ impl Node {
             Const(_) | ArrayConst(_) | Param(_) | Time | State | FlowRef { .. } | Reduce { .. } => {
             }
             Saved(_) | OutputRef(_) => {}
-            Unary { arg, .. } | Field { arg, .. } | Item { arg, .. } | PostOp { arg, .. } => v.push(arg),
+            Unary { arg, .. } | Field { arg, .. } | Item { arg, .. } | PostOp { arg, .. } => {
+                v.push(arg)
+            }
             Binary { lhs, rhs, .. } => {
                 v.push(lhs);
                 v.push(rhs);
