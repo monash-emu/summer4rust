@@ -1,0 +1,30 @@
+[package]
+name = "enzyme-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Own workspace: never a member of the main (stable) workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[features]
+# Put #[autodiff_reverse] directly on a generic function (P-c, second variant).
+generic-direct = []
+
+[profile.release]
+opt-level = 3
+lto = "fat"          # required by Enzyme
+codegen-units = 1
+panic = "abort"
+debug = false

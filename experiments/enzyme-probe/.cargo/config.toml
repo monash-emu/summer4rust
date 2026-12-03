@@ -1,0 +1,5 @@
+[build]
+# Enzyme needs this flag; override or extend it with the RUSTFLAGS env var (it replaces this).
+rustflags = ["-Zautodiff=Enable"]
+# Kept under the repository's top-level target.noindex (excluded from the laptop sync).
+target-dir = "../../target.noindex/enzyme-probe"
