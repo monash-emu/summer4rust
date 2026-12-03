@@ -179,6 +179,32 @@
     "key": "L3.main.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 401,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00017068225076855015,
+       9.470372974362817e-05
+      ],
+      "max_rel": [
+       5.0681232291282206e-06,
+       5.291452089202701e-06
+      ],
+      "env_ratio": [
+       5.067586579641103,
+       5.2911402744101625
+      ]
+     }
+    },
+    "outputs": {}
    }
   },
   {
@@ -353,6 +379,114 @@
     "predation": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='predation', where=None, group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=(...",
     "predator_birth": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='predator_birth', where=None, group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), k...",
     "predator_death": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='predator_death', where=None, group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), k..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 401,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "prey_birth": {
+      "max_abs": [
+       0.00010240935046113009
+      ],
+      "max_rel": [
+       5.0681232290968685e-06
+      ],
+      "env_ratio": [
+       5.067228876418692
+      ]
+     },
+     "prey_death": {
+      "max_abs": [
+       1.7068225076855015e-05
+      ],
+      "max_rel": [
+       5.068123229175249e-06
+      ],
+      "env_ratio": [
+       5.062761843624
+      ]
+     },
+     "predation": {
+      "max_abs": [
+       0.00011811987005572178
+      ],
+      "max_rel": [
+       6.411425061030372e-06
+      ],
+      "env_ratio": [
+       6.410004810056527
+      ]
+     },
+     "predator_birth": {
+      "max_abs": [
+       5.905993502786089e-05
+      ],
+      "max_rel": [
+       6.411425061030372e-06
+      ],
+      "env_ratio": [
+       6.408585188167815
+      ]
+     },
+     "predator_death": {
+      "max_abs": [
+       2.3675932435907043e-05
+      ],
+      "max_rel": [
+       5.291452089202701e-06
+      ],
+      "env_ratio": [
+       5.290205050489112
+      ]
+     }
+    },
+    "outputs": {
+     "prey_birth": {
+      "max_abs": [
+       0.00010240935046113009
+      ],
+      "max_rel": [
+       5.0681232290968685e-06
+      ]
+     },
+     "prey_death": {
+      "max_abs": [
+       1.7068225076855015e-05
+      ],
+      "max_rel": [
+       5.068123229175249e-06
+      ]
+     },
+     "predation": {
+      "max_abs": [
+       0.00011811987005572178
+      ],
+      "max_rel": [
+       6.411425061030372e-06
+      ]
+     },
+     "predator_birth": {
+      "max_abs": [
+       5.905993502786089e-05
+      ],
+      "max_rel": [
+       6.411425061030372e-06
+      ]
+     },
+     "predator_death": {
+      "max_abs": [
+       2.3675932435907043e-05
+      ],
+      "max_rel": [
+       5.291452089202701e-06
+      ]
+     }
+    }
    }
   }
  ],

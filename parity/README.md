@@ -14,13 +14,66 @@ LAPTOP_DIR=<remote dir> scripts/laptop.sh -e parity parity-check   # sanity test
 rsync -az <laptop>:<remote dir>/parity/refs/ parity/refs/          # bring the files back
 ```
 
-`parity-ref` runs `parity/solver_refs.py` then `tools/export_summer4.py --all`. ETA: environment
+`parity-ref` runs `parity/solver_refs.py`, `tools/export_summer4.py --all`, `tools/export_special.py` and `tools/export_posterior.py`. ETA: environment
 install a few minutes the first time, then well under five minutes (each case takes seconds).
 The `parity` pixi environment holds Python 3.13, summer4 (git, tag `v0.3.0a6`) and summer4's own
 `jax06` stack: jax/jaxlib 0.6.x, diffrax 0.7.x, numpyro 0.18.x, equinox. Everything runs in
 float64 (`JAX_ENABLE_X64=1`, set again in code).
 
 A single model case: `pixi run -e parity python tools/export_summer4.py --case P3`.
+
+## How the references are used: equivalence, not exact parity (decision 0005)
+
+`docs/decisions/0005-equivalence-not-exact-parity.md` replaced bit-for-bit agreement with JAX by
+a measure against a **high-accuracy reference**. Everything here that is called `truth`, `TRUTH`
+or `mp.` is that reference; the plain JAX/diffrax numbers stay, as summer4's own results and as
+the baseline to beat:
+
+1. **Structure (L0)** is exact.
+2. **Accuracy.** For each saved state or output, `err_rust <= max(1.5 * err_summer4, floor)`,
+   where `err_summer4` is the error stored here against the truth. The floor is a few ulp, or
+   `atol + rtol * |y|` for solves.
+3. **Agreement** rust vs summer4: within `10 * (atol + rtol * |y|)` at the run's tolerances.
+   Step counts and step times are reported, never asserted.
+4. **Gradients** correct by finite differences / dual numbers / adjoint identity on Rust alone;
+   agreement with `jax.grad` within the same envelope.
+5. **Inference unchanged:** importance weights `exp(logp_rust - logp_jax)` over
+   `posterior/P7_draws.npz` must have efficiency >= 0.99 and shift the means by <= 0.05 sd.
+
+The L1-L5 table below is the older, exact-parity scheme; it stays as a debugging aid.
+
+## Truth: solver cases
+
+Each `refs/solver/<case>.json` has a `truth` object:
+
+| Field | Meaning |
+|---|---|
+| `source` | `"closed_form"` (`exp_decay`, `logistic`: the exact formula in float64) or `"diffrax"` |
+| `method`, `rtol`, `atol` | the diffrax truth solve: `Dopri8` + `PIDController(rtol=1e-12, atol=1e-14, step_ts=save times)`, x64, `dt0` and save times as the case. It is computed for every case; for the closed-form cases it is only a cross-check |
+| `ys` | truth at `save_ts`, `ys[i][j]` as the case's `ys` |
+| `diffrax_vs_closed_form_max_abs` | closed-form cases: max abs difference of the Dopri8 solve from the formula; else `null` |
+| `diffrax_n_accepted` | accepted steps of the truth solve |
+| `rel_floor` | 1e-6: see below |
+| `err_summer4` | summer4's (plain diffrax) error against `truth` at the case's own tolerance, per state: `max_abs`, `max_rel` = max over saves of `|err| / max(|truth|, rel_floor * max_t |truth|)`, and `max_envelope_ratio` = max of `|err| / (atol + rtol |truth|)` (`null` for the Euler case, which has no tolerance) |
+
+## Truth: model cases
+
+Every run in `refs/models/<case>/` is solved a second time through summer4 itself, with the
+same model, parameters, y0 and save plan, using `run(solver=Diffrax(diffrax.Dopri8(), stepsize_controller=PIDController(rtol=1e-12,
+atol=1e-14, step_ts=<save times>)))` (public API only; `step_ts` makes the solver step exactly onto the
+save times, because diffrax's Dopri8 interpolates between steps with a cubic Hermite that is only
+~1e-10 accurate; the P1 Euler run is also scored against this tight solve). Keys in `arrays.npz`
+(`<kind>` is `saves` for L3 quantities, `outputs` for L4):
+
+| Key | Content |
+|---|---|
+| `TRUTH.<run>.saves.<key>`, `TRUTH.<run>.outputs.<key>` | truth values, same shape as `L3.<run>.<key>` / `L4.<run>.<key>` (the save times are asserted equal) |
+| `TRUTH.<run>.final_state` | truth state at the end of the window |
+| `TRUTH.<run>.err.<kind>.<key>.max_abs`, `.max_rel` | summer4's default-tolerance error against truth, per flattened column (trailing axes row-major; one column for an untimed array); `max_rel` as above |
+| `TRUTH.<run>.err.saves.<key>.env_ratio` | `max |err| / (atol + rtol |truth|)` at summer4's own controller tolerances (adaptive runs only; not given for derived outputs, whose error is not under the controller's control) |
+| `TRUTH.L5.log_likelihood`, `.grad` (P7) | the likelihood and its `jax.grad` at the three `L5.theta` points with the tight solve; `TRUTH.L5.err_log_likelihood`, `.err_grad` are the absolute differences from the default-tolerance values |
+
+`meta.json` `runs[*].truth` repeats the settings and the error statistics as plain JSON.
 
 ## Parity levels (D5, `docs/decisions/open.md`)
 
@@ -100,6 +153,42 @@ likelihood `normal`, `poisson`, `negbin` (50 triples each, `y = 0` included): `.
 `.scale`, `.logp`, `.dmu`, `.dscale`. JAX's `betaln` is exact to rounding for `max(a, b) < 8`;
 for `max(a, b) >= 8` its `algdiv` series differs from the exact value by up to about 1e-6, so a Rust
 port must copy JAX's formula to match it.
+
+### Arbitrary-precision references (`mp.`), decision 0005
+
+`tools/export_special.py` also evaluates the same points with **mpmath at 50 digits** (rounded
+to float64); `mpmath` is in the `parity` feature of `pixi.toml`:
+
+| Key | Content |
+|---|---|
+| `mp.gammaln`, `mp.digamma`, `mp.trigamma` | `loggamma`, its derivative `digamma` (so `mp.digamma` is d gammaln) and the derivative `trigamma` of digamma, at `x` |
+| `mp.betaln.value`, `.da`, `.db` | `lgamma(a) + lgamma(b) - lgamma(a + b)` and its exact derivatives `psi(a) - psi(a + b)`, `psi(b) - psi(a + b)`, on the `betaln` grid |
+| `mp.<lik>.logp`, `.dmu`, `.dscale` | `normal`, `poisson` (no `dscale`), `negbin` (NegativeBinomial2, mean/concentration) log-density and exact analytic gradients at the same `y, mu, scale` triples |
+| `jaxerr.abs.<key>`, `jaxerr.rel.<key>` | JAX's error against `mp.<key>` (`<key>` as in the JAX array it measures, for example `betaln.value`): `|jax - mp|` and `|jax - mp| / max(|mp|, 1e-12)`. This is summer4's baseline for special functions |
+
+## Posterior draws: `refs/posterior/P7_draws.npz` (the inference check)
+
+For item 5 of the measure, written by `tools/export_posterior.py` from the same NUTS run as
+`P7.json` (4 chains x 1000 draws), thinned by taking every 4th draw of each chain: 1,000 draws.
+Keys: `contact_rate` (constrained draw), `chain`, `draw` (index in the full chain), `stride`,
+`logp_prior`, `logp_lik`, `logp_jax`, `logp_lik_truth` and `definition` (the text below).
+
+**logp definition.** `logp_jax` is the unnormalised log joint numpyro's model
+`BayesianModel.numpyro_model()` has at the constrained draw, `logp_prior + logp_lik`:
+
+- `logp_prior = sum_sites prior.log_prob(draw)`; here `Uniform(0.1, 1.5)`, so the constant
+  `-log 1.4`. It has no transform Jacobian (the sampler works in an unconstrained space; this is
+  the density of the model, not of the sampler's potential).
+- `logp_lik = BayesianModel.log_likelihood(draws, strict=True)`: the `numpyro.factor("likelihood")`
+  term, summer4's default solver (Tsit5, PID 1e-6 / 1e-9). It is `Poisson('sum')` of the
+  `new_infections` target at days 5, 10, ..., 40, including the `-1e30` solver-failure penalty
+  (not triggered here).
+- The exporter checks `logp_jax` against `numpyro.infer.util.log_density` to 1e-9.
+- `logp_lik_truth` is the same likelihood with `Dopri8`, rtol 1e-12, atol 1e-14.
+
+The Rust side computes `delta = logp_rust - logp_jax` on the same `contact_rate` values and forms
+importance weights `w = exp(delta - max delta)`; efficiency is `(sum w)^2 / (n sum w^2)`, and the
+reweighted mean shift is measured in posterior sd (`P7.json`).
 
 ## Posterior: `refs/posterior/P7.json`
 

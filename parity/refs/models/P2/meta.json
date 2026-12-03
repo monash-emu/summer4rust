@@ -158,6 +158,35 @@
       "recovery_rate": -29826.418748845288
      }
     }
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 127,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.0004957191489438628,
+       0.0003339491295264452,
+       0.00021057189212569938
+      ],
+      "max_rel": [
+       1.3718993930470258e-06,
+       1.5725910260806948e-06,
+       1.030809990005859e-06
+      ],
+      "env_ratio": [
+       1.3718901401656085,
+       1.5725791278302022,
+       1.030804943919113
+      ]
+     }
+    },
+    "outputs": {}
    }
   },
   {
@@ -219,6 +248,35 @@
     "key": "L3.sweep_0.3.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 102,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00026256458602347266,
+       8.952140453288848e-05,
+       0.00019810252894103542
+      ],
+      "max_rel": [
+       3.58441068812828e-07,
+       2.730426878345624e-06,
+       1.0502463262232296e-06
+      ],
+      "env_ratio": [
+       0.3584405794862728,
+       2.7302979353140464,
+       1.0502330272358305
+      ]
+     }
+    },
+    "outputs": {}
    }
   },
   {
@@ -280,6 +338,35 @@
     "key": "L3.sweep_0.8.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 152,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       0.00045581545569461923,
+       0.00046608521824964555,
+       0.0002244392519514804
+      ],
+      "max_rel": [
+       5.268236826450473e-06,
+       1.6182617714834474e-06,
+       6.113559229738787e-07
+      ],
+      "env_ratio": [
+       5.268131912673961,
+       1.6181830330074398,
+       0.6113530338884733
+      ]
+     }
+    },
+    "outputs": {}
    }
   }
  ],

@@ -246,6 +246,87 @@
    "output_set": {
     "progression_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(('side', 'dest'),), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='progression', where=None, group_by=None), name=None, value=...",
     "active_by_focus": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='focus', traits=('low', 'high')),), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=Compartments(where=Trait(property='stage', name='active', code=1), group_by=None), name=Non..."
+   },
+   "truth": {
+    "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+    "rtol": 1e-12,
+    "atol": 1e-14,
+    "rel_floor": 1e-06,
+    "num_accepted": 65,
+    "summer4_rtol": 1e-06,
+    "summer4_atol": 1e-09,
+    "saves": {
+     "compartments": {
+      "max_abs": [
+       9.075586461904095e-06,
+       4.2416077349116676e-05,
+       6.872823121284455e-06,
+       4.3686467449788324e-05
+      ],
+      "max_rel": [
+       9.244908097083637e-07,
+       6.292691155668774e-07,
+       2.5281839778861146e-07,
+       2.751936619225407e-07
+      ],
+      "env_ratio": [
+       0.9241179939010393,
+       0.6289057596235055,
+       0.25280279854047355,
+       0.2751839236243187
+      ]
+     },
+     "progression_by_focus": {
+      "max_abs": [
+       6.352910526530309e-07,
+       2.7226759380383214e-07
+      ],
+      "max_rel": [
+       9.244908097595519e-07,
+       9.244908096262495e-07
+      ],
+      "env_ratio": [
+       0.9191932522631635,
+       0.9122235678471753
+      ]
+     },
+     "active_by_focus": {
+      "max_abs": [
+       4.2416077349116676e-05,
+       6.872823121284455e-06
+      ],
+      "max_rel": [
+       6.292691155668774e-07,
+       2.5281839778861146e-07
+      ],
+      "env_ratio": [
+       0.6289057596235055,
+       0.25280279854047355
+      ]
+     }
+    },
+    "outputs": {
+     "progression_by_focus": {
+      "max_abs": [
+       6.352910526530309e-07,
+       2.7226759380383214e-07
+      ],
+      "max_rel": [
+       9.244908097595519e-07,
+       9.244908096262495e-07
+      ]
+     },
+     "active_by_focus": {
+      "max_abs": [
+       4.2416077349116676e-05,
+       6.872823121284455e-06
+      ],
+      "max_rel": [
+       6.292691155668774e-07,
+       2.5281839778861146e-07
+      ]
+     }
+    }
    }
   }
  ],

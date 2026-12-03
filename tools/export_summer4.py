@@ -110,6 +110,7 @@ class Case:
     extra: Callable[[Any, dict, dict], None] | None = None  # (case, arrays, meta) -> None
     notes: list[str] = field(default_factory=list)
     bm: Any = None  # P7 only: the BayesianModel
+    bm_truth: Any = None  # P7 only: the same model with a tight Dopri8 solve
 
 
 # --------------------------------------------------------------------------------------------
@@ -459,6 +460,123 @@ def export_gradients(case: Case, rs: RunSpec, arrays: dict[str, np.ndarray]) -> 
     return info
 
 
+# --------------------------------------------------------------------------------------------
+# Truth: the same run with a tight high-order solver (decision 0005)
+# --------------------------------------------------------------------------------------------
+
+TRUTH_RTOL = 1e-12
+TRUTH_ATOL = 1e-14
+REL_FLOOR = 1e-6
+
+
+def truth_backend(save_times: np.ndarray, t0: float, t1: float) -> Any:
+    """Dopri8 + PID(1e-12, 1e-14) that steps exactly onto every save time. (diffrax's Dopri8
+    saves between steps with a cubic Hermite interpolant, about 1e-10 accurate, which would
+    otherwise be the limit of the truth.)"""
+    ts = np.unique(np.asarray(save_times, dtype=np.float64))
+    ts = ts[(ts > t0) & (ts < t1)]
+    ctrl = diffrax.PIDController(
+        rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(ts) if len(ts) else None
+    )
+    return Diffrax(diffrax.Dopri8(), stepsize_controller=ctrl)
+
+
+def _cols(a: np.ndarray, timed: bool) -> np.ndarray:
+    a = np.asarray(a, dtype=np.float64)
+    if not timed:
+        return a.reshape(1, -1)
+    return a.reshape(a.shape[0], -1)
+
+
+def err_stats(
+    val: np.ndarray, truth: np.ndarray, timed: bool, rtol: float | None, atol: float | None
+) -> dict[str, np.ndarray]:
+    """Per flattened column (trailing axes row-major): max abs error, max relative error
+    ``|err| / max(|truth|, REL_FLOOR * max_t |truth|)`` and, when ``rtol`` is given, the max of
+    ``|err| / (atol + rtol * |truth|)``."""
+    v, t = _cols(val, timed), _cols(truth, timed)
+    err = np.abs(v - t)
+    scale = np.max(np.abs(t), axis=0)
+    rel = err / np.maximum(np.abs(t), REL_FLOOR * scale[None, :] + 1e-300)
+    out = {"max_abs": err.max(axis=0), "max_rel": rel.max(axis=0)}
+    if rtol is not None:
+        out["env_ratio"] = (err / (atol + rtol * np.abs(t))).max(axis=0)
+    return out
+
+
+def _named_outputs(rs: RunSpec, res: Any) -> dict[str, Any]:
+    named: dict[str, Any] = {}
+    if rs.outputs is not None:
+        ev = rs.outputs.evaluate(res, rs.params, names=rs.outputs.keys())
+        for k in ev.keys():
+            named[k] = ev[k]
+    if rs.post is not None:
+        named.update(rs.post(res))
+    return named
+
+
+def export_truth(
+    case: Case,
+    rs: RunSpec,
+    y0: Any,
+    plan: Any,
+    backend: Any,
+    res: Any,
+    named: dict[str, Any],
+    arrays: dict[str, np.ndarray],
+    t_end: float,
+) -> dict[str, Any]:
+    """Re-run ``rs`` with ``diffrax.Dopri8`` at rtol 1e-12 / atol 1e-14 through summer4's own
+    ``run(solver=..., rtol=..., atol=...)`` sugar, and score summer4's run against it."""
+    pre = f"TRUTH.{rs.name}."
+    tres = case.cm.run(
+        rs.params, y0, t0=rs.t0, t1=t_end, dt=rs.dt, save=plan,
+        solver=truth_backend(np.concatenate([np.asarray(res[k].times.values) for k in res.keys()]),
+                             rs.t0, t_end),
+    )
+    info = tres.solver
+    if info is not None and not info.ok:
+        raise RuntimeError(f"{case.name}/{rs.name}: truth solve failed (result {info.result_code})")
+    rtol = atol = None
+    ctrl = getattr(backend, "stepsize_controller", None)
+    if isinstance(backend, Diffrax) and ctrl is not None and hasattr(ctrl, "rtol"):
+        rtol, atol = float(ctrl.rtol), float(ctrl.atol)
+    arrays[f"{pre}final_state"] = np.asarray(tres.final_state.data, dtype=np.float64)
+    summary: dict[str, Any] = {
+        "solver": "diffrax.Dopri8 + PIDController stepping exactly onto the save times",
+        "rtol": TRUTH_RTOL,
+        "atol": TRUTH_ATOL,
+        "rel_floor": REL_FLOOR,
+        "num_accepted": None if info is None else int(info.num_accepted_steps),
+        "summer4_rtol": rtol,
+        "summer4_atol": atol,
+        "saves": {},
+        "outputs": {},
+    }
+
+    def record(kind: str, key: str, val: np.ndarray, truth: np.ndarray, timed: bool, env: bool):
+        arrays[f"{pre}{kind}.{key}"] = truth
+        st = err_stats(val, truth, timed, rtol if env else None, atol if env else None)
+        for name, a in st.items():
+            arrays[f"{pre}err.{kind}.{key}.{name}"] = a
+        summary[kind][key] = {n: a.tolist() for n, a in st.items()}
+
+    for key in res.keys():
+        out, tout = res[key], tres[key]
+        times, ttimes = np.asarray(out.times.values), np.asarray(tout.times.values)
+        if times.shape != ttimes.shape or not np.allclose(times, ttimes, rtol=1e-12, atol=1e-12):
+            raise RuntimeError(f"{case.name}/{rs.name}/{key}: truth save times differ")
+        record("saves", key, _arr(out.values), _arr(tout.values), True, True)
+    tnamed = _named_outputs(rs, tres)
+    for key, out in named.items():
+        tout = tnamed[key]
+        timed = hasattr(out, "times") and hasattr(out, "values")
+        v = _arr(out.values) if timed else _arr(out)
+        tv = _arr(tout.values) if timed else _arr(tout)
+        record("outputs", key, v, tv, timed, False)
+    return summary
+
+
 def export_run(
     case: Case, rs: RunSpec, arrays: dict[str, np.ndarray], meta: dict[str, Any]
 ) -> dict[str, Any]:
@@ -583,6 +701,7 @@ def export_run(
         run_meta["outputs"].append(
             {"level": "L4", "key": key, "dims": dims, "shape": list(vals.shape), "labels": labels}
         )
+    run_meta["truth"] = export_truth(case, rs, y0, plan, backend, res, named, arrays, spec.end)
     return run_meta
 
 
@@ -974,14 +1093,19 @@ def build_p7() -> Case:
     expected = np.asarray(truth.at_times(obs_days).values).reshape(-1)
     observed = np.random.default_rng(1).poisson(expected).astype(float)
     target = Target(key="new_infections", times=obs_days, values=observed, likelihood=Poisson("sum"))
-    bm = BayesianModel(
-        cm,
-        {},
-        [Uniform("contact_rate", 0.1, 1.5)],
-        TargetSet((target,)),
-        outputs=outputs,
-        run_kwargs=run_kwargs,
-    )
+    def make_bm(**extra_run_kwargs: Any) -> BayesianModel:
+        return BayesianModel(
+            cm,
+            {},
+            [Uniform("contact_rate", 0.1, 1.5)],
+            TargetSet((target,)),
+            outputs=outputs,
+            run_kwargs={**run_kwargs, **extra_run_kwargs},
+        )
+
+    bm = make_bm()
+    # Same model with a tight Dopri8 solve: the truth for the likelihood and its gradient.
+    bm_truth = make_bm(solver=truth_backend(np.arange(1.0, 60.0), 0.0, 60.0))
 
     def extra(case: Case, arrays: dict, meta: dict) -> None:
         names = list(bm.prior_names())
@@ -996,6 +1120,16 @@ def build_p7() -> Case:
         arrays["L5.theta"] = np.asarray([[x] * len(names) for x in points], dtype=np.float64)
         arrays["L5.log_likelihood"] = np.asarray(lls, dtype=np.float64)
         arrays["L5.grad"] = np.asarray(grads, dtype=np.float64)
+        t_lls, t_grads = [], []
+        for x in points:
+            draws = {n: jnp.asarray(x, dtype=jnp.float64) for n in names}
+            t_lls.append(float(bm_truth.log_likelihood(draws, strict=True)))
+            g = jax.grad(lambda d: bm_truth.log_likelihood(d, strict=True))(draws)
+            t_grads.append([float(g[n]) for n in names])
+        arrays["TRUTH.L5.log_likelihood"] = np.asarray(t_lls, dtype=np.float64)
+        arrays["TRUTH.L5.grad"] = np.asarray(t_grads, dtype=np.float64)
+        arrays["TRUTH.L5.err_log_likelihood"] = np.abs(np.asarray(lls) - np.asarray(t_lls))
+        arrays["TRUTH.L5.err_grad"] = np.abs(np.asarray(grads) - np.asarray(t_grads))
         arrays["L5.obs_times"] = obs_days
         arrays["L5.obs_values"] = observed
         arrays["L5.expected_at_true"] = expected
@@ -1016,6 +1150,9 @@ def build_p7() -> Case:
                 "log_likelihood": "L5.log_likelihood (points)",
                 "grad": "L5.grad (points x sites): jax.grad of BayesianModel.log_likelihood "
                 "w.r.t. the draws",
+                "truth": "TRUTH.L5.{log_likelihood,grad}: the same at the same points with "
+                "run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14; TRUTH.L5.err_* are the "
+                "absolute differences from the default-tolerance values",
             },
         }
 
@@ -1031,6 +1168,7 @@ def build_p7() -> Case:
         extra,
     )
     case.bm = bm  # the BayesianModel, for tools/export_posterior.py
+    case.bm_truth = bm_truth
     return case
 
 

@@ -29,6 +29,7 @@ toolchain = { cmd = "rustc -Vv && cargo -V && python -V", description = "Print t
 python = "3.13.*"
 numpy = "*"
 pytest = "*"
+mpmath = "*"
 
 # The JAX pins mirror summer4's own `jax06` feature (pixi.toml of summer4 v0.3.0a6).
 [feature.parity.pypi-dependencies]
