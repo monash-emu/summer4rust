@@ -8,6 +8,9 @@
 //! Run with `-- --nocapture` for the per-output table. Cases skip with a message when
 //! `parity/refs` is absent.
 
+#[path = "common/p9.rs"]
+mod p9;
+
 use summer4_expr::ParamPath;
 use summer4_expr::{compartments, constant, flow_mass, output_ref};
 use summer4_model::{CompileOptions, RunSpec, SavePlan};
@@ -98,9 +101,19 @@ fn outputs_for(case: &str) -> OutputSet {
             o.set("new_infections", flow_mass("infection").total(), true)
                 .unwrap();
         }
+        "P9_linear" | "P9_smooth" => return p9::output_set(16),
         _ => unreachable!(),
     }
     o
+}
+
+/// The rows of `a` (`width` columns) whose entry in `keep_rows` is set.
+fn take_rows(a: &[f64], width: usize, keep_rows: &[bool]) -> Vec<f64> {
+    a.chunks(width)
+        .zip(keep_rows)
+        .filter(|(_, k)| **k)
+        .flat_map(|(r, _)| r.iter().copied())
+        .collect()
 }
 
 fn check_case(case: &str) -> Vec<String> {
@@ -146,24 +159,57 @@ fn check_case(case: &str) -> Vec<String> {
             );
             let width = out.meta.cols();
             let label = format!("{case}/{name}/{out_name}");
-            let r = assert_equivalent(
-                &label,
-                out.array(),
-                &refs.jax,
-                &refs.truth,
-                width,
-                refs.jax_err.as_ref(),
-                &env,
+            // Rolling outputs have NaN warm-up rows in summer4; skip them (P9 `cases_<g>`), and
+            // require that summer4rust has the same NaN rows.
+            let jax_nan: Vec<bool> = refs
+                .jax
+                .chunks(width)
+                .map(|r| r.iter().any(|v| v.is_nan()))
+                .collect();
+            let rust_nan: Vec<bool> = out
+                .array()
+                .chunks(width)
+                .map(|r| r.iter().any(|v| v.is_nan()))
+                .collect();
+            assert_eq!(jax_nan, rust_nan, "{label}: NaN warm-up rows");
+            let (rust_v, jax_v, truth_v);
+            let (rust, jax, truth, jax_err) = if jax_nan.iter().any(|b| *b) {
+                let keep: Vec<bool> = jax_nan.iter().map(|b| !b).collect();
+                rust_v = take_rows(out.array(), width, &keep);
+                jax_v = take_rows(&refs.jax, width, &keep);
+                truth_v = take_rows(&refs.truth, width, &keep);
+                // The stored baseline may include NaN rows; recompute on the kept rows.
+                let none: Option<&summer4_parity::equivalence::JaxError> = None;
+                (&rust_v[..], &jax_v[..], &truth_v[..], none)
+            } else {
+                (
+                    out.array(),
+                    &refs.jax[..],
+                    &refs.truth[..],
+                    refs.jax_err.as_ref(),
+                )
+            };
+            let r = assert_equivalent(&label, rust, jax, truth, width, jax_err, &env);
+            let steps = format!(
+                "steps {}/{} vs {}/{}",
+                ev.raw.stats.accepted,
+                ev.raw.stats.rejected,
+                run["stats"]["accepted"],
+                run["stats"]["rejected"]
             );
+            let labels = if width > 4 {
+                format!("{} labels", out.labels().len())
+            } else {
+                format!("{:?}", out.labels())
+            };
             rows.push(format!(
-                "{label:<46} abs {:9.2e} / {:9.2e}  rel {:9.2e} / {:9.2e}  env {:6.2} / agree {:8.2e}  labels {:?}",
+                "{label:<46} abs {:9.2e} / {:9.2e}  rel {:9.2e} / {:9.2e}  env {:6.2} / agree {:8.2e}  {steps}  labels {labels}",
                 r.rust_max_abs,
                 r.jax_max_abs,
                 r.rust_max_rel,
                 r.jax_max_rel,
                 r.rust_env_ratio,
                 r.agree_ratio,
-                out.labels()
             ));
         }
     }
@@ -202,6 +248,16 @@ fn l4_p6_proportionate() {
 #[test]
 fn l4_p6_assortative() {
     check_case("P6_assortative");
+}
+
+#[test]
+fn l4_p9_linear() {
+    check_case("P9_linear");
+}
+
+#[test]
+fn l4_p9_smooth() {
+    check_case("P9_smooth");
 }
 
 // ---- P7: the forward log-likelihood ------------------------------------------------------

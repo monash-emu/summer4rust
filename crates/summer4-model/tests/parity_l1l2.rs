@@ -16,6 +16,7 @@ use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
 use summer4_model::{CompileOptions, FlowModel};
 use summer4_parity::models::*;
 use summer4_parity::npz::*;
+use summer4_parity::p9::{BetaShape, KNOT_SPACING, N_KNOTS, p9};
 use summer4_solve::OdeSystem;
 
 const L1_RTOL: f64 = 1e-14;
@@ -80,6 +81,15 @@ fn check(case: &str, model: &FlowModel) {
         let mut n_hoisted = 0;
         while let Some(want) = get1::<f64>(&mut npz, &format!("L1.{name}.hoisted.{n_hoisted}")) {
             let h = prep.h();
+            // summer4 hoists the constant knot-time array; summer4rust embeds constants in the
+            // instruction, so P9's knot times (`14 k`) are not in H. Check them as constants.
+            if case.starts_with("P9") && want.len() == N_KNOTS {
+                let times: Vec<f64> = (0..N_KNOTS).map(|k| KNOT_SPACING * k as f64).collect();
+                if want == times {
+                    n_hoisted += 1;
+                    continue;
+                }
+            }
             let best = (0..=h.len().saturating_sub(want.len()))
                 .map(|s| {
                     (0..want.len())
@@ -96,6 +106,7 @@ fn check(case: &str, model: &FlowModel) {
         }
 
         // L2: dy and the flow masses at the sample points.
+        let p9_case = case.starts_with("P9");
         let ts = get1::<f64>(&mut npz, &format!("L2.{name}.t")).unwrap();
         let ys = get_rows(&mut npz, &format!("L2.{name}.y"), ts.len()).unwrap();
         let dys = get_rows(&mut npz, &format!("L2.{name}.dy"), ts.len()).unwrap();
@@ -105,8 +116,23 @@ fn check(case: &str, model: &FlowModel) {
         for (k, &t) in ts.iter().enumerate() {
             prep.rhs(&mut ws, t, &ys[k], &mut dy);
             let scale = dys[k].iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            // P9 (64 states): a component that is the difference of two large flows (E a20:
+            // infection in, onset out) carries rounding of those flows, so `dy` may also differ
+            // by `1e-14` of the largest flow mass at the sample (an absolute allowance on top of
+            // L2_RTOL; zero for the other cases).
+            let mut allow = 0.0;
+            if p9_case {
+                let mut fscale = 0.0_f64;
+                for f in cm.order() {
+                    let want =
+                        get_rows(&mut npz, &format!("L2.{name}.flow.{f}"), ts.len()).unwrap();
+                    fscale = want[k].iter().fold(fscale, |m, x| m.max(x.abs()));
+                }
+                allow = 1e-14 * fscale;
+            }
             for i in 0..n {
-                let e = rel_err(dy[i], dys[k][i], scale);
+                let diff = ((dy[i] - dys[k][i]).abs() - allow).max(0.0);
+                let e = diff / dys[k][i].abs().max(1e-15 * scale).max(1e-300);
                 assert!(
                     e <= L2_RTOL,
                     "{w}: dy[{k}][{i}] = {} vs {} (rel {e})",
@@ -174,6 +200,16 @@ fn parity_l1_l2_p6() {
         "P6_assortative",
         &mixing_model(vec![0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8]),
     );
+}
+
+#[test]
+fn parity_l1_l2_p9_linear() {
+    check("P9_linear", &p9(BetaShape::Linear, 16));
+}
+
+#[test]
+fn parity_l1_l2_p9_smooth() {
+    check("P9_smooth", &p9(BetaShape::Smooth, 16));
 }
 
 #[test]
