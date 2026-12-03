@@ -4,6 +4,7 @@
 pub mod equivalence;
 pub mod models;
 pub mod npz;
+pub mod outputs;
 pub mod plans;
 
 use summer4_taxonomy::{Property, Selector};

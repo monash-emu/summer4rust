@@ -12,7 +12,11 @@ summer4-expr = { path = "../summer4-expr" }
 thiserror = "2"
 libm = "0.2"
 summer4-solve = { path = "../summer4-solve" }
+summer4-model = { path = "../summer4-model" }
+indexmap = "2"
 
 [dev-dependencies]
 ndarray = "0.16"
 ndarray-npy = { version = "0.9", default-features = false, features = ["npz"] }
+summer4-parity = { path = "../summer4-parity" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

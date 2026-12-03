@@ -11,6 +11,12 @@ pub enum OutputError {
     /// A summer4 `TypeError`.
     #[error("{0}")]
     Type(String),
+    /// A summer4 `KeyError` (an unknown output, save or target key).
+    #[error("{0}")]
+    Key(String),
+    /// An error from the model crate (planning, binding parameters, preparing), as its message.
+    #[error("{0}")]
+    Model(String),
     /// An output cannot be combined with an array (spec N9). Python class: `ValueError`.
     #[error("cannot broadcast an output of shape {out} with an array of shape {arr}.")]
     Broadcast {
@@ -28,7 +34,10 @@ impl OutputError {
     /// The Python exception class summer4 raises for this error.
     pub fn py_exc(&self) -> PyExc {
         match self {
-            OutputError::Value(_) | OutputError::Broadcast { .. } => PyExc::ValueError,
+            OutputError::Value(_) | OutputError::Broadcast { .. } | OutputError::Model(_) => {
+                PyExc::ValueError
+            }
+            OutputError::Key(_) => PyExc::KeyError,
             OutputError::Type(_) => PyExc::TypeError,
             OutputError::Taxonomy(e) => e.py_exc(),
         }
@@ -36,6 +45,10 @@ impl OutputError {
 
     pub(crate) fn value(msg: impl Into<String>) -> Self {
         OutputError::Value(msg.into())
+    }
+
+    pub(crate) fn key(msg: impl Into<String>) -> Self {
+        OutputError::Key(msg.into())
     }
 
     pub(crate) fn type_err(msg: impl Into<String>) -> Self {
