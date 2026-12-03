@@ -103,6 +103,10 @@
    "expression trees as structured data; only repr strings"
   ]
  },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
  "runs": [
   {
    "name": "main",
@@ -306,6 +310,32 @@
     "key": "L3.main.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "l5_gradients": {
+    "weights": "w[i][j] = 1 + 0.01 i + 0.1 j (j flat over trailing axes)",
+    "saves": {
+     "loss": 364164.29570676317,
+     "grad": {
+      "beta": 98613.46830222115,
+      "gamma": -204034.22652831214
+     }
+    },
+    "outputs": {
+     "loss": 276540.67330221186,
+     "grad": {
+      "beta": 192539.8977913594,
+      "gamma": -484966.2830379256
+     },
+     "keys": [
+      "infectious",
+      "infectious_by_age",
+      "infectious_total",
+      "population_by_age",
+      "prevalence_by_age",
+      "incidence_by_age",
+      "infected_so_far"
+     ]
+    }
    },
    "output_set": {
     "infectious": "OutputExpr(kind='leaf', quantity=Compartments(where=Trait(property='state', name='I', code=1), group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=())",

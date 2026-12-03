@@ -111,6 +111,10 @@
    "expression trees as structured data; only repr strings"
   ]
  },
+ "diffrax_result_codes": {
+  "successful": 0,
+  "max_steps_reached": 1
+ },
  "runs": [
   {
    "name": "main",
@@ -235,6 +239,15 @@
     "key": "L3.main.accepted_ts",
     "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
     "verified_same_step_sequence": true
+   },
+   "l5_gradients": {
+    "weights": "w[i][j] = 1 + 0.01 i + 0.1 j (j flat over trailing axes)",
+    "saves": {
+     "loss": 5444066.551928997,
+     "grad": {
+      "contact_rate": 590186.8816907138
+     }
+    }
    }
   }
  ],

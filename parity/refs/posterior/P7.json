@@ -1,0 +1,51 @@
+{
+ "case": "P7",
+ "source": "summer4 BayesianModel.numpyro_model() on the P7 model of tools/export_summer4.py",
+ "summer4": {
+  "tag": "v0.3.0a6",
+  "commit": "95b4015"
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "settings": {
+  "sampler": "numpyro NUTS",
+  "num_chains": 4,
+  "chain_method": "vectorized",
+  "num_warmup": 500,
+  "num_samples": 1000,
+  "max_tree_depth": 10,
+  "rng_key": "PRNGKey(0)",
+  "model": "bm.numpyro_model()"
+ },
+ "true_params": {
+  "contact_rate": 0.5
+ },
+ "sites": {
+  "contact_rate": {
+   "mean": 0.504328482615181,
+   "sd": 0.002531732373395717,
+   "q05": 0.5001805206718303,
+   "q50": 0.5043255172445773,
+   "q95": 0.5084770222822595,
+   "ess": 1466.5014519845186,
+   "mcse_mean": 6.611142927145094e-05,
+   "r_hat": 1.0002323454947675
+  }
+ },
+ "num_draws": 4000,
+ "divergences": 0,
+ "divergences_per_chain": [
+  0,
+  0,
+  0,
+  0
+ ],
+ "wall_time_s": 6.167439832992386
+}

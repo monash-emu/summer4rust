@@ -97,6 +97,7 @@ class RunSpec:
     outputs: OutputSet | None = None  # evaluated after the run (L4)
     post: Callable[[Any], dict[str, Any]] | None = None  # extra named Outputs from the Result
     y0: PropertyData | None = None  # None = the model's initial population
+    grads: bool = False  # also export L5 loss/gradient keys over the saves (and outputs)
 
 
 @dataclass
@@ -108,6 +109,7 @@ class Case:
     runs: list[RunSpec]
     extra: Callable[[Any, dict, dict], None] | None = None  # (case, arrays, meta) -> None
     notes: list[str] = field(default_factory=list)
+    bm: Any = None  # P7 only: the BayesianModel
 
 
 # --------------------------------------------------------------------------------------------
@@ -385,6 +387,78 @@ def l2_samples(
 # --------------------------------------------------------------------------------------------
 
 
+def loss_weights(shape: tuple[int, ...]) -> np.ndarray:
+    """``w[i][j] = 1 + 0.01 i + 0.1 j``; ``i`` the leading (time) index, ``j`` the row-major
+    flat index over the remaining axes (0 for a 1-d array)."""
+    t = shape[0]
+    d = int(np.prod(shape[1:])) if len(shape) > 1 else 1
+    w = 1.0 + 0.01 * np.arange(t)[:, None] + 0.1 * np.arange(d)[None, :]
+    return w.reshape(shape)
+
+
+def _weighted_sum(values: Any) -> Any:
+    v = getattr(values, "data", values)
+    return jnp.sum(jnp.asarray(loss_weights(tuple(np.shape(v)))) * v)
+
+
+def plan_for(rs: RunSpec) -> Any:
+    return rs.plan if rs.plan is not None else summer4.EVERYTHING
+
+
+def export_gradients(case: Case, rs: RunSpec, arrays: dict[str, np.ndarray]) -> dict[str, Any]:
+    """``jax.grad`` of ``sum_key sum(w * saves[key])`` (and over named outputs) w.r.t. params.
+
+    Keys: ``L5.<run>.saves_loss``, ``L5.<run>.saves_grad.<param>`` and, with an OutputSet,
+    ``L5.<run>.outputs_loss``, ``L5.<run>.outputs_grad.<param>`` (0-d float64).
+    """
+    cm = case.cm
+    pre = f"L5.{rs.name}."
+    p0 = {k: jnp.asarray(v, dtype=jnp.float64) for k, v in rs.params.items()}
+
+    def run(p: dict[str, Any]) -> Any:
+        return cm.run(
+            p, rs.y0, t0=rs.t0, t1=rs.t1, dt=rs.dt, steps=rs.steps, save=plan_for(rs),
+            solver=rs.solver, rtol=rs.rtol, atol=rs.atol,
+        )
+
+    def saves_loss(p: dict[str, Any]) -> Any:
+        res = run(p)
+        return sum(_weighted_sum(res[k].values) for k in res.keys())
+
+    info: dict[str, Any] = {"weights": "w[i][j] = 1 + 0.01 i + 0.1 j (j flat over trailing axes)"}
+    val, g = jax.value_and_grad(saves_loss)(p0)
+    check = sum(
+        float(np.sum(loss_weights(a.shape) * a))
+        for k, a in arrays.items()
+        if k.startswith(f"L3.{rs.name}.")
+        and not k.endswith((".times", ".accepted_ts", ".final_state"))
+    )
+    if not np.isclose(float(val), check, rtol=1e-10):
+        raise RuntimeError(f"{case.name}/{rs.name}: saves loss {float(val)} != L3 sum {check}")
+    arrays[pre + "saves_loss"] = np.asarray(float(val))
+    for k in p0:
+        arrays[pre + f"saves_grad.{k}"] = np.asarray(float(g[k]))
+    info["saves"] = {"loss": float(val), "grad": {k: float(g[k]) for k in p0}}
+
+    if rs.outputs is not None:
+
+        def outputs_loss(p: dict[str, Any]) -> Any:
+            res = run(p)
+            ev = rs.outputs.evaluate(res, p, names=rs.outputs.keys())
+            return sum(_weighted_sum(ev[k].values) for k in ev.keys())
+
+        val, g = jax.value_and_grad(outputs_loss)(p0)
+        arrays[pre + "outputs_loss"] = np.asarray(float(val))
+        for k in p0:
+            arrays[pre + f"outputs_grad.{k}"] = np.asarray(float(g[k]))
+        info["outputs"] = {
+            "loss": float(val),
+            "grad": {k: float(g[k]) for k in p0},
+            "keys": list(rs.outputs.keys()),
+        }
+    return info
+
+
 def export_run(
     case: Case, rs: RunSpec, arrays: dict[str, np.ndarray], meta: dict[str, Any]
 ) -> dict[str, Any]:
@@ -468,6 +542,8 @@ def export_run(
             "note": "fixed step: boundaries are t0 + k*dt, k = 0..steps",
         }
     arrays[f"L3.{pre}final_state"] = np.asarray(res.final_state.data, dtype=np.float64)
+    if rs.grads:
+        run_meta["l5_gradients"] = export_gradients(case, rs, arrays)
 
     # L2: vector field samples (use the first run that saved compartments' trajectory)
     t1_eff = spec.end
@@ -608,7 +684,8 @@ def build_p2() -> Case:
         requests={"compartments": SaveRequest(Compartments())}, ts=np.linspace(0.0, 100.0, 101)
     )
     runs = [
-        RunSpec("main", {"contact_rate": 0.5, "recovery_rate": 0.2}, 0.0, 0.1, t1=100.0, plan=plan)
+        RunSpec("main", {"contact_rate": 0.5, "recovery_rate": 0.2}, 0.0, 0.1, t1=100.0, plan=plan,
+                grads=True)
     ]
     for cr in (0.3, 0.8):  # cell 14: contact-rate sweep
         runs.append(
@@ -715,7 +792,8 @@ def build_p5a() -> Case:
         "population, OutputSet with sum_by(age), ratio, FlowMass(side='dest') and "
         "cumulative_integral. Default Tsit5/PID, dt 1.0, t in [0, 100].",
         cm,
-        [RunSpec("main", params, 0.0, 1.0, t1=100.0, plan=plan, outputs=outputs)],
+        [RunSpec("main", params, 0.0, 1.0, t1=100.0, plan=plan, outputs=outputs,
+                 grads=True)],
     )
 
 
@@ -853,7 +931,8 @@ def _p6_case(label: str, matrix: np.ndarray) -> Case:
         f"MixingMatrix ({label}); TraitChain ageing (rates 1/15, 1/45); default EVERYTHING "
         "plan on the dt=1 grid (201 saves); default Tsit5/PID; t in [0, 200].",
         cm,
-        [RunSpec("main", {"contact_rate": 0.6}, 0.0, 1.0, t1=200.0, plan=None, post=post)],
+        [RunSpec("main", {"contact_rate": 0.6}, 0.0, 1.0, t1=200.0, plan=None, post=post,
+                  grads=True)],
     )
 
 
@@ -941,15 +1020,18 @@ def build_p7() -> Case:
         }
 
     plan = outputs.plan()
-    return Case(
+    case = Case(
         "P7",
         "docs/guide/08-calibration.ipynb (cells 2-6)",
         "SIR N=10000, FlowMass('infection') target with Poisson('sum'), Uniform(0.1, 1.5) "
         "prior on contact_rate; BayesianModel.log_likelihood and its gradient.",
         cm,
-        [RunSpec("truth", true_params, 0.0, 1.0, t1=60.0, plan=plan, outputs=outputs)],
+        [RunSpec("truth", true_params, 0.0, 1.0, t1=60.0, plan=plan, outputs=outputs,
+                 grads=True)],
         extra,
     )
+    case.bm = bm  # the BayesianModel, for tools/export_posterior.py
+    return case
 
 
 BUILDERS: dict[str, Callable[[], Case]] = {
@@ -985,6 +1067,10 @@ def export_case(name: str, out_root: Path) -> Path:
         "(see parity/README.md)",
     }
     export_structure(case.cm, arrays, meta)
+    meta["diffrax_result_codes"] = {
+        "successful": int(diffrax.RESULTS.successful._value),
+        "max_steps_reached": int(diffrax.RESULTS.max_steps_reached._value),
+    }
     meta["runs"] = [export_run(case, rs, arrays, meta) for rs in case.runs]
     if case.extra is not None:
         case.extra(case, arrays, meta)
