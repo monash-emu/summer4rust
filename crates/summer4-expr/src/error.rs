@@ -127,6 +127,14 @@ pub enum ExprError {
     ExtraParam { path: ParamPath },
     #[error("A parameter path needs at least one component.")]
     EmptyParamPath,
+    #[error("Function {name:?} is already registered.")]
+    DuplicateFn { name: Arc<str> },
+    #[error("Unknown function {name:?}; registered functions: {}.", .known.join(", "))]
+    UnknownFn { name: String, known: Vec<String> },
+    #[error(
+        "staircase needs at least one time and exactly one more level than times, got {times} times and {levels} levels."
+    )]
+    StaircaseLengths { times: usize, levels: usize },
     #[error("Function {name} takes {expected} arguments, got {got}.")]
     ArityMismatch {
         name: Arc<str>,
@@ -163,7 +171,9 @@ impl ExprError {
         use ExprError::*;
         match self {
             Taxonomy(e) => e.py_exc(),
-            MissingParam { .. } | UnknownField { .. } | UnknownFlow { .. } => PyExc::KeyError,
+            MissingParam { .. } | UnknownField { .. } | UnknownFlow { .. } | UnknownFn { .. } => {
+                PyExc::KeyError
+            }
             LookupScalarTable { .. }
             | CaptureNotGrouped { .. }
             | StageMismatch { .. }
