@@ -2,8 +2,6 @@
 //! (`Expr<Run | Step | Post>`), closed op sets and kernels, value kinds, parameter layout and
 //! the force-of-infection data types. Semantics follow summer4 v0.3.0a6; see
 //! `docs/specs/expr-model-tape.md`.
-//!
-//! `registry` and `cond` currently hold only the types `Node` needs; card E2 completes them.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -21,6 +19,9 @@ pub mod registry;
 pub mod scalar;
 pub mod stage;
 
+pub use cond::{
+    Condition, Join3, RampOrder, SoftCond, gt, hard, lt, ramp, staircase, where_, window,
+};
 pub use error::ExprError;
 pub use expr::{
     Expr, Operand, array, capture, constant, field, flow_ref, foi, gaussian_pulse, linear, lookup,
@@ -33,5 +34,9 @@ pub use kind::{FieldSpec, FlowInfo, Kind, KindCtx, KindMemo, bcast, infer};
 pub use node::{F64Bits, FlowReduce, InterpKind, NdArray, Node, NodeRef};
 pub use ops::{BinaryOp, Op, UnaryOp};
 pub use param::{ExtraParams, ParamEntry, ParamLayout, ParamPath, ParamValues};
+pub use registry::{
+    ArrayFn, Arrayed, DynFn, Elementwise, ElementwiseFn, FnRef, Registry, StaticFn, arrayed, call,
+    call_nodes, call1, call2, call3, elementwise, registry,
+};
 pub use scalar::Scalar;
 pub use stage::{AtMost, Join, Post, Run, Stage, StageKind, Step, stage};
