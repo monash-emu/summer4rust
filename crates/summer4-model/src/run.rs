@@ -14,12 +14,12 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use summer4_expr::{ExtraParams, ParamValues};
 use summer4_solve::{
-    Method, OdeSystem, PidController, SolveSpec, Stats, Status, StepControl, solve,
+    Method, OdeSystem, PidController, Solution, SolveSpec, Stats, Status, StepControl, solve,
 };
 
 use crate::compiled::CompiledModel;
 use crate::error::ModelError;
-use crate::prepared::Prepared;
+use crate::prepared::{Prepared, StepWs};
 use crate::save::{PlanOptions, SaveAxis, SavePlan, SavedModel};
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -297,16 +297,27 @@ impl SavedModel {
     pub fn run(&self, prepared: &Prepared<'_>, spec: &RunSpec) -> Result<RawResult> {
         debug_assert!(std::ptr::eq(prepared.model(), &self.model));
         let sched = SaveSchedule::new(&self.plan, spec)?;
-        let layout = self.layout();
         let mut ws = prepared.workspace();
         let sol = solve(prepared, &mut ws, prepared.y0(), &sched.solve);
+        Ok(self.assemble(prepared, &mut ws, &sched, sol))
+    }
 
+    /// Evaluate the save tape at every reached unique time of `sol` and hand each request its
+    /// rows (shared by `run` and `run_with_tape`).
+    pub(crate) fn assemble(
+        &self,
+        prepared: &Prepared<'_>,
+        ws: &mut StepWs,
+        sched: &SaveSchedule,
+        sol: Solution,
+    ) -> RawResult {
+        let layout = self.layout();
         // S[j] = the save vector at unique time j (+inf where the solver never got).
         let width = layout.width;
         let mut s = vec![f64::INFINITY; sched.unique.len() * width];
         for (j, &t) in sched.unique.iter().enumerate() {
             if sol.ts[j].is_finite() {
-                prepared.save(&mut ws, t, sol.y(j), &mut s[j * width..(j + 1) * width]);
+                prepared.save(ws, t, sol.y(j), &mut s[j * width..(j + 1) * width]);
             }
         }
 
@@ -337,14 +348,14 @@ impl SavedModel {
             .keys()
             .filter_map(|k| saves.shift_remove(k).map(|v| (k.clone(), v)))
             .collect();
-        Ok(RawResult {
+        RawResult {
             saves: ordered,
-            default_ts: sched.default_ts,
+            default_ts: sched.default_ts.clone(),
             stats: sol.stats,
             status: sol.status,
             t_final: sol.t_final,
             y_final: sol.y_final,
-        })
+        }
     }
 }
 
