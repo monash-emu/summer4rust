@@ -1,0 +1,72 @@
+//! No heap allocation per step: the allocation count of `solve` must not depend on the number of
+//! steps. A counting global allocator tallies allocations made by the test thread only.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use summer4_solve::testing::Sir;
+use summer4_solve::*;
+
+struct Counting;
+
+thread_local! {
+    static COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: forwards every call to the system allocator unchanged; the counter is a const-initialised
+// thread-local `Cell` without a destructor, so touching it inside the allocator cannot allocate or
+// recurse. The test below exercises this allocator on every allocation it makes.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        COUNT.with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        COUNT.with(|c| c.set(c.get() + 1));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn allocs_of(t1: f64, method: Method, control: StepControl) -> (usize, usize) {
+    let sys = Sir {
+        beta: 0.4,
+        gamma: 0.1,
+        n: 1000.0,
+    };
+    let save_ts: Vec<f64> = (0..11).map(|i| t1 * i as f64 / 10.0).collect();
+    let mut spec = SolveSpec::new(0.0, t1, 0.1, save_ts);
+    spec.method = method;
+    spec.control = control;
+    let mut ws = ();
+    let y0 = [990.0, 10.0, 0.0];
+    let before = COUNT.with(|c| c.get());
+    let sol = solve(&sys, &mut ws, &y0, &spec);
+    let after = COUNT.with(|c| c.get());
+    assert_eq!(sol.status, Status::Success);
+    (after - before, sol.stats.accepted + sol.stats.rejected)
+}
+
+#[test]
+fn solve_allocation_count_is_independent_of_step_count() {
+    for (method, control) in [
+        (Method::Tsit5, StepControl::Pid(PidController::default())),
+        (Method::Tsit5, StepControl::Constant),
+        (Method::Euler, StepControl::Constant),
+    ] {
+        let (a_short, n_short) = allocs_of(10.0, method, control.clone());
+        let (a_long, n_long) = allocs_of(1000.0, method, control);
+        assert!(n_long > 5 * n_short, "steps {n_short} vs {n_long}");
+        assert_eq!(
+            a_short, a_long,
+            "allocations changed with step count ({method:?})"
+        );
+        // Setup only: solution buffers, state, stage buffers.
+        assert!(a_short < 40, "setup allocations: {a_short}");
+    }
+}

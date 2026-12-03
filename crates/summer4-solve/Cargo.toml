@@ -1,0 +1,19 @@
+[package]
+name = "summer4-solve"
+version = "0.0.0"
+description = "ODE solvers that reproduce diffrax's Tsit5 + PIDController, with a discrete adjoint"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Reference systems (exponential decay, logistic, SIR, Lotka-Volterra) for tests in this and other crates.
+testing = []
+
+[dev-dependencies]
+# Self dev-dependency: lets the integration tests use the `testing` module.
+summer4-solve = { path = ".", features = ["testing"] }
+serde_json = "1"
