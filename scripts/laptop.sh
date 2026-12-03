@@ -7,17 +7,34 @@
 #
 # Environment: LAPTOP_HOST (default "laptop"), LAPTOP_DIR (default "dev/EMU/summer4rust",
 # relative to the remote home). Build output and the pixi env stay on the laptop.
+#
+# Fallback (maintainers' decision, 2026-12-03): when the laptop doesn't answer SSH, the same pixi
+# task runs here, through this machine's devq queue, in this working tree. LAPTOP_NO_FALLBACK=1
+# turns that off (the script then exits 255).
 set -euo pipefail
 host="${LAPTOP_HOST:-laptop}"
 dir="${LAPTOP_DIR:-dev/EMU/summer4rust}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ $# -eq 0 ]]; then set -- toolchain; fi
+
+if ! ssh -o ConnectTimeout=8 -o BatchMode=yes "$host" true 2>/dev/null; then
+  if [[ -n "${LAPTOP_NO_FALLBACK:-}" ]]; then
+    echo "laptop.sh: $host is unreachable and LAPTOP_NO_FALLBACK is set" >&2
+    exit 255
+  fi
+  echo "laptop.sh: $host is unreachable; running on this machine through devq instead" >&2
+  cd "$root"
+  if [[ -n "${LAPTOP_BENCH:-}" ]]; then
+    exec devq bench --strict --opportunistic --wait "${LAPTOP_BENCH_WAIT:-1800}" -- pixi run "$@"
+  fi
+  exec devq build -- pixi run "$@"
+fi
 
 rsync -az --delete \
   --exclude '/target/' --exclude 'target.noindex/' --exclude '/.pixi/' \
   --exclude '__pycache__/' --exclude '*.so' --exclude '/.git/' \
   "$root/" "$host:$dir/"
 
-if [[ $# -eq 0 ]]; then set -- toolchain; fi
 quoted="$(printf '%q ' "$@")"
 if [[ -n "${LAPTOP_BENCH:-}" ]]; then
   runner="devq bench --strict --opportunistic --wait ${LAPTOP_BENCH_WAIT:-1800} --"

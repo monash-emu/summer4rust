@@ -34,6 +34,8 @@ summer4's **unified lazy idiom** (v0.3.0a6 and later), not the deprecated doors.
   shared machine the sessions run on. Use `scripts/laptop.sh <pixi task> [args]`: it syncs the
   working tree, runs `devq build -- pixi run …` there, and copies the lockfiles back.
   Benchmarks: `LAPTOP_BENCH=1 scripts/laptop.sh <task>` (runs `devq bench --strict --opportunistic`).
+  When the laptop doesn't answer, the script runs the same task on the machine the session runs
+  on, through that machine's devq queue (maintainers' decision, 2026-12-03).
 - Keep runs dev-sized: minutes, not hours. State an ETA whenever you queue a job.
 - Workers run narrow checks (their crate's tests with a filter, plus `pixi run quick`). The
   orchestrating session runs the wide suite.
