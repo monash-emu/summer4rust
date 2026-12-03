@@ -3,7 +3,7 @@
 Decisions the maintainers need to make. Each has a recommendation. Once a decision is made, it
 moves to its own record in this folder (`NNNN-<slug>.md`), and this list keeps a one-line pointer.
 
-Phase 1 of the [plan](../plan.md) doesn't depend on any of these. Phase 2 needs D3 (D1 and D2 are decided).
+Phase 1 of the [plan](../plan.md) doesn't depend on any of these. D1–D3 are decided, so nothing blocks phase 2.
 
 ## Blocking phase 2
 
@@ -11,17 +11,7 @@ Phase 1 of the [plan](../plan.md) doesn't depend on any of these. Phase 2 needs 
 
 **D2.** Accepted: [0002](0002-python-api-backed-by-rust.md).
 
-**D3. Python callables inside models** — partly decided: models are pure Rust ([0003](0003-pure-rust-models.md)); the built-in `Where` is still under discussion. (`defer`, `Transform`, `prepare_fn`, FOI `kind=callable`,
-`defer` over outputs).
-These can't run inside compiled Rust with gradients.
-*Recommendation:*
-- widen the built-in operation set, including a named `Where(cond, a, b)` and comparison nodes in
-  rates (breaks summer4's rule that masks belong to selectors, B4), which covers most uses of
-  `defer`;
-- add a Rust-side registry of named functions, generic over the scalar type, for the rest;
-- no Python callbacks inside the solve in the MVP.
-
-(Research A Q3, Q4, B3, B4, B17.)
+**D3.** Decided: models are pure Rust ([0003](0003-pure-rust-models.md)); hard `where_` included, smooth Hermite-based conditions are the default ([0004](0004-conditions-smooth-first.md)).
 
 ## Needed before the MVP is declared
 
