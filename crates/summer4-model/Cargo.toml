@@ -11,6 +11,7 @@ summer4-taxonomy = { path = "../summer4-taxonomy" }
 summer4-expr = { path = "../summer4-expr" }
 thiserror = "2"
 indexmap = "2"
+summer4-solve = { path = "../summer4-solve" }
 
 [dev-dependencies]
 serde_json = "1"
