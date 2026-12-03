@@ -1,0 +1,1 @@
+{"agentType": "general-purpose", "description": "Implement gamma", "toolUseId": "t3", "spawnDepth": 1, "requestShape": "foreground", "model": "sonnet"}

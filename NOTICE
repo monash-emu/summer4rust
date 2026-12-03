@@ -1,0 +1,5 @@
+summer4rust
+Copyright 2026 Monash EMU contributors
+
+This project ports logic from summer4 (https://github.com/monash-emu/summer4),
+licensed under the Apache License, Version 2.0.

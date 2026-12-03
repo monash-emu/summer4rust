@@ -1,0 +1,3 @@
+# Build output goes to a `.noindex` folder so Spotlight ignores it on macOS dev machines.
+[build]
+target-dir = "target.noindex"

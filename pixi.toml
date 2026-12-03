@@ -1,0 +1,22 @@
+[workspace]
+name = "summer4rust"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+version = "0.0.1"
+description = "A Rust port of the summer4 compartmental modelling platform"
+
+# Rust toolchain from conda-forge, so `pixi install` is the only setup step.
+# sccache is here because some dev machines set `rustc-wrapper = "sccache"` globally.
+[dependencies]
+rust = "1.100.*"
+sccache = "*"
+python = "3.13.*"
+
+[tasks]
+build = { cmd = "cargo build --workspace", description = "Build all crates (debug)" }
+test = { cmd = "cargo test --workspace", description = "Run all Rust tests" }
+fmt = { cmd = "cargo fmt --all", description = "Format Rust code" }
+fmt-check = { cmd = "cargo fmt --all --check", description = "Check Rust formatting" }
+clippy = { cmd = "cargo clippy --workspace --all-targets -- -D warnings", description = "Lint Rust code" }
+quick = { depends-on = ["fmt-check", "clippy"], description = "Fast pre-commit checks" }
+toolchain = { cmd = "rustc -Vv && cargo -V && python -V", description = "Print toolchain versions" }

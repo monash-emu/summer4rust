@@ -1,0 +1,98 @@
+# summer4rust: research and MVP plan
+
+Status: draft, 2026-12-03. The research behind it is in [research/](research/). Decisions waiting on
+the maintainers are in [decisions/open.md](decisions/open.md).
+
+## 1. What the research settled
+
+The four research tracks were written in parallel and reached the same core design independently.
+
+| Question | Answer | Source |
+|---|---|---|
+| How does a summer4 model run? | A host-side NumPy **compiler** (taxonomy, joins, index arrays) feeds a JAX vector field: per flow, gathers, elementwise maths and one fused scatter-add. Nothing structural changes at step time. | [A](research/A-summer4-architecture.md) §2 |
+| How should Rust evaluate a model? | Compile the expression trees once into three flat, vector-granular **tapes** (run: params → hoisted values and y0; step: the RHS; post: outputs) over a pre-planned f64 workspace, and interpret them. No rustc per model, so models can be defined at run time (from Python too), and none of the spike's giant-function compile times. Per-model code generation stays an optional later backend. | A §3.10 |
+| How do we get gradients? | **Our own rules:** a hand-written VJP (and JVP) per tape instruction, plus a **discrete adjoint** over the accepted solver steps (store step-start states, recompute stages). The interpreter is generic over a `Scalar` trait, so `num-dual` gives forward mode and a test oracle. **Enzyme** (`std::autodiff`, nightly only, now a rustup component on aarch64-apple-darwin and x86_64 Linux) is a feature-gated comparison and a second oracle, not the main path. | [B](research/B-autodiff.md), A §3.11 |
+| Which ODE solver? | **Our own small solver crate.** No Rust crate reproduces diffrax's controller. summer4's default is Tsit5 with `PIDController(rtol=1e-6, atol=1e-9)` (an I-controller with the default coefficients), `dt0 = dt`, `max_steps = max(4096, ceil(span/dt)·64)`, dense Tsit5 interpolation at save times. diffrax stops gradients through the step-size choice, so a frozen-step discrete adjoint reproduces `jax.grad` exactly. diffsol stays a candidate for implicit methods later. | [C](research/C-solvers-numerics.md) §1–2 |
+| SIMD and parallelism? | A single state vector (40–1,500 states) is gather/scatter-bound, so SIMD within one RHS is marginal. SIMD pays **across ensembles** (several parameter sets in structure-of-arrays lanes, like a vmapped solve). Use stable `wide`/`fearless_simd`; `std::simd` is still nightly. Callers own parallelism; release the GIL. `f64::algebraic_*` is stable since 1.98. | C §4–6 |
+| Python and numpyro? | PyO3 0.29 + maturin + `numpy`, abi3 wheels. MVP: a JAX `custom_vjp` whose forward pass and VJP are `pure_callback`s into Rust, batch-aware. Later fast path: XLA FFI through a thin shim (no Rust crate implements XLA FFI handlers). Native NUTS (nuts-rs/nutpie) is a later option. | [D](research/D-python-interop-pixi.md) |
+| pixi? | Stable Rust 1.100.1 from conda-forge, with clippy, rustfmt and sccache (verified on the build laptop). No Enzyme on conda-forge: an `enzyme` pixi environment bootstraps a pinned nightly with rustup. A `parity` environment holds a pinned summer4 and the JAX stack. | D §3 |
+| What does "same output" mean? | Five parity levels, from compiled structure (exact) through vector field (1e-12), trajectories and outputs (target ~1e-9 when the step sequences coincide; acceptance bar rtol 1e-6) to log-likelihood and gradient. See [decisions/open.md](decisions/open.md) D5. | A §5.3, C §6 |
+
+One finding changes the scope: summer4 `main` (v0.3.0a6) has only partly landed the unified lazy
+idiom. The stage is still `Literal["run", "step"]` and `OutputExpr` is still a second expression
+language. We propose to port the **planned** design (decision D1).
+
+## 2. Architecture
+
+```
+summer4-taxonomy  Property, Trait, Kleene selectors (Selector / EdgeSelector), PropertyMap, EdgeMap
+summer4-expr      Expr<S> with sealed stage markers Run <: Step <: Post, op enums, value kinds
+summer4-model     flows, adjustments, FOI and mixing, initial population, FlowModel -> CompiledModel,
+                  tape compiler and Scalar-generic interpreter with per-instruction VJP/JVP
+summer4-solve     OdeSystem trait; Euler, Tsit5 + diffrax-identical PID, dense output, saves,
+                  discrete adjoint; later Heun, Dopri5, ROCK4, implicit (faer or diffsol)
+summer4-outputs   SavePlan, Output/OutputSet (post tape), targets and likelihoods
+summer4           facade and prelude
+summer4-py        PyO3 module: summer4-like Python API, JAX custom_vjp wrapper for numpyro
+summer4-parity    dev only: loads summer4 exports and checks parity levels L0-L5
+tools/export_summer4.py   exporter run against a pinned summer4 (parity environment)
+```
+
+`summer4-solve` knows nothing about models, so solvers are tested on toy systems.
+`summer4-model` implements `OdeSystem`.
+
+## 3. Phases
+
+Work runs in parallel lanes. Each lane is a subagent in its own git worktree. At most two lanes
+build at once, because the build laptop's devq has two slots, shared with other work. The
+orchestrating session plans, writes specs for unsettled designs, merges lanes, runs the wide
+checks, commits and records provenance.
+
+### Phase 1: foundations (not blocked on any open decision)
+
+| Lane | Work | Done when |
+|---|---|---|
+| 1a solve | `summer4-solve`: `OdeSystem` trait, Euler, Tsit5 with a diffrax-identical PID controller (t0/t1 tracking, RMS error norm with `atol + rtol·max(|y0|,|y1|)`, factor rules, clip-to-t1), Tsit5 dense output, save rule `(tprev, tnext]`, `max_steps` failure, step tape, discrete adjoint | analytic tests pass; adjoint matches finite differences; zero allocation per step after setup |
+| 1b parity | `parity` pixi env with summer4 pinned at v0.3.0a6; `tools/export_summer4.py` writing `model.json` + `arrays.npz` per case; references for ladder cases P1, P2, P3, P5, P6, P7, including diffrax step sequences and gradients | references regenerate reproducibly on the laptop |
+| 1c taxonomy | `summer4-taxonomy`: properties, traits, Kleene selector algebra, ragged `PropertyMap` with summer4's row order, `select`/`partition`/`group_by` | unit tests port summer4's taxonomy tests; L0 pmap parity against 1b's exports |
+| 1d enzyme | `enzyme` pixi env (pinned nightly via rustup); Enzyme reverse mode on a toy SIR RHS and on the spike's failure patterns (static tables, branches on t) | a short report: works or not, cost, what broke |
+
+Order: 1a and 1b first (they unblock everything else), then 1c and 1d.
+
+### Phase 2: expressions and models (after D1–D3)
+
+An Opus spec first (types, tape instruction set with VJP rules, workspace plan, value-kind
+inference, test assertions), then implementation:
+
+- `summer4-expr`: typed stages, op enums, value kinds (B5), the Where/comparison nodes if D3 adopts them.
+- `summer4-model`: flows, adjustments, splits, `compile()`, the tape compiler and interpreter.
+- Parity P1, P2, P3 at levels L0–L4 against the 1b references, using the 1a solver.
+
+### Phase 3: outputs, likelihood and Python (MVP)
+
+- `summer4-outputs`: post tape, OutputSet, likelihoods (Normal, Poisson, NB2; mean/sum aggregation).
+- `summer4-py`: PyO3 module mirroring summer4's model-building API, plus the JAX `custom_vjp`
+  wrapper (batched via `vmap_method`); numpyro calibrates P7 end to end.
+- Parity P5, P6, P7 at levels L0–L5.
+
+**MVP accepted when** P1–P3 and P5–P7 pass L0–L5 at the agreed tolerances and P7 calibrates with
+numpyro through the Rust model, with a measured speed-up over JAX reported.
+
+### Phase 4: scale and performance
+
+- P8 (`benchmarks/tb_scale.py`, 160 compartments, about 790 edges, time-varying mixing).
+- AD comparison on the same model: per-instruction VJP vs `num-dual` vs Enzyme (ns per VJP,
+  ms per gradient, compile time, correctness over 10^5 calls).
+- Ensemble lanes (SIMD across parameter sets), allocation and profiling passes.
+
+### Later
+
+ROCK4 and implicit solvers for stiff models (Kiribati), XLA FFI fast path, a native Rust
+posterior with nuts-rs, prebuilt wheels, a per-model codegen backend if the interpreter's
+overhead ever matters.
+
+## 4. Provenance
+
+Each session writes a summarised transcript to `provenance/sessions/`, the agent and session
+hierarchy goes into `provenance/graph.jsonl`, and every commit names its nodes in a `Provenance:`
+trailer. See [../provenance/README.md](../provenance/README.md).

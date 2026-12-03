@@ -1,0 +1,7 @@
+/target/
+/target.noindex/
+.pixi/
+__pycache__/
+*.so
+*.dylib
+.DS_Store
