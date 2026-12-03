@@ -77,6 +77,10 @@ numpy = ">=2"
 pytest = "*"
 pip = "*"
 mypy = "*"
+# Frames (to_frame / to_pandas) and their tests, including the D18 column-name check.
+polars = ">=1.0"
+pandas = ">=2.0"
+pyarrow = ">=17.0"
 
 [feature.py.tasks]
 develop = { cmd = "maturin develop --release --manifest-path crates/summer4-py/Cargo.toml", description = "Build the extension and install it into this environment" }
