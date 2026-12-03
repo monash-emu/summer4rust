@@ -13,7 +13,7 @@ dir="${LAPTOP_DIR:-dev/EMU/summer4rust}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 rsync -az --delete \
-  --exclude '/target/' --exclude '/target.noindex/' --exclude '/.pixi/' \
+  --exclude '/target/' --exclude 'target.noindex/' --exclude '/.pixi/' \
   --exclude '__pycache__/' --exclude '*.so' --exclude '/.git/' \
   "$root/" "$host:$dir/"
 
