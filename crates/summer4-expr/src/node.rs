@@ -301,19 +301,54 @@ impl PartialEq for Node {
             (ArrayConst(a), ArrayConst(b)) => Arc::ptr_eq(a, b) || **a == **b,
             (Param(a), Param(b)) => a == b,
             (Time, Time) | (State, State) => true,
-            (FlowRef { flow: f1, reduce: r1 }, FlowRef { flow: f2, reduce: r2 }) => {
-                f1 == f2 && r1 == r2
-            }
-            (Reduce { group_by: g1, where_: w1 }, Reduce { group_by: g2, where_: w2 }) => {
-                g1 == g2 && w1 == w2
-            }
-            (Unary { op: o1, arg: a1 }, Unary { op: o2, arg: a2 }) => o1 == o2 && same(a1, a2),
-            (Binary { op: o1, lhs: l1, rhs: r1 }, Binary { op: o2, lhs: l2, rhs: r2 }) => {
-                o1 == o2 && same(l1, l2) && same(r1, r2)
-            }
             (
-                Interp { kind: k1, breakpoints: b1, values: v1, arg: a1, sharpness: s1 },
-                Interp { kind: k2, breakpoints: b2, values: v2, arg: a2, sharpness: s2 },
+                FlowRef {
+                    flow: f1,
+                    reduce: r1,
+                },
+                FlowRef {
+                    flow: f2,
+                    reduce: r2,
+                },
+            ) => f1 == f2 && r1 == r2,
+            (
+                Reduce {
+                    group_by: g1,
+                    where_: w1,
+                },
+                Reduce {
+                    group_by: g2,
+                    where_: w2,
+                },
+            ) => g1 == g2 && w1 == w2,
+            (Unary { op: o1, arg: a1 }, Unary { op: o2, arg: a2 }) => o1 == o2 && same(a1, a2),
+            (
+                Binary {
+                    op: o1,
+                    lhs: l1,
+                    rhs: r1,
+                },
+                Binary {
+                    op: o2,
+                    lhs: l2,
+                    rhs: r2,
+                },
+            ) => o1 == o2 && same(l1, l2) && same(r1, r2),
+            (
+                Interp {
+                    kind: k1,
+                    breakpoints: b1,
+                    values: v1,
+                    arg: a1,
+                    sharpness: s1,
+                },
+                Interp {
+                    kind: k2,
+                    breakpoints: b2,
+                    values: v2,
+                    arg: a2,
+                    sharpness: s2,
+                },
             ) => {
                 k1 == k2
                     && same_all(b1, b2)
@@ -322,8 +357,22 @@ impl PartialEq for Node {
                     && s1.to_bits() == s2.to_bits()
             }
             (
-                TableInterp { kind: k1, times: t1, values: v1, over: o1, arg: a1, sharpness: s1 },
-                TableInterp { kind: k2, times: t2, values: v2, over: o2, arg: a2, sharpness: s2 },
+                TableInterp {
+                    kind: k1,
+                    times: t1,
+                    values: v1,
+                    over: o1,
+                    arg: a1,
+                    sharpness: s1,
+                },
+                TableInterp {
+                    kind: k2,
+                    times: t2,
+                    values: v2,
+                    over: o2,
+                    arg: a2,
+                    sharpness: s2,
+                },
             ) => {
                 k1 == k2
                     && eq_f64s(t1, t2)
@@ -332,26 +381,59 @@ impl PartialEq for Node {
                     && same(a1, a2)
                     && s1.to_bits() == s2.to_bits()
             }
-            (Lookup { table: t1, index: i1, clamp: c1 }, Lookup { table: t2, index: i2, clamp: c2 }) => {
-                c1 == c2 && same(t1, t2) && same(i1, i2)
-            }
             (
-                GaussianPulse { arg: a1, centre: c1, width: w1, height: h1 },
-                GaussianPulse { arg: a2, centre: c2, width: w2, height: h2 },
+                Lookup {
+                    table: t1,
+                    index: i1,
+                    clamp: c1,
+                },
+                Lookup {
+                    table: t2,
+                    index: i2,
+                    clamp: c2,
+                },
+            ) => c1 == c2 && same(t1, t2) && same(i1, i2),
+            (
+                GaussianPulse {
+                    arg: a1,
+                    centre: c1,
+                    width: w1,
+                    height: h1,
+                },
+                GaussianPulse {
+                    arg: a2,
+                    centre: c2,
+                    width: w2,
+                    height: h2,
+                },
             ) => same(a1, a2) && same(c1, c2) && same(w1, w2) && same(h1, h2),
-            (Capture { name: n1, inner: i1 }, Capture { name: n2, inner: i2 }) => {
-                n1 == n2 && same(i1, i2)
-            }
+            (
+                Capture {
+                    name: n1,
+                    inner: i1,
+                },
+                Capture {
+                    name: n2,
+                    inner: i2,
+                },
+            ) => n1 == n2 && same(i1, i2),
             (Foi(a), Foi(b)) => Arc::ptr_eq(a, b) || **a == **b,
             (Call { f: f1, args: a1 }, Call { f: f2, args: a2 }) => {
                 f1.name() == f2.name() && same_all(a1, a2)
             }
-            (Field { arg: a1, name: n1 }, Field { arg: a2, name: n2 }) => {
-                n1 == n2 && same(a1, a2)
-            }
-            (Where { cond: c1, then: t1, else_: e1 }, Where { cond: c2, then: t2, else_: e2 }) => {
-                (Arc::ptr_eq(c1, c2) || **c1 == **c2) && same(t1, t2) && same(e1, e2)
-            }
+            (Field { arg: a1, name: n1 }, Field { arg: a2, name: n2 }) => n1 == n2 && same(a1, a2),
+            (
+                Where {
+                    cond: c1,
+                    then: t1,
+                    else_: e1,
+                },
+                Where {
+                    cond: c2,
+                    then: t2,
+                    else_: e2,
+                },
+            ) => (Arc::ptr_eq(c1, c2) || **c1 == **c2) && same(t1, t2) && same(e1, e2),
             (Saved(a), Saved(b)) => a == b,
             (OutputRef(a), OutputRef(b)) => a == b,
             (PostOp { op: o1, arg: a1 }, PostOp { op: o2, arg: a2 }) => o1 == o2 && same(a1, a2),
@@ -388,14 +470,27 @@ impl Hash for Node {
                 lhs.hash(h);
                 rhs.hash(h);
             }
-            Interp { kind, breakpoints, values, arg, sharpness } => {
+            Interp {
+                kind,
+                breakpoints,
+                values,
+                arg,
+                sharpness,
+            } => {
                 kind.hash(h);
                 breakpoints.hash(h);
                 values.hash(h);
                 arg.hash(h);
                 sharpness.to_bits().hash(h);
             }
-            TableInterp { kind, times, values, over, arg, sharpness } => {
+            TableInterp {
+                kind,
+                times,
+                values,
+                over,
+                arg,
+                sharpness,
+            } => {
                 kind.hash(h);
                 hash_f64s(times, h);
                 values.hash(h);
@@ -403,12 +498,21 @@ impl Hash for Node {
                 arg.hash(h);
                 sharpness.to_bits().hash(h);
             }
-            Lookup { table, index, clamp } => {
+            Lookup {
+                table,
+                index,
+                clamp,
+            } => {
                 table.hash(h);
                 index.hash(h);
                 clamp.hash(h);
             }
-            GaussianPulse { arg, centre, width, height } => {
+            GaussianPulse {
+                arg,
+                centre,
+                width,
+                height,
+            } => {
                 arg.hash(h);
                 centre.hash(h);
                 width.hash(h);
@@ -453,14 +557,20 @@ impl Node {
         use Node::*;
         let mut v: SmallVec<[&NodeRef; 4]> = SmallVec::new();
         match self {
-            Const(_) | ArrayConst(_) | Param(_) | Time | State | FlowRef { .. } | Reduce { .. } => {}
+            Const(_) | ArrayConst(_) | Param(_) | Time | State | FlowRef { .. } | Reduce { .. } => {
+            }
             Saved(_) | OutputRef(_) => {}
             Unary { arg, .. } | Field { arg, .. } | PostOp { arg, .. } => v.push(arg),
             Binary { lhs, rhs, .. } => {
                 v.push(lhs);
                 v.push(rhs);
             }
-            Interp { breakpoints, values, arg, .. } => {
+            Interp {
+                breakpoints,
+                values,
+                arg,
+                ..
+            } => {
                 v.extend(breakpoints.iter());
                 v.extend(values.iter());
                 v.push(arg);
@@ -470,7 +580,12 @@ impl Node {
                 v.push(table);
                 v.push(index);
             }
-            GaussianPulse { arg, centre, width, height } => {
+            GaussianPulse {
+                arg,
+                centre,
+                width,
+                height,
+            } => {
                 v.push(arg);
                 v.push(centre);
                 v.push(width);
@@ -569,14 +684,22 @@ impl Node {
                 group_by.as_ref().map_or("None".into(), |g| str_repr(g)),
                 opt_sel(where_)
             ),
-            Unary { op, arg } => format!("UnaryOp(op={}, arg={})", str_repr(op.name()), arg.py_repr()),
+            Unary { op, arg } => {
+                format!("UnaryOp(op={}, arg={})", str_repr(op.name()), arg.py_repr())
+            }
             Binary { op, lhs, rhs } => format!(
                 "BinOp(op={}, left={}, right={})",
                 str_repr(op.name()),
                 lhs.py_repr(),
                 rhs.py_repr()
             ),
-            Interp { kind, breakpoints, values, arg, sharpness } => format!(
+            Interp {
+                kind,
+                breakpoints,
+                values,
+                arg,
+                sharpness,
+            } => format!(
                 "Interp(kind=<InterpKind.{}: {}>, breakpoints={}, values={}, arg={}, sharpness={})",
                 kind.name().to_uppercase(),
                 str_repr(kind.name()),
@@ -585,7 +708,14 @@ impl Node {
                 arg.py_repr(),
                 py_float_repr(*sharpness)
             ),
-            TableInterp { kind, times, values, over, arg, sharpness } => format!(
+            TableInterp {
+                kind,
+                times,
+                values,
+                over,
+                arg,
+                sharpness,
+            } => format!(
                 "TableInterp(kind=<InterpKind.{}: {}>, times=ArrayConst(shape={}), values=ArrayConst(shape={}), over={}, arg={}, sharpness={})",
                 kind.name().to_uppercase(),
                 str_repr(kind.name()),
@@ -595,13 +725,22 @@ impl Node {
                 arg.py_repr(),
                 py_float_repr(*sharpness)
             ),
-            Lookup { table, index, clamp } => format!(
+            Lookup {
+                table,
+                index,
+                clamp,
+            } => format!(
                 "Lookup(table={}, index={}, clamp={})",
                 table.py_repr(),
                 index.py_repr(),
                 if *clamp { "True" } else { "False" }
             ),
-            GaussianPulse { arg, centre, width, height } => format!(
+            GaussianPulse {
+                arg,
+                centre,
+                width,
+                height,
+            } => format!(
                 "GaussianPulse(arg={}, centre={}, width={}, height={})",
                 arg.py_repr(),
                 centre.py_repr(),
@@ -609,7 +748,11 @@ impl Node {
                 height.py_repr()
             ),
             Capture { name, inner } => {
-                format!("Capture(name={}, inner={})", str_repr(name), inner.py_repr())
+                format!(
+                    "Capture(name={}, inner={})",
+                    str_repr(name),
+                    inner.py_repr()
+                )
             }
             Foi(f) => format!("ForceOfInfection(name={})", str_repr(&f.name)),
             Call { f, args } => format!("Call(f={}, args={})", str_repr(f.name()), tup(args)),
@@ -633,7 +776,11 @@ pub fn py_float_repr(x: f64) -> String {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };
     }
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     let sign = if x < 0.0 { "-" } else { "" };
     let s = format!("{:e}", x.abs());

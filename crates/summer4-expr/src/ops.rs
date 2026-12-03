@@ -197,6 +197,7 @@ where
 /// `clip(x, lo, hi)` = `minimum(maximum(x, lo), hi)` (`rates.py:1033`).
 ///
 /// Both bounds `None` is [`ExprError::ClipNoBounds`] (give the types by turbofish).
+#[allow(clippy::type_complexity)]
 pub fn clip<X, L, H>(
     x: X,
     lo: Option<L>,

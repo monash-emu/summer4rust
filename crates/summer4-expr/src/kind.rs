@@ -192,7 +192,12 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
             }
             acc
         }
-        GaussianPulse { arg, centre, width, height } => {
+        GaussianPulse {
+            arg,
+            centre,
+            width,
+            height,
+        } => {
             let mut acc = infer(arg, cx, memo)?;
             for c in [centre, width, height] {
                 acc = bcast(&acc, &infer(c, cx, memo)?, cx)?;
@@ -203,18 +208,31 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
             let t = infer(table, cx, memo)?;
             let i = infer(index, cx, memo)?;
             if i != Kind::Scalar {
-                return Err(ExprError::LookupIndexNotScalar { kind: i.to_string() });
+                return Err(ExprError::LookupIndexNotScalar {
+                    kind: i.to_string(),
+                });
             }
             match t {
                 Kind::Array(s) if !s.is_empty() => Kind::array(&s[1..]),
-                other => return Err(ExprError::LookupTableKind { kind: other.to_string() }),
+                other => {
+                    return Err(ExprError::LookupTableKind {
+                        kind: other.to_string(),
+                    });
+                }
             }
         }
-        Interp { breakpoints, values, arg, .. } => {
+        Interp {
+            breakpoints,
+            values,
+            arg,
+            ..
+        } => {
             for b in breakpoints.iter().chain(std::iter::once(arg)) {
                 let k = infer(b, cx, memo)?;
                 if k != Kind::Scalar {
-                    return Err(ExprError::InterpBreakpointKinds { kind: k.to_string() });
+                    return Err(ExprError::InterpBreakpointKinds {
+                        kind: k.to_string(),
+                    });
                 }
             }
             let kinds = values
@@ -231,7 +249,9 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
                 first
             } else {
                 let names: Vec<String> = kinds.iter().map(ToString::to_string).collect();
-                return Err(ExprError::InterpValueKinds { kinds: names.join(", ") });
+                return Err(ExprError::InterpValueKinds {
+                    kinds: names.join(", "),
+                });
             }
         }
         Call { f, args } => {
@@ -246,7 +266,9 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
                 .iter()
                 .find(|f| *f.name == **name)
                 .map(|f| f.kind.clone())
-                .ok_or_else(|| ExprError::UnknownField { name: name.to_string() })?,
+                .ok_or_else(|| ExprError::UnknownField {
+                    name: name.to_string(),
+                })?,
             other => {
                 return Err(ExprError::FieldOnNonRecord {
                     name: name.to_string(),

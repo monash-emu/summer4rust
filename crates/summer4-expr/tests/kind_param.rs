@@ -66,7 +66,10 @@ fn x5_leaf_and_reduction_rows() {
     let k = |e: NodeRef| kind_of(&w, &e).unwrap();
     assert_eq!(k(constant(1.0).into_node()), Kind::Scalar);
     assert_eq!(k(time().into_node()), Kind::Scalar);
-    assert_eq!(k(flow_ref("inf", FlowReduce::Sum).into_node()), Kind::Scalar);
+    assert_eq!(
+        k(flow_ref("inf", FlowReduce::Sum).into_node()),
+        Kind::Scalar
+    );
     assert_eq!(k(reduce(None).into_node()), Kind::Scalar);
     assert_eq!(
         k(reduce(Some(Selector::Everything)).into_node()),
@@ -74,8 +77,14 @@ fn x5_leaf_and_reduction_rows() {
     );
     // ArrayConst / Param take their shape; [] and [1] are scalars.
     let m = NdArray::new(&[2, 2], vec![0.0; 4]).unwrap();
-    assert_eq!(k(array(m).into_node()), Kind::Array([2, 2].into_iter().collect()));
-    assert_eq!(k(array(NdArray::vector(vec![1.0])).into_node()), Kind::Scalar);
+    assert_eq!(
+        k(array(m).into_node()),
+        Kind::Array([2, 2].into_iter().collect())
+    );
+    assert_eq!(
+        k(array(NdArray::vector(vec![1.0])).into_node()),
+        Kind::Scalar
+    );
     assert_eq!(k(param("beta").into_node()), Kind::Scalar);
     assert_eq!(k(param("one").into_node()), Kind::Scalar);
     assert_eq!(
@@ -93,7 +102,15 @@ fn x5_leaf_and_reduction_rows() {
         Kind::Grouped(w.sex.clone())
     );
     let vals = NdArray::new(&[2, 2], vec![0.0; 4]).unwrap();
-    let ti = table_interp(InterpKind::Linear, vec![0.0, 1.0], vals, &w.age, time(), 1.0).unwrap();
+    let ti = table_interp(
+        InterpKind::Linear,
+        vec![0.0, 1.0],
+        vals,
+        &w.age,
+        time(),
+        1.0,
+    )
+    .unwrap();
     assert_eq!(k(ti.into_node()), Kind::Grouped(w.age.clone()));
 }
 
@@ -129,7 +146,10 @@ fn x5_foi_and_capture() {
     );
     // Capture needs a grouped inner value.
     let ok = capture("c", sum_by("age"));
-    assert_eq!(kind_of(&w, ok.node()).unwrap(), Kind::Grouped(w.age.clone()));
+    assert_eq!(
+        kind_of(&w, ok.node()).unwrap(),
+        Kind::Grouped(w.age.clone())
+    );
     let e = kind_of(&w, capture("c", constant(1.0)).node()).unwrap_err();
     assert_eq!(
         e.to_string(),
@@ -159,7 +179,10 @@ fn x5_broadcast_rows() {
         Kind::Grouped(w.age.clone())
     );
     let e = k((&g_age * &g_sex).into_node()).unwrap_err();
-    assert_eq!(e.to_string(), "GroupedRate groupings differ: (age) vs (sex).");
+    assert_eq!(
+        e.to_string(),
+        "GroupedRate groupings differ: (age) vs (sex)."
+    );
     assert_eq!(e.py_exc(), PyExc::ValueError);
     // Grouped with an array of that property's length.
     assert_eq!(
@@ -179,7 +202,10 @@ fn x5_broadcast_rows() {
         k((state() * param("per_comp")).into_node()).unwrap(),
         Kind::PerCompartment
     );
-    assert_eq!(k((state() + state()).into_node()).unwrap(), Kind::PerCompartment);
+    assert_eq!(
+        k((state() + state()).into_node()).unwrap(),
+        Kind::PerCompartment
+    );
     assert!(k((state() * param("vec2")).into_node()).is_err());
     // PerEdge of the same flow only.
     let e_inf = flow_ref("inf", FlowReduce::Identity);
@@ -241,14 +267,23 @@ fn x5_lookup_and_interp_rows() {
     let k = |e: NodeRef| kind_of(&w, &e);
     let floor_t = time().floor();
     assert_eq!(
-        k(lookup(param("tab"), floor_t.clone(), true).unwrap().into_node()).unwrap(),
+        k(lookup(param("tab"), floor_t.clone(), true)
+            .unwrap()
+            .into_node())
+        .unwrap(),
         Kind::Array([2, 2].into_iter().collect())
     );
     assert_eq!(
-        k(lookup(param("tab1"), floor_t.clone(), false).unwrap().into_node()).unwrap(),
+        k(lookup(param("tab1"), floor_t.clone(), false)
+            .unwrap()
+            .into_node())
+        .unwrap(),
         Kind::Scalar
     );
-    let e = k(lookup(param("tab"), sum_by("age"), true).unwrap().into_node()).unwrap_err();
+    let e = k(lookup(param("tab"), sum_by("age"), true)
+        .unwrap()
+        .into_node())
+    .unwrap_err();
     assert!(matches!(e, ExprError::LookupIndexNotScalar { .. }));
     let e = k(lookup(param("beta"), floor_t, true).unwrap().into_node()).unwrap_err();
     assert!(matches!(e, ExprError::LookupTableKind { .. }));
@@ -269,9 +304,11 @@ fn x5_lookup_and_interp_rows() {
     assert!(matches!(e, ExprError::InterpValueKinds { .. }));
     let e = k(lin(vec![param("mixing"), param("mixing")]).into_node()).unwrap_err();
     assert!(matches!(e, ExprError::InterpValueKinds { .. }));
-    let e = k(linear(time(), vec![param("vec2"), c(1.0)], vec![c(0.0), c(1.0)])
-        .unwrap()
-        .into_node())
+    let e = k(
+        linear(time(), vec![param("vec2"), c(1.0)], vec![c(0.0), c(1.0)])
+            .unwrap()
+            .into_node(),
+    )
     .unwrap_err();
     assert!(matches!(e, ExprError::InterpBreakpointKinds { .. }));
 }
@@ -297,7 +334,12 @@ impl DynFn for Rec {
     }
     fn eval_f64(&self, _: &[&[f64]], _: &mut [&mut [f64]]) {}
     #[cfg(feature = "dual")]
-    fn eval_dual(&self, _: &[&[summer4_expr::scalar::Dual64]], _: &mut [&mut [summer4_expr::scalar::Dual64]]) {}
+    fn eval_dual(
+        &self,
+        _: &[&[summer4_expr::scalar::Dual64]],
+        _: &mut [&mut [summer4_expr::scalar::Dual64]],
+    ) {
+    }
     fn vjp(&self, _: &[&[f64]], _: &[&[f64]], _: &mut [&mut [f64]]) {}
 }
 
@@ -317,7 +359,10 @@ fn x5_call_field_and_record_rows() {
     assert_eq!(kind_of(&w, &field_of("a")).unwrap(), Kind::Scalar);
     assert_eq!(kind_of(&w, &field_of("b")).unwrap(), Kind::PerCompartment);
     let e = kind_of(&w, &field_of("zzz")).unwrap_err();
-    assert_eq!(e.to_string(), "Unknown field 'zzz' of a record-valued call.");
+    assert_eq!(
+        e.to_string(),
+        "Unknown field 'zzz' of a record-valued call."
+    );
     assert_eq!(e.py_exc(), PyExc::KeyError);
     // A record is consumed only by Field.
     let neg = Arc::new(Node::Unary {
@@ -439,7 +484,10 @@ fn x6_flatten_unflatten_shapes_and_extras() {
     let shapes = BTreeMap::from([(pp(&["m"]), vec![2, 2])]);
     let layout = ParamLayout::new([pp(&["beta"]), pp(&["m"])], &shapes).unwrap();
     let mut vals = ParamValues::new();
-    vals.insert(pp(&["m"]), NdArray::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap());
+    vals.insert(
+        pp(&["m"]),
+        NdArray::new(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]).unwrap(),
+    );
     vals.insert(pp(&["beta"]), NdArray::scalar(0.5));
     let flat = layout.flatten(&vals, ExtraParams::Error).unwrap();
     assert_eq!(flat, [0.5, 1.0, 2.0, 3.0, 4.0]);
@@ -478,14 +526,8 @@ fn x6_param_path_validation() {
 #[test]
 fn foi_validation_messages() {
     let w = world();
-    let base = |kind| {
-        ForceOfInfection::new(
-            "foi",
-            Selector::Everything,
-            kind,
-            constant(1.0).into_node(),
-        )
-    };
+    let base =
+        |kind| ForceOfInfection::new("foi", Selector::Everything, kind, constant(1.0).into_node());
     let e = foi(base(FoiKind::Generalised)).unwrap_err();
     assert_eq!(
         e.to_string(),

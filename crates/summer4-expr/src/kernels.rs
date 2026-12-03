@@ -98,14 +98,15 @@ pub fn apply_unary<S: Scalar>(op: UnaryOp, x: S) -> S {
     }
 }
 
-/// Apply a binary op to [`Scalar`]s. `+ - * /` use the type's operators (num-dual's rules
-/// equal JAX's up to rounding); the rest go through [`binary`] and [`Scalar::chain2`].
+/// Apply a binary op to [`Scalar`]s. `+ - *` use the type's operators; `/` and the rest go
+/// through [`binary`] and [`Scalar::chain2`], because num-dual's `Div` computes the primal as
+/// `a * (1/b)`, which differs from `f64` division in the last bit (the tape needs bitwise-equal
+/// primals in `f64` and `Dual64`).
 pub fn apply_binary<S: Scalar>(op: BinaryOp, a: S, b: S) -> S {
     match op {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
-        BinaryOp::Div => a / b,
         _ => {
             let (f, da, db) = binary(op, a.re(), b.re());
             S::chain2(a, b, f, da, db)

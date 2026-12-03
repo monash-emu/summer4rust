@@ -84,7 +84,8 @@ fn runtime_stage_rules() {
     )
     .unwrap();
     assert_eq!(stage(ti_run.node()), StageKind::Run);
-    let ti_step = table_interp(InterpKind::Linear, vec![0.0, 1.0], vals, &age, time(), 1.0).unwrap();
+    let ti_step =
+        table_interp(InterpKind::Linear, vec![0.0, 1.0], vals, &age, time(), 1.0).unwrap();
     assert_eq!(stage(ti_step.node()), StageKind::Step);
 }
 
@@ -220,18 +221,26 @@ fn table_interp_validation() {
         ExprError::TableNoTimes
     );
     assert_eq!(
-        ti(InterpKind::Linear, vec![0.0, 1.0], NdArray::vector(vec![1.0, 2.0]))
-            .unwrap_err()
-            .to_string(),
+        ti(
+            InterpKind::Linear,
+            vec![0.0, 1.0],
+            NdArray::vector(vec![1.0, 2.0])
+        )
+        .unwrap_err()
+        .to_string(),
         "TableInterp values must have shape (n_times, n_traits), got (2,)."
     );
     assert_eq!(
-        ti(InterpKind::Step, vec![0.0, 1.0], m(2)).unwrap_err().to_string(),
+        ti(InterpKind::Step, vec![0.0, 1.0], m(2))
+            .unwrap_err()
+            .to_string(),
         "step TableInterp requires len(values) == len(times) + 1; got 2 vs 2 + 1."
     );
     assert!(ti(InterpKind::Step, vec![0.0, 1.0], m(3)).is_ok());
     assert_eq!(
-        ti(InterpKind::Linear, vec![0.0], m(1)).unwrap_err().to_string(),
+        ti(InterpKind::Linear, vec![0.0], m(1))
+            .unwrap_err()
+            .to_string(),
         "linear TableInterp requires at least two times."
     );
     assert_eq!(
@@ -241,7 +250,9 @@ fn table_interp_validation() {
         "sigmoidal TableInterp requires one value row per time; got 3 rows and 2 times."
     );
     assert_eq!(
-        ti(InterpKind::Linear, vec![1.0, 1.0], m(2)).unwrap_err().to_string(),
+        ti(InterpKind::Linear, vec![1.0, 1.0], m(2))
+            .unwrap_err()
+            .to_string(),
         "TableInterp times must be strictly increasing."
     );
 }
@@ -287,7 +298,12 @@ fn children_order_and_walks() {
     let kids = e.node().children();
     assert_eq!(kids.len(), 5); // 2 breakpoints, 2 values, arg
     assert_eq!(**kids[4], Node::Time);
-    let paths: Vec<String> = e.node().param_paths().iter().map(|p| p.to_string()).collect();
+    let paths: Vec<String> = e
+        .node()
+        .param_paths()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
     assert_eq!(paths, ["t0", "t1", "v0", "v1"]);
     let flows: Vec<String> = e.node().flow_refs().iter().map(|f| f.to_string()).collect();
     assert_eq!(flows, ["f"]);
@@ -295,17 +311,32 @@ fn children_order_and_walks() {
 
 #[test]
 fn op_names_and_denials() {
-    assert_eq!(Op::from_name("multiply").unwrap(), Op::Binary(BinaryOp::Mul));
-    assert_eq!(Op::from_name("true_divide").unwrap(), Op::Binary(BinaryOp::Div));
-    assert_eq!(Op::from_name("float_power").unwrap(), Op::Binary(BinaryOp::Pow));
+    assert_eq!(
+        Op::from_name("multiply").unwrap(),
+        Op::Binary(BinaryOp::Mul)
+    );
+    assert_eq!(
+        Op::from_name("true_divide").unwrap(),
+        Op::Binary(BinaryOp::Div)
+    );
+    assert_eq!(
+        Op::from_name("float_power").unwrap(),
+        Op::Binary(BinaryOp::Pow)
+    );
     assert_eq!(Op::from_name("fabs").unwrap(), Op::Unary(UnaryOp::Abs));
     assert_eq!(Op::from_name("negative").unwrap(), Op::Unary(UnaryOp::Neg));
-    for name in ["neg", "exp", "log", "abs", "tanh", "sqrt", "floor", "sin", "cos"] {
-        let Op::Unary(u) = Op::from_name(name).unwrap() else { panic!() };
+    for name in [
+        "neg", "exp", "log", "abs", "tanh", "sqrt", "floor", "sin", "cos",
+    ] {
+        let Op::Unary(u) = Op::from_name(name).unwrap() else {
+            panic!()
+        };
         assert_eq!(u.name(), name);
     }
     for name in ["add", "sub", "mul", "div", "pow", "maximum", "minimum"] {
-        let Op::Binary(b) = Op::from_name(name).unwrap() else { panic!() };
+        let Op::Binary(b) = Op::from_name(name).unwrap() else {
+            panic!()
+        };
         assert_eq!(b.name(), name);
     }
     let e = Op::from_name("greater").unwrap_err();
@@ -314,7 +345,10 @@ fn op_names_and_denials() {
     assert!(e.to_string().contains(&DENY_OPS.join(", ")));
     let e = Op::from_name("arctan2").unwrap_err();
     assert!(matches!(e, ExprError::UnknownOp { .. }));
-    assert!(e.to_string().starts_with("Op 'arctan2' has no jax.numpy equivalent."));
+    assert!(
+        e.to_string()
+            .starts_with("Op 'arctan2' has no jax.numpy equivalent.")
+    );
 }
 
 #[test]

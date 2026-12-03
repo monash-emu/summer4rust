@@ -152,6 +152,7 @@ impl<S: Stage> Expr<S> {
 
     /// `minimum(maximum(self, lo), hi)`; both bounds `None` is `ClipNoBounds`
     /// (`rates.py:1033`). Pass `None::<f64>` for an omitted bound.
+    #[allow(clippy::type_complexity)]
     pub fn clip<L: Operand, H: Operand>(
         &self,
         lo: Option<L>,
@@ -364,6 +365,9 @@ pub fn foi(f: ForceOfInfection) -> Result<Expr<Step>, ExprError> {
 
 // ---- time-varying constructors (`timevarying.py`)
 
+/// Breakpoint and value nodes of an interpolation.
+type Knots = (Box<[NodeRef]>, Box<[NodeRef]>);
+
 fn check_breakpoints(bps: &[NodeRef]) -> Result<(), ExprError> {
     if bps.is_empty() {
         return Err(ExprError::EmptyBreakpoints);
@@ -381,10 +385,7 @@ fn check_breakpoints(bps: &[NodeRef]) -> Result<(), ExprError> {
     Ok(())
 }
 
-fn knots<K: Stage>(
-    breakpoints: Vec<Expr<K>>,
-    values: Vec<Expr<K>>,
-) -> Result<(Box<[NodeRef]>, Box<[NodeRef]>), ExprError> {
+fn knots<K: Stage>(breakpoints: Vec<Expr<K>>, values: Vec<Expr<K>>) -> Result<Knots, ExprError> {
     let bps: Box<[NodeRef]> = breakpoints.into_iter().map(|e| e.node).collect();
     check_breakpoints(&bps)?;
     if values.is_empty() {
@@ -394,16 +395,13 @@ fn knots<K: Stage>(
     Ok((bps, vals))
 }
 
-fn interp<A: Stage, K: Stage>(
+fn interp<A: Stage + Join<K>, K: Stage>(
     kind: InterpKind,
     arg: Expr<A>,
     bps: Box<[NodeRef]>,
     vals: Box<[NodeRef]>,
     sharpness: f64,
-) -> Expr<<A as Join<K>>::Out>
-where
-    A: Join<K>,
-{
+) -> Expr<<A as Join<K>>::Out> {
     Expr::from_parts(Node::Interp {
         kind,
         breakpoints: bps,
@@ -417,14 +415,11 @@ where
 ///
 /// Errors as `timevarying.linear`: empty or (all-constant) non-increasing breakpoints, empty
 /// values, `len(values) != len(breakpoints)`.
-pub fn linear<A: Stage, K: Stage>(
+pub fn linear<A: Stage + Join<K>, K: Stage>(
     arg: Expr<A>,
     breakpoints: Vec<Expr<K>>,
     values: Vec<Expr<K>>,
-) -> Result<Expr<<A as Join<K>>::Out>, ExprError>
-where
-    A: Join<K>,
-{
+) -> Result<Expr<<A as Join<K>>::Out>, ExprError> {
     let (bps, vals) = knots(breakpoints, values)?;
     if vals.len() != bps.len() {
         return Err(ExprError::InterpLengths {
@@ -437,15 +432,12 @@ where
 }
 
 /// Piecewise sigmoidal blend between neighbouring knots; `sharpness` 1.0 is linear-equivalent.
-pub fn sigmoidal<A: Stage, K: Stage>(
+pub fn sigmoidal<A: Stage + Join<K>, K: Stage>(
     arg: Expr<A>,
     breakpoints: Vec<Expr<K>>,
     values: Vec<Expr<K>>,
     sharpness: f64,
-) -> Result<Expr<<A as Join<K>>::Out>, ExprError>
-where
-    A: Join<K>,
-{
+) -> Result<Expr<<A as Join<K>>::Out>, ExprError> {
     let (bps, vals) = knots(breakpoints, values)?;
     if vals.len() != bps.len() {
         return Err(ExprError::InterpLengths {
@@ -467,14 +459,11 @@ where
 }
 
 /// Right-continuous piecewise-constant function; `len(values) == len(breakpoints) + 1`.
-pub fn step<A: Stage, K: Stage>(
+pub fn step<A: Stage + Join<K>, K: Stage>(
     arg: Expr<A>,
     breakpoints: Vec<Expr<K>>,
     values: Vec<Expr<K>>,
-) -> Result<Expr<<A as Join<K>>::Out>, ExprError>
-where
-    A: Join<K>,
-{
+) -> Result<Expr<<A as Join<K>>::Out>, ExprError> {
     let (bps, vals) = knots(breakpoints, values)?;
     if vals.len() != bps.len() + 1 {
         return Err(ExprError::StepLengths {
@@ -486,27 +475,21 @@ where
 }
 
 /// Alias of [`step`] (summer2's `get_piecewise_function`).
-pub fn piecewise<A: Stage, K: Stage>(
+pub fn piecewise<A: Stage + Join<K>, K: Stage>(
     arg: Expr<A>,
     breakpoints: Vec<Expr<K>>,
     values: Vec<Expr<K>>,
-) -> Result<Expr<<A as Join<K>>::Out>, ExprError>
-where
-    A: Join<K>,
-{
+) -> Result<Expr<<A as Join<K>>::Out>, ExprError> {
     step(arg, breakpoints, values)
 }
 
 /// `height * exp(-0.5 * ((arg - centre) / width)^2)`. Infallible.
-pub fn gaussian_pulse<A: Stage, K: Stage>(
+pub fn gaussian_pulse<A: Stage + Join<K>, K: Stage>(
     arg: Expr<A>,
     centre: Expr<K>,
     width: Expr<K>,
     height: Expr<K>,
-) -> Expr<<A as Join<K>>::Out>
-where
-    A: Join<K>,
-{
+) -> Expr<<A as Join<K>>::Out> {
     Expr::from_parts(Node::GaussianPulse {
         arg: arg.node,
         centre: centre.node,
@@ -575,14 +558,11 @@ pub fn table_interp<A: Stage>(
 
 /// One row of `table` along its first axis. A literal scalar table is a `TypeError`
 /// (`rates.py:740`).
-pub fn lookup<T: Stage, I: Stage>(
+pub fn lookup<T: Stage + Join<I>, I: Stage>(
     table: Expr<T>,
     index: Expr<I>,
     clamp: bool,
-) -> Result<Expr<<T as Join<I>>::Out>, ExprError>
-where
-    T: Join<I>,
-{
+) -> Result<Expr<<T as Join<I>>::Out>, ExprError> {
     if let Node::Const(x) = &*table.node {
         return Err(ExprError::LookupScalarTable {
             value: py_float_repr(*x),

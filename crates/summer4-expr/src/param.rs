@@ -98,7 +98,10 @@ impl ParamLayout {
         let mut entries = IndexMap::new();
         let mut offset = 0;
         for p in sorted {
-            let shape: SmallVec<[usize; 3]> = shapes.get(&p).map(|s| s.iter().copied().collect()).unwrap_or_default();
+            let shape: SmallVec<[usize; 3]> = shapes
+                .get(&p)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
             let len = numel(&shape);
             entries.insert(p, ParamEntry { offset, shape, len });
             offset += len;
@@ -163,7 +166,11 @@ impl ParamLayout {
     /// # Panics
     /// If `flat.len() != self.len()`.
     pub fn unflatten(&self, flat: &[f64]) -> ParamValues {
-        assert_eq!(flat.len(), self.len, "flat parameter vector has the wrong length");
+        assert_eq!(
+            flat.len(),
+            self.len,
+            "flat parameter vector has the wrong length"
+        );
         self.entries
             .iter()
             .map(|(p, e)| {

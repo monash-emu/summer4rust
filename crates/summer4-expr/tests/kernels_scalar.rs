@@ -120,7 +120,11 @@ fn x4_unary_f64_dual_and_fd_agree() {
             assert_eq!(g(x).to_bits(), v.to_bits(), "{op:?} primal");
             let dual = apply_unary(op, Dual64::new(x, 1.0));
             assert_eq!(dual.re.to_bits(), v.to_bits(), "{op:?} dual primal");
-            assert!(close(dual.eps, d, 1e-14, 0.0), "{op:?} dual eps {} vs {d}", dual.eps);
+            assert!(
+                close(dual.eps, d, 1e-14, 0.0),
+                "{op:?} dual eps {} vs {d}",
+                dual.eps
+            );
             assert!(close(dual.eps, fd(g, x), 1e-7, 1e-9), "{op:?} fd at {x}");
             // Zero tangent in, zero tangent out.
             assert_eq!(apply_unary(op, Dual64::cst(x)).eps, 0.0);
@@ -139,8 +143,16 @@ fn x4_binary_f64_dual_and_fd_agree() {
             let tb = apply_binary(op, Dual64::cst(a), Dual64::new(b, 1.0));
             assert_eq!(ta.re.to_bits(), v.to_bits());
             assert_eq!(tb.re.to_bits(), v.to_bits());
-            assert!(close(ta.eps, da, 1e-14, 1e-300), "{op:?} da {} vs {da}", ta.eps);
-            assert!(close(tb.eps, db, 1e-14, 1e-300), "{op:?} db {} vs {db}", tb.eps);
+            assert!(
+                close(ta.eps, da, 1e-14, 1e-300),
+                "{op:?} da {} vs {da}",
+                ta.eps
+            );
+            assert!(
+                close(tb.eps, db, 1e-14, 1e-300),
+                "{op:?} db {} vs {db}",
+                tb.eps
+            );
             assert!(close(ta.eps, fd(|x| g(x, b), a), 1e-7, 1e-9), "{op:?} fd a");
             assert!(close(tb.eps, fd(|x| g(a, x), b), 1e-7, 1e-9), "{op:?} fd b");
             // Both tangents at once add (chain rule).

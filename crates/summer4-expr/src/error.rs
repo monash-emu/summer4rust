@@ -79,10 +79,7 @@ pub enum ExprError {
         need: usize,
     },
     #[error("expression of stage {found:?} cannot be used where stage {wanted:?} is required.")]
-    StageMismatch {
-        found: StageKind,
-        wanted: StageKind,
-    },
+    StageMismatch { found: StageKind, wanted: StageKind },
     #[error(
         "Op {} has no jax.numpy equivalent. Use a NumPy ufunc name (for example 'sin'), or a summer4 spelling such as 'mul', 'sub', 'div', 'pow', 'neg' or 'abs'.",
         str_repr(.name)

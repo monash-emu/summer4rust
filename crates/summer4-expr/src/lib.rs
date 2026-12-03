@@ -27,8 +27,7 @@ pub use expr::{
     param, piecewise, reduce, reduce_by, sigmoidal, state, step, table_interp, time,
 };
 pub use foi::{
-    FoiKind, ForceOfInfection, InfectiousnessNormalize, MixingMatrix, MixingNormalize,
-    MixingSource,
+    FoiKind, ForceOfInfection, InfectiousnessNormalize, MixingMatrix, MixingNormalize, MixingSource,
 };
 pub use kind::{FieldSpec, FlowInfo, Kind, KindCtx, KindMemo, bcast, infer};
 pub use node::{F64Bits, FlowReduce, InterpKind, NdArray, Node, NodeRef};
