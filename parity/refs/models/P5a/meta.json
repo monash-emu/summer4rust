@@ -1,0 +1,322 @@
+{
+ "schema_version": 1,
+ "case": "P5a",
+ "source": "docs/guide/05-stratification.ipynb (cells 2-12)",
+ "description": "SIR x age(2) = 6 compartments, Multiply(where=age) adjustments, Split initial population, OutputSet with sum_by(age), ratio, FlowMass(side='dest') and cumulative_integral. Default Tsit5/PID, dt 1.0, t in [0, 100].",
+ "summer4": {
+  "version": "0.3.0a6",
+  "pin_tag": "v0.3.0a6",
+  "pin_commit": "95b4015",
+  "installed_commit": "95b401587dc35f1e313082c2d45aba38761a9161",
+  "commit_matches_pin": true
+ },
+ "env": {
+  "python": "3.13.18",
+  "jax": "0.6.2",
+  "jaxlib": "0.6.2",
+  "diffrax": "0.7.2",
+  "numpy": "2.5.5",
+  "x64": true,
+  "platform": "cpu"
+ },
+ "key_scheme": "arrays.npz keys: L0.* structure, L1.<run>.* y0/hoisted, L2.<run>.* vector-field samples, L3.<run>.* saves/steps, L4.<run>.* outputs, L5.* likelihood (see parity/README.md)",
+ "properties": [
+  {
+   "name": "state",
+   "traits": [
+    "S",
+    "I",
+    "R"
+   ]
+  },
+  {
+   "name": "age",
+   "traits": [
+    "young",
+    "old"
+   ]
+  }
+ ],
+ "compartments": [
+  "state=S_age=young",
+  "state=S_age=old",
+  "state=I_age=young",
+  "state=I_age=old",
+  "state=R_age=young",
+  "state=R_age=old"
+ ],
+ "flow_order": [
+  "infection",
+  "recovery"
+ ],
+ "flows": [
+  {
+   "name": "infection",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "ForceOfInfection(name='foi', infectious=Trait(property='state', name='I', code=1), group_by=None, mixing=None, kind=<FOIKind.FREQUENCY: 'frequency'>, contact_rate=FieldRef(path=('beta',)), denominator=None, infectiousness=None, normalize_infectiousness=None, exponent=None)",
+   "adjustments": [
+    "Multiply(value=Const(value=0.5), where=Trait(property='age', name='young', code=0), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0"
+   ]
+  },
+  {
+   "name": "recovery",
+   "kind": "transition",
+   "n_edges": 2,
+   "absolute": false,
+   "rate": "FieldRef(path=('gamma',))",
+   "adjustments": [
+    "Multiply(value=Const(value=0.5), where=Trait(property='age', name='old', code=1), precedence=None)"
+   ],
+   "adjust_masks": [
+    "adjust_mask.0"
+   ]
+  }
+ ],
+ "hoist_table": [],
+ "init_plan": {
+  "prop_names": [
+   "state",
+   "age"
+  ],
+  "base_selectors": [
+   "Trait(property='age', name='young', code=0)",
+   "Trait(property='age', name='old', code=1)"
+  ],
+  "n_splits": 1
+ },
+ "l0_coverage": {
+  "obtained": [
+   "pmap codes and parent_row",
+   "per-flow src_idx / dest_idx / weight / scale / adjustment masks",
+   "pairing codes (TraitChain) and dynamic-split code/group/singleton arrays",
+   "flow order (topological), hoist-table slots, initial-population member/free masks",
+   "rate and adjustment expressions as repr strings (informational, not parsed)"
+  ],
+  "not_obtained": [
+   "adjustment multiplier values: not exposed as arrays; their effect is checked through L2 (vector field) and L1 hoisted values",
+   "initial-population split plan internals (private _SplitPlan); the evaluated y0 (L1) is exported instead",
+   "expression trees as structured data; only repr strings"
+  ]
+ },
+ "runs": [
+  {
+   "name": "main",
+   "params": {
+    "beta": 0.5,
+    "gamma": 0.2
+   },
+   "solver": {
+    "backend": "Diffrax",
+    "name": "tsit5",
+    "t0": 0.0,
+    "t1": 100.0,
+    "dt": 1.0,
+    "steps": 100,
+    "max_steps": 6400,
+    "throw": false,
+    "method": "tsit5",
+    "controller": {
+     "class": "PIDController",
+     "rtol": 1e-06,
+     "atol": 1e-09,
+     "norm": "optimistix._misc.rms_norm",
+     "pcoeff": 0,
+     "icoeff": 1,
+     "dcoeff": 0,
+     "dtmin": null,
+     "dtmax": null,
+     "force_dtmin": true,
+     "factormin": 0.2,
+     "factormax": 10.0,
+     "safety": 0.9,
+     "error_order": null
+    },
+    "adjoint": "diffrax default (RecursiveCheckpointAdjoint)"
+   },
+   "stats": {
+    "num_steps": 38,
+    "accepted": 36,
+    "rejected": 2,
+    "result_code": 0,
+    "ok": true
+   },
+   "outputs": [
+    {
+     "level": "L3",
+     "key": "compartments",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      6
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "infectious",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      2
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "population_by_age",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      6
+     ]
+    },
+    {
+     "level": "L3",
+     "key": "incidence_by_age",
+     "dims": [
+      "time",
+      "edge"
+     ],
+     "shape": [
+      101,
+      2
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "infectious",
+     "dims": [
+      "time",
+      "compartment"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "state=I_age=young",
+      "state=I_age=old"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "infectious_by_age",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "age=young",
+      "age=old"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "infectious_total",
+     "dims": [
+      "time"
+     ],
+     "shape": [
+      101
+     ],
+     "labels": null
+    },
+    {
+     "level": "L4",
+     "key": "population_by_age",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "age=young",
+      "age=old"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "prevalence_by_age",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "age=young",
+      "age=old"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "incidence_by_age",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "age=young",
+      "age=old"
+     ]
+    },
+    {
+     "level": "L4",
+     "key": "infected_so_far",
+     "dims": [
+      "time",
+      "group"
+     ],
+     "shape": [
+      101,
+      2
+     ],
+     "labels": [
+      "age=young",
+      "age=old"
+     ]
+    }
+   ],
+   "accepted_ts": {
+    "key": "L3.main.accepted_ts",
+    "note": "t0 then the end of each accepted step (accepted + 1 values), from a second solve with SaveAt(steps=True) on the same solver/controller",
+    "verified_same_step_sequence": true
+   },
+   "output_set": {
+    "infectious": "OutputExpr(kind='leaf', quantity=Compartments(where=Trait(property='state', name='I', code=1), group_by=None), name=None, value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=())",
+    "infectious_by_age": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='age', traits=('young', 'old')),), kwargs=(), kids=(OutputExpr(kind='ref', quantity=None, name='infectious', value=None, param=None, op=None, method=None, args=(), kwargs=(), ki...",
+    "infectious_total": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(), kwargs=(), kids=(OutputExpr(kind='ref', quantity=None, name='infectious', value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=()),))",
+    "population_by_age": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='age', traits=('young', 'old')),), kwargs=(), kids=(OutputExpr(kind='leaf', quantity=Compartments(where=None, group_by=None), name=None, value=None, param=None, op=None, method=...",
+    "prevalence_by_age": "OutputExpr(kind='binary', quantity=None, name=None, value=None, param=None, op='div', method=None, args=(), kwargs=(), kids=(OutputExpr(kind='ref', quantity=None, name='infectious_by_age', value=None, param=None, op=None, method=None, args=(), kwargs=(), kids=()), OutputExpr(kind='ref', quantity=...",
+    "incidence_by_age": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='sum_by', args=(Property(name='age', traits=('young', 'old')),), kwargs=(('side', 'dest'),), kids=(OutputExpr(kind='leaf', quantity=FlowMass(flow='infection', where=None, group_by=None), name=None, value=Non...",
+    "infected_so_far": "OutputExpr(kind='call', quantity=None, name=None, value=None, param=None, op=None, method='cumulative_integral', args=(), kwargs=(('start', None), ('end', None), ('method', 'trapezoid')), kids=(OutputExpr(kind='ref', quantity=None, name='incidence_by_age', value=None, param=None, op=None, method=..."
+   }
+  }
+ ],
+ "notes": []
+}

@@ -20,3 +20,32 @@ fmt-check = { cmd = "cargo fmt --all --check", description = "Check Rust formatt
 clippy = { cmd = "cargo clippy --workspace --all-targets -- -D warnings", description = "Lint Rust code" }
 quick = { depends-on = ["fmt-check", "clippy"], description = "Fast pre-commit checks" }
 toolchain = { cmd = "rustc -Vv && cargo -V && python -V", description = "Print toolchain versions" }
+
+# --- Parity reference pipeline ---------------------------------------------------------------
+# A separate environment: summer4 (pinned, D8) plus its JAX stack, used only to generate and check
+# the reference numbers in parity/refs. It leaves out the default feature (no Rust toolchain).
+# Run on the build laptop:  scripts/laptop.sh -e parity parity-ref
+[feature.parity.dependencies]
+python = "3.13.*"
+numpy = "*"
+pytest = "*"
+
+# The JAX pins mirror summer4's own `jax06` feature (pixi.toml of summer4 v0.3.0a6).
+[feature.parity.pypi-dependencies]
+summer4 = { git = "https://github.com/monash-emu/summer4", tag = "v0.3.0a6" }
+jax = ">=0.6,<0.7"
+jaxlib = ">=0.6,<0.7"
+diffrax = ">=0.7.2,<0.8"
+numpyro = ">=0.18.0,<0.19"
+equinox = "*"
+
+[feature.parity.activation.env]
+JAX_ENABLE_X64 = "1"
+JAX_PLATFORMS = "cpu"
+
+[feature.parity.tasks]
+parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all", description = "Regenerate every parity reference (solver and summer4 model exports)" }
+parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
+
+[environments]
+parity = { features = ["parity"], no-default-feature = true }
