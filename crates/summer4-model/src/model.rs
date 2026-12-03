@@ -215,12 +215,10 @@ impl FlowModel {
         }
         let params = ParamLayout::new(paths, &opts.param_shapes)?;
         let lowered = lower_model(&am, &params, self.init.as_ref())?;
-        Ok(CompiledModel::new(
-            am.pmap.clone(),
-            params,
-            am.order.clone(),
-            am.flows,
-            lowered,
-        ))
+        let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params);
+        let mut cm =
+            CompiledModel::new(am.pmap.clone(), params, am.order.clone(), am.flows, lowered);
+        cm.analysis = analysis;
+        Ok(cm)
     }
 }

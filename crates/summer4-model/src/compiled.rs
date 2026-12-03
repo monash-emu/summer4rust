@@ -34,6 +34,8 @@ pub struct CompiledModel {
     step_layout: StepLayout,
     captures: IndexMap<Arc<str>, Kind>,
     n_h: usize,
+    /// Hard-site diagnostics and the calibration opt-in (card C1, `diagnostics.rs`).
+    pub(crate) analysis: crate::diagnostics::Analysis,
     // Card M5: `save: Option<SaveTape>` goes here (the save tape shares the step prefix).
 }
 
@@ -63,6 +65,7 @@ impl CompiledModel {
             step_layout: lowered.step_layout,
             captures,
             n_h,
+            analysis: Default::default(),
         }
     }
 
