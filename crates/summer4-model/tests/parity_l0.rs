@@ -17,7 +17,7 @@ use common::*;
 use ndarray::{Array1, Array2, OwnedRepr};
 use ndarray_npy::NpzReader;
 use summer4_expr::{
-    FoiKind, ForceOfInfection, Expr, FlowReduce, MixingMatrix, MixingNormalize, NdArray, Step,
+    Expr, FlowReduce, FoiKind, ForceOfInfection, MixingMatrix, MixingNormalize, NdArray, Step,
     flow_ref, foi, param, reduce,
 };
 use summer4_model::{
@@ -41,7 +41,7 @@ fn has(npz: &mut Npz, key: &str) -> bool {
         .any(|n| n.trim_end_matches(".npy") == key)
 }
 
-fn get1<T: ndarray_npy::ReadableElement>(npz: &mut Npz, key: &str) -> Option<Vec<T>> {
+fn get1<T: ndarray_npy::ReadableElement + Clone>(npz: &mut Npz, key: &str) -> Option<Vec<T>> {
     if !has(npz, key) {
         return None;
     }
@@ -51,7 +51,7 @@ fn get1<T: ndarray_npy::ReadableElement>(npz: &mut Npz, key: &str) -> Option<Vec
     Some(a.to_vec())
 }
 
-fn get2<T: ndarray_npy::ReadableElement>(npz: &mut Npz, key: &str) -> Option<Vec<Vec<T>>> {
+fn get2<T: ndarray_npy::ReadableElement + Clone>(npz: &mut Npz, key: &str) -> Option<Vec<Vec<T>>> {
     if !has(npz, key) {
         return None;
     }
@@ -83,9 +83,7 @@ fn check(case: &str, model: &FlowModel) {
         .actualize(&CompileOptions::default())
         .unwrap_or_else(|e| panic!("{case}: {e}"));
 
-    let codes_arr: Array2<i16> = npz
-        .by_name::<OwnedRepr<i16>, _>("L0.pmap.codes")
-        .unwrap();
+    let codes_arr: Array2<i16> = npz.by_name::<OwnedRepr<i16>, _>("L0.pmap.codes").unwrap();
     let codes: Vec<i16> = codes_arr.iter().copied().collect();
     assert_eq!(am.pmap.codes(), &codes[..], "{case}: pmap codes");
 
@@ -104,14 +102,26 @@ fn check(case: &str, model: &FlowModel) {
         let idx = |v: &Option<Box<[u32]>>| -> Option<Vec<i32>> {
             v.as_ref().map(|b| b.iter().map(|&x| x as i32).collect())
         };
-        assert_eq!(get1::<i32>(&mut npz, &format!("{p}src_idx")), idx(&f.src_idx), "{w}: src_idx");
+        assert_eq!(
+            get1::<i32>(&mut npz, &format!("{p}src_idx")),
+            idx(&f.src_idx),
+            "{w}: src_idx"
+        );
         assert_eq!(
             get1::<i32>(&mut npz, &format!("{p}dest_idx")),
             idx(&f.dest_idx),
             "{w}: dest_idx"
         );
-        close(&get1::<f64>(&mut npz, &format!("{p}weight")).unwrap(), &f.weight, &format!("{w}: weight"));
-        close(&get1::<f64>(&mut npz, &format!("{p}scale")).unwrap(), &f.scale, &format!("{w}: scale"));
+        close(
+            &get1::<f64>(&mut npz, &format!("{p}weight")).unwrap(),
+            &f.weight,
+            &format!("{w}: weight"),
+        );
+        close(
+            &get1::<f64>(&mut npz, &format!("{p}scale")).unwrap(),
+            &f.scale,
+            &format!("{w}: scale"),
+        );
 
         for (k, m) in f.adjust_masks.iter().enumerate() {
             let want = get1::<u8>(&mut npz, &format!("{p}adjust_mask.{k}"));
@@ -119,15 +129,24 @@ fn check(case: &str, model: &FlowModel) {
             assert_eq!(want, have, "{w}: adjust_mask.{k}");
         }
         assert!(
-            !has(&mut npz, &format!("{p}adjust_mask.{}", f.adjust_masks.len())),
+            !has(
+                &mut npz,
+                &format!("{p}adjust_mask.{}", f.adjust_masks.len())
+            ),
             "{w}: extra adjust masks exported"
         );
 
         let want_ps = get1::<i32>(&mut npz, &format!("{p}pair_src_codes"));
-        let have_ps: Option<Vec<i32>> = f.pair.as_ref().map(|c| c.src.iter().map(|&x| x as i32).collect());
+        let have_ps: Option<Vec<i32>> = f
+            .pair
+            .as_ref()
+            .map(|c| c.src.iter().map(|&x| x as i32).collect());
         assert_eq!(want_ps, have_ps, "{w}: pair_src_codes");
         let want_pd = get1::<i32>(&mut npz, &format!("{p}pair_dest_codes"));
-        let have_pd: Option<Vec<i32>> = f.pair.as_ref().map(|c| c.dest.iter().map(|&x| x as i32).collect());
+        let have_pd: Option<Vec<i32>> = f
+            .pair
+            .as_ref()
+            .map(|c| c.dest.iter().map(|&x| x as i32).collect());
         assert_eq!(want_pd, have_pd, "{w}: pair_dest_codes");
 
         let want_codes = get2::<i32>(&mut npz, &format!("{p}dynsplit.codes"));
@@ -135,7 +154,10 @@ fn check(case: &str, model: &FlowModel) {
         let want_single = get1::<u8>(&mut npz, &format!("{p}dynsplit.singleton"));
         match &f.dynamic_split {
             None => {
-                assert!(want_codes.is_none() && want_group.is_none(), "{w}: dynsplit exported");
+                assert!(
+                    want_codes.is_none() && want_group.is_none(),
+                    "{w}: dynsplit exported"
+                );
             }
             Some(d) => {
                 let have: Vec<Vec<i32>> = d.codes.iter().map(|r| r.to_vec()).collect();
@@ -158,7 +180,12 @@ fn foi_rate(
     mixing: Option<MixingMatrix>,
     contact: &str,
 ) -> Expr<Step> {
-    let mut f = ForceOfInfection::new(name, infectious, FoiKind::Frequency, param(contact).node().clone());
+    let mut f = ForceOfInfection::new(
+        name,
+        infectious,
+        FoiKind::Frequency,
+        param(contact).node().clone(),
+    );
     f.group_by = group_by;
     f.mixing = mixing;
     foi(f).unwrap()
@@ -183,7 +210,12 @@ fn basic_sir(recovery: Expr<Step>) -> FlowModel {
         ))
         .unwrap();
     model
-        .add_flow(TransitionFlow::new("recovery", sel(&state, "I"), sel(&state, "R"), recovery))
+        .add_flow(TransitionFlow::new(
+            "recovery",
+            sel(&state, "I"),
+            sel(&state, "R"),
+            recovery,
+        ))
         .unwrap();
     model
 }
@@ -194,10 +226,20 @@ fn parity_l0_p1() {
     let (state, pm) = sir();
     let mut model = FlowModel::new(pm);
     model
-        .add_flow(TransitionFlow::new("infection", sel(&state, "S"), sel(&state, "I"), 0.3))
+        .add_flow(TransitionFlow::new(
+            "infection",
+            sel(&state, "S"),
+            sel(&state, "I"),
+            0.3,
+        ))
         .unwrap();
     model
-        .add_flow(TransitionFlow::new("recovery", sel(&state, "I"), sel(&state, "R"), 0.1))
+        .add_flow(TransitionFlow::new(
+            "recovery",
+            sel(&state, "I"),
+            sel(&state, "R"),
+            0.1,
+        ))
         .unwrap();
     check("P1", &model);
 }
@@ -264,7 +306,12 @@ fn parity_l0_p5a() {
         ))
         .unwrap();
     model
-        .add_flow(TransitionFlow::new("recovery", sel(&state, "I"), sel(&state, "R"), param("gamma")))
+        .add_flow(TransitionFlow::new(
+            "recovery",
+            sel(&state, "I"),
+            sel(&state, "R"),
+            param("gamma"),
+        ))
         .unwrap();
     model.stratify(age.clone(), None).unwrap();
     model
@@ -322,8 +369,9 @@ fn tb(adjusted: bool) -> FlowModel {
         sel(&stage, "cleared"),
         param("clearance_rate"),
     );
-    clearance.adjust =
-        vec![Adjustment::multiply(param("high_focus_clearance")).where_compartment(sel(&focus, "high"))];
+    clearance.adjust = vec![
+        Adjustment::multiply(param("high_focus_clearance")).where_compartment(sel(&focus, "high")),
+    ];
     model.add_flow(clearance).unwrap();
     model
 }
@@ -342,7 +390,9 @@ fn mixing_model(matrix: Vec<f64>) -> FlowModel {
     // docs/guide/06-mixing.ipynb, build_model
     let state = prop("state", &["S", "I", "R"]);
     let age = prop("age", &["child", "adult", "elder"]);
-    let pm = PropertyMap::from_property(&state).stratify(&age, None).unwrap();
+    let pm = PropertyMap::from_property(&state)
+        .stratify(&age, None)
+        .unwrap();
     let mixing = MixingMatrix::from_array(
         age.clone(),
         NdArray::new(&[3, 3], matrix).unwrap(),
@@ -356,11 +406,22 @@ fn mixing_model(matrix: Vec<f64>) -> FlowModel {
             "infection",
             sel(&state, "S"),
             sel(&state, "I"),
-            foi_rate("foi", sel(&state, "I"), Some(age.clone()), Some(mixing), "contact_rate"),
+            foi_rate(
+                "foi",
+                sel(&state, "I"),
+                Some(age.clone()),
+                Some(mixing),
+                "contact_rate",
+            ),
         ))
         .unwrap();
     model
-        .add_flow(TransitionFlow::new("recovery", sel(&state, "I"), sel(&state, "R"), 0.2))
+        .add_flow(TransitionFlow::new(
+            "recovery",
+            sel(&state, "I"),
+            sel(&state, "R"),
+            0.2,
+        ))
         .unwrap();
     let mut ageing = TransitionFlow::new("ageing", age.present(), age.present(), 1.0);
     ageing.pairing = Some(Pairing::Chain(

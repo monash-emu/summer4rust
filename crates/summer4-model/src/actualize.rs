@@ -163,10 +163,12 @@ fn bind_adjust_masks(
     Ok(masks)
 }
 
+type LevelGroup<'a> = Vec<(&'a Adjustment, &'a Option<Box<[bool]>>)>;
+
 /// Raise if two same-level `Overwrite` masks share an edge (`_check_overwrite_overlap`).
 fn check_overwrite_overlap(adjust: &[Adjustment], masks: &Masks, edge_map: &EdgeMap) -> Result<()> {
     let mut levels: Vec<i32> = Vec::new();
-    let mut by_level: Vec<Vec<(&Adjustment, &Option<Box<[bool]>>)>> = Vec::new();
+    let mut by_level: Vec<LevelGroup<'_>> = Vec::new();
     for (adj, mask) in adjust.iter().zip(masks) {
         if !adj.is_overwrite() {
             continue;

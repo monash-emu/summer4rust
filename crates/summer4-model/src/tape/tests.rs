@@ -1063,11 +1063,11 @@ impl DynFn for MulSin {
     }
     fn vjp(&self, args: &[&[f64]], out_bar: &[&[f64]], args_bar: &mut [&mut [f64]]) {
         let (a, b) = (args[0], args[1]);
-        for i in 0..out_bar[0].len() {
+        for (i, &ob) in out_bar[0].iter().enumerate() {
             let ia = if a.len() == 1 { 0 } else { i };
             let ib = if b.len() == 1 { 0 } else { i };
-            args_bar[0][ia] += out_bar[0][i] * b[ib].sin();
-            args_bar[1][ib] += out_bar[0][i] * a[ia] * b[ib].cos();
+            args_bar[0][ia] += ob * b[ib].sin();
+            args_bar[1][ib] += ob * a[ia] * b[ib].cos();
         }
     }
 }
