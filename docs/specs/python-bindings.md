@@ -470,7 +470,7 @@ summer4's spelling so the same function body builds the summer4 model in `pypari
   `q05`, `q50`, `q95`, `mcse_mean` (numpyro `effective_sample_size`), `r_hat`, divergences, and
   wall time. ETA about 2 minutes on the laptop.
 - Assertions: per site `|mean_rs − mean_s4| ≤ 4·sqrt(mcse_rs² + mcse_s4²)`; `|sd_rs/sd_s4 − 1| ≤ 0.15`;
-  `r_hat < 1.01`; divergences ≤ 1 % of draws; the true `contact_rate = 0.5` inside the 90 % interval.
+  `r_hat < 1.01`; divergences ≤ 1 % of draws; the true `contact_rate = 0.5` within 4 posterior sds of the mean (not the 90 % interval: with one noisy dataset the truth falls outside it 10 % of the time; in the summer4 reference run it sits 1.7 sd away, just outside).
   Informational (printed, not asserted): the maximum absolute difference between the two runs'
   draws, since equal keys and near-equal gradients may keep the chains together for a while.
 - A 50-draw repeat with `chain_method="sequential"` exercises the unbatched path; its draws are
