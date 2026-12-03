@@ -135,3 +135,6 @@ trailer. See [../provenance/README.md](../provenance/README.md).
 - Dopri5 for P1's second exported run (D20).
 - An `Informational` diagnostic for calibrated time switches once jump times (card S-J) land.
 - ~~Grouped captures lacked trait labels in `to_frame()`~~ — fixed (`SaveAxis::Prop` saves now carry the property's map); the live D18 check passes.
+- `build_problem` (Python) leaks each native `Problem` (`Box::leak`) so cached tapes can borrow it.
+  That's fine for one calibration but leaks memory if many problems are built. Hold it in an `Arc` instead.
+- Run the strict P7 bench when the laptop is awake: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p7`.
