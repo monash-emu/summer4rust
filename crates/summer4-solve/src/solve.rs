@@ -1,0 +1,381 @@
+//! The forward solve: diffrax's `_integrate.loop` specialised to ODEs with `SaveAt(ts=...)`.
+
+use crate::controller::{ConstantState, PidState, clip_floor, clip_to_end};
+use crate::spec::{Method, Solution, SolveSpec, Stats, Status, StepControl};
+use crate::system::OdeSystem;
+use crate::tsit5::{A, B_ERR, C, STAGES, dense_weights};
+
+/// Where a requested save landed, recorded for the adjoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SaveRec {
+    /// Never reached (`max_steps`).
+    Unreached,
+    /// Saved from the initial state (`t0 == t1`).
+    Initial,
+    /// Interpolated inside accepted step `step` at `theta = (t - t0) / (t1 - t0)`.
+    InStep { step: usize, theta: f64 },
+}
+
+/// The record of a forward solve that the discrete adjoint replays: the accepted step times, the
+/// state at the start of every accepted step, and which step each save was interpolated in.
+///
+/// Rejected steps are not recorded: diffrax stops gradients through the step-size controller and
+/// discards rejected attempts, so only the accepted sequence matters for the gradient.
+#[derive(Clone, Debug, Default)]
+pub struct Tape {
+    pub(crate) dim: usize,
+    /// `[t0, end of step 0, end of step 1, ...]`; `h_k = ts[k + 1] - ts[k]` exactly as in the solve.
+    pub(crate) ts: Vec<f64>,
+    /// `y` at the start of each accepted step, row-major `accepted x dim`.
+    pub(crate) y_starts: Vec<f64>,
+    pub(crate) saves: Vec<SaveRec>,
+}
+
+impl Tape {
+    /// Number of accepted steps recorded.
+    pub fn accepted_steps(&self) -> usize {
+        self.ts.len().saturating_sub(1)
+    }
+
+    /// Step boundaries: the start time followed by the end time of every accepted step
+    /// (diffrax's accepted step times, `SaveAt(steps=True)`).
+    pub fn step_times(&self) -> &[f64] {
+        &self.ts
+    }
+}
+
+/// Preallocated scratch for the step loop.
+struct Bufs {
+    n: usize,
+    /// Stage increments `k_i = h f_i`, `STAGES x n`.
+    k: Vec<f64>,
+    /// Intermediate stage state.
+    ytmp: Vec<f64>,
+    /// Candidate `y1`.
+    ycand: Vec<f64>,
+    /// Error estimate.
+    yerr: Vec<f64>,
+    /// `f(t0, y0)` for the next step (FSAL), and the freshly computed `f` of the last stage.
+    f0: Vec<f64>,
+    fnew: Vec<f64>,
+}
+
+impl Bufs {
+    fn new(n: usize, method: Method) -> Self {
+        let stages = if method == Method::Tsit5 { STAGES } else { 0 };
+        Self {
+            n,
+            k: vec![0.0; stages * n],
+            ytmp: vec![0.0; n],
+            ycand: vec![0.0; n],
+            yerr: vec![0.0; n],
+            f0: vec![0.0; n],
+            fnew: vec![0.0; n],
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// One Tsit5 attempt from `(t0, y)` to `t1`; fills `k`, `ycand`, `fnew` and (if `want_err`) `yerr`.
+fn tsit5_step<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    b: &mut Bufs,
+    t0: f64,
+    t1: f64,
+    y: &[f64],
+    first: bool,
+    want_err: bool,
+    evals: &mut usize,
+) {
+    let n = b.n;
+    let h = t1 - t0;
+    if first {
+        sys.rhs(ws, t0, y, &mut b.f0);
+        *evals += 1;
+    }
+    for m in 0..n {
+        b.k[m] = b.f0[m] * h;
+    }
+    for i in 1..STAGES {
+        // diffrax: `jnp.where(c_i == 1, t1, t0 + c_i * dt)`.
+        let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
+        let target = if i == STAGES - 1 {
+            &mut b.ycand
+        } else {
+            &mut b.ytmp
+        };
+        for m in 0..n {
+            let mut acc = A[i][0] * b.k[m];
+            for j in 1..i {
+                acc += A[i][j] * b.k[j * n + m];
+            }
+            target[m] = y[m] + acc;
+        }
+        sys.rhs(ws, ti, target, &mut b.fnew);
+        *evals += 1;
+        for m in 0..n {
+            b.k[i * n + m] = b.fnew[m] * h;
+        }
+    }
+    if want_err {
+        for m in 0..n {
+            let mut acc = B_ERR[0] * b.k[m];
+            for (i, w) in B_ERR.iter().enumerate().skip(1) {
+                acc += w * b.k[i * n + m];
+            }
+            // `_integrate.py`: NaN error estimates become inf.
+            b.yerr[m] = if acc.is_nan() { f64::INFINITY } else { acc };
+        }
+    }
+}
+
+/// One explicit Euler attempt.
+fn euler_step<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    b: &mut Bufs,
+    t0: f64,
+    t1: f64,
+    y: &[f64],
+    evals: &mut usize,
+) {
+    let h = t1 - t0;
+    sys.rhs(ws, t0, y, &mut b.fnew);
+    *evals += 1;
+    for m in 0..b.n {
+        b.ycand[m] = y[m] + b.fnew[m] * h;
+    }
+}
+
+fn invalid(spec: &SolveSpec, dim: usize, why: &'static str) -> Solution {
+    Solution {
+        ts: vec![f64::INFINITY; spec.save_ts.len()],
+        ys: vec![f64::INFINITY; spec.save_ts.len() * dim],
+        dim,
+        stats: Stats::default(),
+        status: Status::InvalidSpec(why),
+        t_final: spec.t0,
+        y_final: vec![f64::INFINITY; dim],
+    }
+}
+
+fn validate(spec: &SolveSpec, n: usize, y0: &[f64]) -> Result<(), &'static str> {
+    if y0.len() != n {
+        return Err("y0.len() != sys.dim()");
+    }
+    if !(spec.t0.is_finite() && spec.t1.is_finite()) || spec.t1 < spec.t0 {
+        return Err("need finite t0 <= t1 (forward integration only)");
+    }
+    if !(spec.dt0.is_finite() && spec.dt0 > 0.0) {
+        return Err("dt0 must be finite and positive");
+    }
+    if spec.method == Method::Euler && matches!(spec.control, StepControl::Pid(_)) {
+        return Err("Euler has no error estimate: use StepControl::Constant");
+    }
+    let mut prev = spec.t0;
+    for &t in &spec.save_ts {
+        if !(t >= prev && t <= spec.t1) {
+            return Err("save_ts must be non-decreasing and lie within [t0, t1]");
+        }
+        prev = t;
+    }
+    Ok(())
+}
+
+pub(crate) fn solve_impl<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    y0: &[f64],
+    spec: &SolveSpec,
+    mut tape: Option<&mut Tape>,
+) -> Solution {
+    let n = sys.dim();
+    if let Err(why) = validate(spec, n, y0) {
+        return invalid(spec, n, why);
+    }
+    let n_save = spec.save_ts.len();
+    let mut out_ts = vec![f64::INFINITY; n_save];
+    let mut out_ys = vec![f64::INFINITY; n_save * n];
+    let mut stats = Stats::default();
+    let mut y = y0.to_vec();
+    let mut b = Bufs::new(n, spec.method);
+
+    if let Some(tp) = tape.as_deref_mut() {
+        tp.dim = n;
+        tp.ts.clear();
+        tp.ts.push(spec.t0);
+        tp.y_starts.clear();
+        tp.saves.clear();
+        tp.saves.resize(n_save, SaveRec::Unreached);
+    }
+
+    // diffrax: if t0 == t1 the loop is skipped and every save holds y0.
+    if spec.t0 == spec.t1 {
+        for i in 0..n_save {
+            out_ts[i] = spec.save_ts[i];
+            out_ys[i * n..(i + 1) * n].copy_from_slice(y0);
+        }
+        if let Some(tp) = tape.as_deref_mut() {
+            tp.saves.fill(SaveRec::Initial);
+        }
+        return Solution {
+            ts: out_ts,
+            ys: out_ys,
+            dim: n,
+            stats,
+            status: Status::Success,
+            t_final: spec.t0,
+            y_final: y,
+        };
+    }
+
+    let t_end = spec.t1;
+    let floor = clip_floor(t_end);
+    let mut pid_state = PidState::new();
+    let (mut const_state, mut tnext) = match &spec.control {
+        StepControl::Pid(pid) => (None, pid.initial_t1(spec.t0, spec.dt0, t_end)),
+        StepControl::Constant => {
+            let (st, first) = ConstantState::new(spec.t0, t_end, spec.dt0);
+            (Some(st), first)
+        }
+    };
+    tnext = tnext.min(t_end);
+    let mut tprev = spec.t0;
+    let mut first = true;
+    let mut save_idx = 0usize;
+    let mut steps = 0usize;
+    let adaptive = matches!(spec.control, StepControl::Pid(_));
+
+    while tprev < t_end && steps < spec.max_steps {
+        match spec.method {
+            Method::Tsit5 => tsit5_step(
+                sys,
+                ws,
+                &mut b,
+                tprev,
+                tnext,
+                &y,
+                first,
+                adaptive,
+                &mut stats.rhs_evals,
+            ),
+            Method::Euler => euler_step(sys, ws, &mut b, tprev, tnext, &y, &mut stats.rhs_evals),
+        }
+
+        let (keep, next_t0, next_t1) = match (&spec.control, const_state.as_mut()) {
+            (StepControl::Pid(pid), _) => {
+                let a = pid.adapt(&mut pid_state, tprev, tnext, &y, &b.ycand, &b.yerr);
+                (a.keep, a.next_t0, a.next_t1)
+            }
+            (StepControl::Constant, Some(cs)) => (true, tnext, cs.adapt()),
+            (StepControl::Constant, None) => unreachable!("constant state is set for Constant"),
+        };
+        let new_tprev = next_t0.min(t_end);
+        let new_tnext = clip_to_end(new_tprev, next_t1, t_end, floor, keep);
+        steps += 1;
+
+        if keep {
+            stats.accepted += 1;
+            // Saves: every pending time up to this step's end, interpolated on [tprev, tnext].
+            while save_idx < n_save && spec.save_ts[save_idx] <= tnext {
+                let t = spec.save_ts[save_idx];
+                let theta = if tprev == tnext {
+                    0.0
+                } else {
+                    (t - tprev) / (tnext - tprev)
+                };
+                let row = &mut out_ys[save_idx * n..(save_idx + 1) * n];
+                match spec.method {
+                    Method::Tsit5 => {
+                        let w = dense_weights(theta);
+                        for m in 0..n {
+                            let mut acc = w[0] * b.k[m];
+                            for (i, wi) in w.iter().enumerate().skip(1) {
+                                acc += wi * b.k[i * n + m];
+                            }
+                            row[m] = y[m] + acc;
+                        }
+                    }
+                    Method::Euler => {
+                        for m in 0..n {
+                            row[m] = y[m] + theta * (b.ycand[m] - y[m]);
+                        }
+                    }
+                }
+                out_ts[save_idx] = t;
+                if let Some(tp) = tape.as_deref_mut() {
+                    tp.saves[save_idx] = SaveRec::InStep {
+                        step: stats.accepted - 1,
+                        theta,
+                    };
+                }
+                save_idx += 1;
+            }
+            if let Some(tp) = tape.as_deref_mut() {
+                tp.y_starts.extend_from_slice(&y);
+                tp.ts.push(tnext);
+            }
+            y.copy_from_slice(&b.ycand);
+            if spec.method == Method::Tsit5 {
+                // FSAL: the last stage's f is the next step's first stage.
+                std::mem::swap(&mut b.f0, &mut b.fnew);
+            }
+            first = false;
+        } else {
+            stats.rejected += 1;
+        }
+        tprev = new_tprev;
+        tnext = new_tnext;
+    }
+
+    let status = if tprev < t_end {
+        Status::MaxStepsReached
+    } else {
+        Status::Success
+    };
+    Solution {
+        ts: out_ts,
+        ys: out_ys,
+        dim: n,
+        stats,
+        status,
+        t_final: tprev,
+        y_final: y,
+    }
+}
+
+/// Solve `dy/dt = f(t, y)` from `y0`, reproducing diffrax's step sequence, saves and failure
+/// behaviour (`throw=False`).
+///
+/// `ws` is the system's own workspace (see [`OdeSystem::workspace`]). All scratch for the step loop
+/// is allocated before the first step; the loop itself does not allocate.
+pub fn solve<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    y0: &[f64],
+    spec: &SolveSpec,
+) -> Solution {
+    solve_impl(sys, ws, y0, spec, None)
+}
+
+/// Like [`solve`], also recording the [`Tape`] that [`crate::adjoint`] replays.
+///
+/// The tape grows by amortised doubling (one reservation for up to 4096 steps up front), so this
+/// variant can allocate a few times during a long solve; [`solve`] never does.
+pub fn solve_with_tape<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    y0: &[f64],
+    spec: &SolveSpec,
+) -> (Solution, Tape) {
+    let est = spec.max_steps.min(4096);
+    let mut tape = Tape {
+        dim: sys.dim(),
+        ts: Vec::with_capacity(est + 1),
+        y_starts: Vec::with_capacity(est * sys.dim()),
+        saves: Vec::new(),
+    };
+    let sol = solve_impl(sys, ws, y0, spec, Some(&mut tape));
+    (sol, tape)
+}
