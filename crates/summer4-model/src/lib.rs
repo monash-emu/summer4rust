@@ -10,6 +10,7 @@ pub mod compiled;
 pub mod diagnostics;
 pub mod error;
 pub mod flow;
+pub mod grad;
 pub mod init;
 pub mod join;
 pub mod lower;
@@ -27,6 +28,7 @@ pub use compiled::CompiledModel;
 pub use diagnostics::{Diagnostic, DiscontinuityOn, HardSource, JumpSource, RootLoc, Severity};
 pub use error::ModelError;
 pub use flow::{EntryFlow, ExitFlow, Flow, FlowEdges, FlowKind, PairCodes, TransitionFlow};
+pub use grad::{Grad, RunTape};
 pub use init::{
     HostInit, InitError, InitProgram, InitSplit, InitWeight, InitWeights, InitialPopulation,
     Lowered, TableSource, lower_basic,

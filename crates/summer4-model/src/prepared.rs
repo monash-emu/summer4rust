@@ -180,6 +180,21 @@ impl<'m> Prepared<'m> {
     /// owns that cotangent. With the model's own initial population (`prepare`), `y0_bar` seeds
     /// the adjoint of the `y0` slot.
     pub fn run_vjp(&self, h_bar: &[f64], y0_bar: &[f64]) -> Vec<f64> {
+        self.run_vjp_full(h_bar, y0_bar, &[])
+    }
+
+    /// Whether `y0` was supplied by the caller (`prepare` with `Some(y0)`), so its cotangent is
+    /// the caller's business.
+    pub fn y0_is_explicit(&self) -> bool {
+        self.y0_explicit
+    }
+
+    /// [`Prepared::run_vjp`] with a cotangent on the closed roots as well (`closed_bar` is
+    /// [`Prepared::closed`]-shaped, or empty for none).
+    ///
+    /// # Panics
+    /// If `h_bar`, `y0_bar` (when it is used) or a non-empty `closed_bar` has the wrong length.
+    pub fn run_vjp_full(&self, h_bar: &[f64], y0_bar: &[f64], closed_bar: &[f64]) -> Vec<f64> {
         let rl = self.model.run_layout();
         assert_eq!(h_bar.len(), self.h.len(), "h_bar has the wrong length");
         let mut adj = vec![0.0; self.run_ws.len()];
@@ -194,6 +209,20 @@ impl<'m> Prepared<'m> {
             assert_eq!(y0_bar.len(), s.n(), "y0_bar has the wrong length");
             for i in 0..s.n() {
                 adj[s.at(i)] += y0_bar[i];
+            }
+        }
+        if !closed_bar.is_empty() {
+            assert_eq!(
+                closed_bar.len(),
+                self.closed.len(),
+                "closed_bar has the wrong length"
+            );
+            let mut o = 0;
+            for s in &rl.closed {
+                for i in 0..s.n() {
+                    adj[s.at(i)] += closed_bar[o + i];
+                }
+                o += s.n();
             }
         }
         self.model.run_tape().reverse(&self.run_ws, &mut adj);
