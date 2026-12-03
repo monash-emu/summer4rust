@@ -768,9 +768,22 @@ dependencies = [
  "ndarray-npy",
  "serde_json",
  "summer4-expr",
+ "summer4-parity",
  "summer4-solve",
  "summer4-taxonomy",
  "thiserror",
+]
+
+[[package]]
+name = "summer4-parity"
+version = "0.0.0"
+dependencies = [
+ "ndarray",
+ "ndarray-npy",
+ "serde_json",
+ "summer4-expr",
+ "summer4-model",
+ "summer4-taxonomy",
 ]
 
 [[package]]

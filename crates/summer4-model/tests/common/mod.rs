@@ -2,22 +2,14 @@
 //! Shared helpers for the integration tests.
 
 pub mod grad;
-pub mod models;
-pub mod npz;
+
+pub use summer4_parity::{prop, sel};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use summer4_model::{FlowEdges, SplitSpec, SplitValue};
-use summer4_taxonomy::{Property, PropertyMap, Selector};
-
-pub fn prop(name: &str, traits: &[&str]) -> Property {
-    Property::new(name, traits.iter().copied()).unwrap()
-}
-
-pub fn sel(p: &Property, t: &str) -> Selector {
-    p.sel(t).unwrap()
-}
+use summer4_taxonomy::{Property, PropertyMap};
 
 /// `state` x `age`, stratified in place (`PropertyMap.from_property(state).stratify(age)`).
 pub fn sir_age() -> (Property, Property, PropertyMap) {

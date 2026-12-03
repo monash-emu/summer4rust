@@ -4,24 +4,17 @@
 //! Also checks the `InitY0` gradient against central finite differences on parameter-dependent
 //! variants of P5 and P7.
 mod common;
-#[path = "common/parity_models.rs"]
-mod parity_models;
 
 use std::fs::File;
-use std::path::PathBuf;
 
 use common::*;
 use ndarray::{Array1, Array2, OwnedRepr};
 use ndarray_npy::NpzReader;
 use summer4_expr::{ParamLayout, param};
 use summer4_model::{FlowModel, InitSplit, InitWeight, InitWeights, InitialPopulation};
+use summer4_parity::models::*;
+use summer4_parity::npz::{case_dir, has};
 use summer4_taxonomy::{PropertyMap, Selector};
-
-fn case_dir(case: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../parity/refs/models")
-        .join(case)
-}
 
 fn check(case: &str, model: &FlowModel) {
     let dir = case_dir(case);
@@ -60,12 +53,6 @@ fn check(case: &str, model: &FlowModel) {
         runs.len()
     );
 
-    let has = |npz: &mut NpzReader<File>, k: &str| {
-        npz.names()
-            .unwrap()
-            .iter()
-            .any(|n| n.trim_end_matches(".npy") == k)
-    };
     if has(&mut npz, "L0.init.member") {
         let host = &prog.host;
         let (n, m, e) = (host.plan.n, host.plan.n_props, host.plan.n_base);
@@ -92,44 +79,41 @@ fn check(case: &str, model: &FlowModel) {
 
 #[test]
 fn parity_l1_y0_p1() {
-    check("P1", &parity_models::p1());
+    check("P1", &p1());
 }
 
 #[test]
 fn parity_l1_y0_p2() {
-    check("P2", &parity_models::p2());
+    check("P2", &p2());
 }
 
 #[test]
 fn parity_l1_y0_p5a() {
-    check("P5a", &parity_models::p5a());
+    check("P5a", &p5a());
 }
 
 #[test]
 fn parity_l1_y0_p5b() {
-    check("P5b", &parity_models::tb(false));
+    check("P5b", &tb(false));
 }
 
 #[test]
 fn parity_l1_y0_p5b_adjust() {
-    check("P5b_adjust", &parity_models::tb(true));
+    check("P5b_adjust", &tb(true));
 }
 
 #[test]
 fn parity_l1_y0_p6() {
-    check(
-        "P6_proportionate",
-        &parity_models::mixing_model(vec![1.0; 9]),
-    );
+    check("P6_proportionate", &mixing_model(vec![1.0; 9]));
     check(
         "P6_assortative",
-        &parity_models::mixing_model(vec![0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8]),
+        &mixing_model(vec![0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8]),
     );
 }
 
 #[test]
 fn parity_l1_y0_p7() {
-    check("P7", &parity_models::p7());
+    check("P7", &p7());
 }
 
 // ---- gradient of InitY0 against central finite differences

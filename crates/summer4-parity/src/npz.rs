@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use ndarray::{Array2, OwnedRepr};
 use ndarray_npy::NpzReader;
 
+/// An open `arrays.npz` of a parity case.
 pub type Npz = NpzReader<File>;
 
+/// The directory of a parity case under `parity/refs/models`.
 pub fn case_dir(case: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../parity/refs/models")
@@ -27,6 +29,7 @@ pub fn open_case(case: &str) -> Option<(serde_json::Value, Npz)> {
     Some((meta, npz))
 }
 
+/// Whether the archive holds the array `key`.
 pub fn has(npz: &mut Npz, key: &str) -> bool {
     npz.names()
         .unwrap()
@@ -34,6 +37,7 @@ pub fn has(npz: &mut Npz, key: &str) -> bool {
         .any(|n| n.trim_end_matches(".npy") == key)
 }
 
+/// An array of any rank, flattened row-major (`None` if absent).
 pub fn get1<T: ndarray_npy::ReadableElement + Clone>(npz: &mut Npz, key: &str) -> Option<Vec<T>> {
     if !has(npz, key) {
         return None;
@@ -61,6 +65,7 @@ pub fn get_rows(npz: &mut Npz, key: &str, n: usize) -> Option<Vec<Vec<f64>>> {
     )
 }
 
+/// A 2-d array as its rows (`None` if absent).
 pub fn get2<T: ndarray_npy::ReadableElement + Clone>(
     npz: &mut Npz,
     key: &str,

@@ -12,16 +12,14 @@
 //!   differences.
 //! * Hand-computed `dy`, mass conservation and the alignment errors.
 mod common;
-#[path = "common/parity_models.rs"]
-mod parity_models;
 
 use common::grad::*;
-use common::models::*;
 use common::*;
 use summer4_expr::{
     FlowReduce, ParamPath, flow_ref, gaussian_pulse, hard, param, reduce, reduce_by, time, where_,
 };
 use summer4_model::{CompileOptions, EntryFlow, FlowModel, ModelError, TransitionFlow};
+use summer4_parity::models::*;
 use summer4_solve::OdeSystem;
 use summer4_taxonomy::Property;
 
@@ -312,23 +310,15 @@ fn hoisting_is_the_frontier_of_run_stage_values() {
 // ---- card M4: force of infection
 
 fn p2_case() -> Case {
-    case(
-        &parity_models::p2(),
-        &[("contact_rate", 0.5), ("recovery_rate", 0.2)],
-        21,
-    )
+    case(&p2(), &[("contact_rate", 0.5), ("recovery_rate", 0.2)], 21)
 }
 
 fn p6_case(matrix: Vec<f64>) -> Case {
-    case(
-        &parity_models::mixing_model(matrix),
-        &[("contact_rate", 0.6)],
-        23,
-    )
+    case(&mixing_model(matrix), &[("contact_rate", 0.6)], 23)
 }
 
 fn p7_case() -> Case {
-    case(&parity_models::p7(), &[("contact_rate", 0.5)], 25)
+    case(&p7(), &[("contact_rate", 0.5)], 25)
 }
 
 const ASSORTATIVE: [f64; 9] = [0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8];

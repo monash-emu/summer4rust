@@ -12,15 +12,10 @@
 //! Covered: P1, P2, P3, P5a, P5b, P5b_adjust, P6 (proportionate and assortative), P7.
 //! Skips when `parity/refs/models/<case>` is absent. Run with `-- --nocapture` for the maximum
 //! relative errors.
-mod common;
-#[path = "common/parity_models.rs"]
-mod parity_models;
-
-use common::models::*;
-use common::npz::*;
-use common::*;
 use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
 use summer4_model::{CompileOptions, FlowModel};
+use summer4_parity::models::*;
+use summer4_parity::npz::*;
 use summer4_solve::OdeSystem;
 
 const L1_RTOL: f64 = 1e-14;
@@ -144,12 +139,12 @@ fn check(case: &str, model: &FlowModel) {
 
 #[test]
 fn parity_l1_l2_p1() {
-    check("P1", &parity_models::p1());
+    check("P1", &p1());
 }
 
 #[test]
 fn parity_l1_l2_p2() {
-    check("P2", &parity_models::p2());
+    check("P2", &p2());
 }
 
 #[test]
@@ -159,32 +154,29 @@ fn parity_l1_l2_p3() {
 
 #[test]
 fn parity_l1_l2_p5a() {
-    check("P5a", &parity_models::p5a());
+    check("P5a", &p5a());
 }
 
 #[test]
 fn parity_l1_l2_p5b() {
-    check("P5b", &parity_models::tb(false));
+    check("P5b", &tb(false));
 }
 
 #[test]
 fn parity_l1_l2_p5b_adjust() {
-    check("P5b_adjust", &parity_models::tb(true));
+    check("P5b_adjust", &tb(true));
 }
 
 #[test]
 fn parity_l1_l2_p6() {
-    check(
-        "P6_proportionate",
-        &parity_models::mixing_model(vec![1.0; 9]),
-    );
+    check("P6_proportionate", &mixing_model(vec![1.0; 9]));
     check(
         "P6_assortative",
-        &parity_models::mixing_model(vec![0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8]),
+        &mixing_model(vec![0.8, 0.15, 0.05, 0.1, 0.8, 0.1, 0.05, 0.15, 0.8]),
     );
 }
 
 #[test]
 fn parity_l1_l2_p7() {
-    check("P7", &parity_models::p7());
+    check("P7", &p7());
 }

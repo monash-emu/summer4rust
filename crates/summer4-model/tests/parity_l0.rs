@@ -8,14 +8,11 @@
 //! `parity/README.md`: `meta.json` `flow_order`; `arrays.npz` `L0.pmap.codes` and
 //! `L0.flow.<f>.{src_idx,dest_idx,weight,scale,adjust_mask.<k>,pair_src_codes,pair_dest_codes,
 //! dynsplit.codes,dynsplit.group,dynsplit.singleton}`. The model builders are shared with the
-//! L1-L2 tests (`tests/common/models.rs`).
-mod common;
-
-use common::models::*;
-use common::npz::*;
+//! L1-L2 tests (`summer4-parity`'s `models` module).
 use ndarray::{Array2, OwnedRepr};
-use summer4_expr::{Expr, param};
 use summer4_model::{CompileOptions, FlowModel};
+use summer4_parity::models::*;
+use summer4_parity::npz::*;
 
 fn close(a: &[f64], b: &[f64], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: length");
@@ -129,12 +126,12 @@ fn parity_l0_p1() {
 
 #[test]
 fn parity_l0_p2() {
-    check("P2", &basic_sir(param("recovery_rate").up()));
+    check("P2", &p2());
 }
 
 #[test]
 fn parity_l0_p7() {
-    check("P7", &basic_sir(Expr::from(0.2)));
+    check("P7", &p7());
 }
 
 #[test]
