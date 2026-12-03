@@ -66,9 +66,15 @@ Order: 1a and 1b first (they unblock everything else), then 1c and 1d.
 - 1c: 67 tests, with L0 property-map parity on every exported case.
 - 1d: Enzyme correct in every probe, about 1.12x the hand-written VJP's cost (indicative).
 
-Open item: the solver references' accepted step *times* differ from ours by up to 2.5e-9
-relative, while states agree to 1e-14. The exporter's step-recording solve is suspect; check it
-before tightening the step-time tolerance.
+Resolved: the solver references' accepted step *times* differ from ours by up to 2.5e-9
+relative, while states agree to 1e-14. The cause is not our solver. Two runs of the same JAX
+reference code in separate processes disagree by up to 5.6e-10 relative: XLA:CPU reductions are not
+bitwise reproducible, and the PID controller amplifies the rounding noise into step times. Step
+times are compared at rtol 1e-7 and step counts exactly.
+
+Note for card O2: JAX's `betaln` (the b ≥ 8 branch, `algdiv`) differs from the exact value by up to
+6.9e-5 relative. NegativeBinomial2 parity therefore needs a verbatim port of JAX's algorithm, not an
+exact `betaln`.
 
 ### Phase 2: expressions and models (D1–D3 decided)
 
