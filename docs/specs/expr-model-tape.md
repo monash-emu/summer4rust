@@ -176,11 +176,11 @@ disagree. Partials reproduce JAX's JVP rules (ties and zeros included):
 | Add / Sub | `a+b` / `a-b` | `(1, 1)` / `(1, -1)` | |
 | Mul | `a*b` | `(b, a)` | |
 | Div | `a/b` | `(1/b, -a/(b*b))` | |
-| Pow | `a.powf(b)` | `∂a = if b==0 {0} else {b * a.powf(b-1)}`; `∂b = if a==0 {0} else {a.ln() * f}` | JAX `_pow_jvp_lhs/_rhs`; `a<0`, non-integer `b` → NaN |
+| Pow | `a.powf(b)` | `∂a = if b==0 {0} else {b * a.powf(b-1)}`; `∂b = if a==0 {0} else {a.ln() * f}` | JAX `_pow_jvp_lhs` / `_pow_jvp_rhs`; `a<0`, non-integer `b` → NaN. **Intended deviation (decision 0005):** for a float exponent JAX has no zero case in `∂a`, so at `a = 0, b = 0` it gives `0·0^(−1)` = NaN; summer4rust gives 0, the true derivative of the constant `a^0`. Everywhere else the two agree (`∂b` at `a = 0` is `ln(1)·f = 0` in JAX too) |
 | Maximum | NaN if either is NaN, else larger | `a>b:(1,0)`, `a<b:(0,1)`, `a==b:(0.5,0.5)` | JAX `_balanced_eq`; **not** `f64::max` (which drops NaN) |
 | Minimum | mirror of Maximum | mirror | |
 
-Open check against the pinned jax (parity env): the two `Pow` zero cases and the 0.5 tie split.
+Checked against jax 0.6.2 (`jax/_src/lax/lax.py` `_pow_jvp_lhs`, `_pow_jvp_rhs`, `_balanced_eq`), 2026-12-04: the `Pow` rules (with the one deviation noted) and the 0.5 tie split. `jnp.clip` is `maximum(lo, x)` then `minimum(hi, x)`, so the tie rule applies to it. Re-check when the parity environment pins its jax.
 
 ### 2.4 `scalar.rs` — the `Scalar` trait
 
@@ -733,7 +733,7 @@ else: i = clamp(searchsorted_right(xp, x), 1, n-1)            // count of xp[j] 
 ```
 VJP: `x < xp[0]` → `fp̄[0] += v`; `x > xp[n-1]` → `fp̄[n-1] += v`; `dx0` → `fp̄[i-1] += v`; else
 with `r = δ/dx`: `fp̄[i-1] += v(1−r)`, `fp̄[i] += v·r`, `x̄ += v·d/dx`, `xp̄[i-1] += v·d(r−1)/dx`,
-`xp̄[i] += −v·d·r/dx`. (`x̄` sums over columns.) To verify against the pinned jax source.
+`xp̄[i] += −v·d·r/dx`. (`x̄` sums over columns.) The forward was checked against jax 0.6.2 `_interp` (`jax/_src/numpy/lax_numpy.py`), 2026-12-04.
 
 ### 5.4 Interp, step (`compiled.py:267-269`)
 
@@ -756,8 +756,8 @@ VJP (interior): `y0̄ += v(1−b)`, `y1̄ += v·b`; `gb = v·(y1−y0)·sc·s·g
 - `TableInterp{kind, times (const), table (const T×K), x, out K}`: §5.3–5.5 per column with
   constant knots; VJP `x̄` only.
 - `Lookup{table, rows, row_len, clamp, index, out}` (`compiled.py:462-468`): `i = trunc(index.re())`
-  as integer (NaN → 0; to verify); `clamp`: `i = clamp(i, 0, rows−1)`; not clamp: `−rows ≤ i < 0` →
-  `i + rows`, out of range → NaN row (JAX `take` fill mode; to verify). `out = table[i·row_len ..]`.
+  as integer (NaN → 0, XLA's float-to-int conversion; to confirm on the pinned version); `clamp`: `i = clamp(i, 0, rows−1)`; not clamp: `−rows ≤ i < 0` →
+  `i + rows`, out of range → NaN row (JAX `take` default `mode="fill"`, NaN fill for floats; confirmed in jax 0.6.2 `jax/_src/numpy/indexing.py`; the negative-index wrap is to confirm). `out = table[i·row_len ..]`.
   VJP: `tablē[i·row_len + j] += v[j]`; none to `index`.
 
 ### 5.7 MatVec, RowNormalize
@@ -947,7 +947,7 @@ follows `Output._combine_outputs` (`output.py:342-362`).
 1. ~~`rhs_vjp`/`save_vjp` accumulation contract~~ settled: both cotangents accumulate (§6.2).
 2. ~~The solve crate's save hook~~ settled: no hook; saves are applied outside the solver (§6.2).
 3. Exporter names (lane 1b), proposed: per flow `flows/<name>/{src_idx,dest_idx,weight,scale,adjust_mask_<k>,pair_src_codes,pair_dest_codes,dyn_codes,dyn_group,dyn_singleton}`, `meta.order`, `hoisted/<k>` with `meta.hoist_nodes`, `y0`, `vf/{t,y,dy}`, `vf/flow/<name>`; node table format for the loader.
-4. Verify against the pinned jax: `jnp.interp` ε test (§5.3), `take` fill mode and NaN→int cast (§5.6), `pow` and `max` JVP special cases (§2.3).
+4. Mostly resolved against jax 0.6.2, 2026-12-04: `jnp.interp`, `take` fill mode, `pow`/`max` JVPs. JAX's float-exponent `pow` gives NaN for `∂a` at `a = b = 0`; summer4rust keeps 0 as an intended deviation (§2.3). Remaining: the NaN→int cast and negative `take` indices (§5.6), and a re-check on the parity environment's pinned jax.
 5. `Dual64` only (one tangent) in the MVP, or `DualVec64<N>` for Jacobian columns?
 6. Extra-parameter policy (N16).
 7. How Python users ship their own registry functions: built-ins only in the MVP wheel, or a
