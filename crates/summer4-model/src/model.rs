@@ -11,6 +11,7 @@ use crate::actualize::actualize;
 use crate::adjust::Adjustment;
 use crate::error::ModelError;
 use crate::flow::{Flow, FlowEdges};
+use crate::init::InitialPopulation;
 use crate::topo::{CaptureInfo, check_flow_stages, collect_captures, topo_sort};
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -66,6 +67,8 @@ impl Default for CompileOptions {
 pub struct FlowModel {
     pmap: Arc<PropertyMap>,
     flows: Vec<Flow>,
+    /// Initial population (set by `set_initial_population` in `init.rs`).
+    pub(crate) init: Option<InitialPopulation>,
 }
 
 /// Every flow of a model resolved against its map, in topological order, with capture metadata.
@@ -94,6 +97,7 @@ impl FlowModel {
         FlowModel {
             pmap: Arc::new(pmap),
             flows: Vec::new(),
+            init: None,
         }
     }
 

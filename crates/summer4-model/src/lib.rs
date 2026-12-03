@@ -8,6 +8,7 @@ pub mod actualize;
 pub mod adjust;
 pub mod error;
 pub mod flow;
+pub mod init;
 pub mod join;
 pub mod model;
 pub mod split;
@@ -18,6 +19,10 @@ pub use actualize::{CHAIN_RATE_PRECEDENCE, actualize, entry_group_property};
 pub use adjust::{Adjustment, canonical_adjustments};
 pub use error::ModelError;
 pub use flow::{EntryFlow, ExitFlow, Flow, FlowEdges, FlowKind, PairCodes, TransitionFlow};
+pub use init::{
+    HostInit, InitError, InitProgram, InitSplit, InitWeight, InitWeights, InitialPopulation,
+    Lowered, TableSource, lower_basic,
+};
 pub use join::{
     ChainRate, EdgeArrays, Pairing, TraitChain, TraitMatrix, check_strict_pairing, identity_join,
     join_with_pairing,
