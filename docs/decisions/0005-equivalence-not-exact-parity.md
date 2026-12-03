@@ -33,6 +33,13 @@ summer4rust and summer4 are **equivalent** when each of the following holds.
 4. **Gradients are correct, and agree.** Correctness is shown on summer4rust alone, by finite
    differences, dual numbers and the adjoint identity. Agreement with `jax.grad` is checked to the
    same envelope as in item 3, applied to the gradient.
+   - For vector gradients (many parameters whose components differ by orders of magnitude), the
+     envelope uses the effective scale `max(|g_i|, 1e-3·‖g‖∞)` per component.
+   - Where summer4's own gradient error against the high-accuracy truth already exceeds the
+     envelope, agreement for that component is reported, not asserted. Accuracy
+     (`err_rust ≤ max(1.5·err_jax, envelope)`) and the finite-difference check still bind. First
+     seen on P9-linear, whose 14 interior kinks leave both libraries about 1e-5 off the exact
+     gradient for the late knots (card R9a, 2026-12-04).
 5. **Inference is unchanged.** This is the test that matters for calibration. For each likelihood
    case:
    - Importance-weight the summer4 posterior draws by `Δ = logp_rust − logp_jax`. The IS efficiency
