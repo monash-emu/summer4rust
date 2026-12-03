@@ -43,6 +43,9 @@ impl Tape {
     /// Run the tape forward. Inputs must already be written into `ws` (see [`Tape::new_ws`]).
     pub fn forward<S: Scalar>(&self, ws: &mut [S]) {
         for ins in self.instrs.iter() {
+            #[cfg(feature = "tape-profile")]
+            super::profile::timed(ins, false, || self.forward_one(ins, ws));
+            #[cfg(not(feature = "tape-profile"))]
             self.forward_one(ins, ws);
         }
     }

@@ -245,5 +245,30 @@ fn timing_p9() {
         println!(
             "TIMING {case}: log_likelihood {f_ms:.3} ms; log_likelihood_and_grad {g_ms:.3} ms"
         );
+        #[cfg(feature = "tape-profile")]
+        {
+            use summer4_model::tape::profile;
+            profile::reset();
+            let reps = 20;
+            for _ in 0..reps {
+                std::hint::black_box(p.log_likelihood_and_grad(&theta).unwrap());
+            }
+            let mut rows = profile::snapshot();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.fwd_ns + r.rev_ns));
+            let total: u64 = rows.iter().map(|r| r.fwd_ns + r.rev_ns).sum();
+            println!("PROFILE {case} (per gradient, {reps} reps; timers inflate tiny instrs)");
+            println!("PROFILE kind fwd_calls fwd_us rev_calls rev_us pct_of_instr_time");
+            for r in rows.iter().take(14) {
+                println!(
+                    "PROFILE {:<14} {:>8} {:>9.1} {:>8} {:>9.1} {:>6.1}%",
+                    r.kind,
+                    r.fwd_calls / reps,
+                    r.fwd_ns as f64 / 1e3 / reps as f64,
+                    r.rev_calls / reps,
+                    r.rev_ns as f64 / 1e3 / reps as f64,
+                    100.0 * (r.fwd_ns + r.rev_ns) as f64 / total as f64
+                );
+            }
+        }
     }
 }

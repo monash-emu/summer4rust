@@ -14,6 +14,8 @@ mod init_kernel;
 mod instr;
 mod interp;
 mod plan;
+#[cfg(feature = "tape-profile")]
+pub mod profile;
 mod reverse;
 #[cfg(test)]
 mod testkit;

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Outputs of a summer4rust run: the Output type, its post kernels with VJPs, and (later) likelihoods."
 
+[features]
+# Forwards summer4-model's tape profiler; timing_p9 prints the table.
+tape-profile = ["summer4-model/tape-profile"]
+
 [dependencies]
 summer4-taxonomy = { path = "../summer4-taxonomy" }
 summer4-expr = { path = "../summer4-expr" }
