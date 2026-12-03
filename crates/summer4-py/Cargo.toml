@@ -1,0 +1,26 @@
+[package]
+name = "summer4-py"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PyO3 bindings: the `summer4rust` Python package over the Rust crates."
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# No Rust tests (they would need an interpreter at run time); the tests are pytest.
+test = false
+doctest = false
+
+# `extension-module` linking is switched on by maturin (PYO3_BUILD_EXTENSION_MODULE), never here,
+# so `cargo build/test/clippy --workspace` link against the pixi Python.
+[dependencies]
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
+numpy = "0.29"
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+summer4-expr = { path = "../summer4-expr" }
+summer4-model = { path = "../summer4-model" }
+summer4-solve = { path = "../summer4-solve" }
+summer4-outputs = { path = "../summer4-outputs" }

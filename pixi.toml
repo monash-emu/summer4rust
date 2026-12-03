@@ -67,6 +67,29 @@ enzyme-bench-build ={ cmd = "bash experiments/enzyme-probe/scripts/run.sh cargo 
 enzyme-bench = { cmd = "bash experiments/enzyme-probe/scripts/run.sh bash scripts/bench.sh", description = "Run the prebuilt Enzyme benchmark (use LAPTOP_BENCH=1; build it first with enzyme-bench-build)" }
 enzyme-compile-time = { cmd = "bash experiments/enzyme-probe/scripts/run.sh bash scripts/compile_time.sh", description = "Time clean fat-LTO builds of the probe crate" }
 
+# --- Python bindings (summer4-py, spec python-bindings.md) -------------------------------------
+# `py` is the default feature plus maturin, numpy and pytest; `pyparity` adds the parity feature
+# (summer4 v0.3.0a6, JAX 0.6, numpyro 0.18). maturin develop builds into the active environment.
+# Run on the build laptop:  scripts/laptop.sh -e py test-py
+[feature.py.dependencies]
+maturin = ">=1.9,<2"
+numpy = ">=2"
+pytest = "*"
+pip = "*"
+mypy = "*"
+
+[feature.py.tasks]
+develop = { cmd = "maturin develop --release --manifest-path crates/summer4-py/Cargo.toml", description = "Build the extension and install it into this environment" }
+test-py = { cmd = "pytest crates/summer4-py/tests -q -m 'not jax and not summer4 and not e2e'", depends-on = ["develop"], description = "Python tests (parity against parity/refs, no JAX)" }
+stubtest = { cmd = "python -m mypy.stubtest summer4rust --allowlist crates/summer4-py/stubtest-allow.txt", depends-on = ["develop"], description = "Check the typing stubs against the module (Y6)" }
+
+[feature.pyparity.tasks]
+test-py-parity = { cmd = "pytest crates/summer4-py/tests -q -m 'jax or summer4'", depends-on = ["develop"], description = "Live comparison with summer4 and the JAX bridge" }
+calibrate-p7 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p7.py -q -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P7 through Rust; about 2 minutes" }
+bench-p7 = { cmd = "python crates/summer4-py/bench/bench_p7.py", description = "P7 timing, Rust vs summer4 (run with LAPTOP_BENCH=1)" }
+
 [environments]
 parity = { features = ["parity"], no-default-feature = true }
 enzyme = { features = ["enzyme"], no-default-feature = true }
+py = { features = ["py"] }
+pyparity = { features = ["py", "parity", "pyparity"] }
