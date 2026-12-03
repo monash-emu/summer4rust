@@ -3,6 +3,7 @@
 use std::fmt::Debug;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 
+use crate::hermite::DynRule;
 use crate::registry::DynFn;
 
 /// A number type for forward evaluation. All non-arithmetic ops go through
@@ -35,6 +36,9 @@ pub trait Scalar:
     /// `DynFn::eval_f64` / `DynFn::eval_dual`). Added by card T1 so a generic tape interpreter
     /// can call registry functions without allocating.
     fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]);
+    /// Evaluate a Hermite derivative rule in this number type (static dispatch to
+    /// `DynRule::derivs_f64` / `DynRule::derivs_dual`). Added by card H1.
+    fn rule_derivs(rule: &dyn DynRule, xs: &[Self], ys: &[Self], order: u8, d: &mut [Self]);
 }
 
 impl Scalar for f64 {
@@ -55,6 +59,9 @@ impl Scalar for f64 {
     }
     fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]) {
         f.eval_f64(args, out);
+    }
+    fn rule_derivs(rule: &dyn DynRule, xs: &[Self], ys: &[Self], order: u8, d: &mut [Self]) {
+        rule.derivs_f64(xs, ys, order, d);
     }
 }
 
@@ -84,5 +91,8 @@ impl Scalar for Dual64 {
     }
     fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]) {
         f.eval_dual(args, out);
+    }
+    fn rule_derivs(rule: &dyn DynRule, xs: &[Self], ys: &[Self], order: u8, d: &mut [Self]) {
+        rule.derivs_dual(xs, ys, order, d);
     }
 }

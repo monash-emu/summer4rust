@@ -368,7 +368,7 @@ pub fn foi(f: ForceOfInfection) -> Result<Expr<Step>, ExprError> {
 /// Breakpoint and value nodes of an interpolation.
 type Knots = (Box<[NodeRef]>, Box<[NodeRef]>);
 
-fn check_breakpoints(bps: &[NodeRef]) -> Result<(), ExprError> {
+pub(crate) fn check_breakpoints(bps: &[NodeRef]) -> Result<(), ExprError> {
     if bps.is_empty() {
         return Err(ExprError::EmptyBreakpoints);
     }

@@ -753,6 +753,7 @@ dependencies = [
  "indexmap",
  "inventory",
  "num-dual",
+ "serde_json",
  "smallvec",
  "summer4-taxonomy",
  "thiserror",

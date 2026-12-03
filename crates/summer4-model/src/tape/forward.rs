@@ -3,6 +3,7 @@
 use summer4_expr::Scalar;
 use summer4_expr::kernels::{apply_binary, apply_unary};
 
+use super::hermite;
 use super::init_kernel;
 use super::instr::{CmpOp, Instr, MAX_CALL_ARGS};
 use super::interp;
@@ -252,6 +253,21 @@ impl Tape {
                     |c, v| wo[c] = v,
                 );
             }
+            Instr::KnotDerivs {
+                rule,
+                order,
+                xs,
+                ys,
+                out,
+            } => hermite::knot_derivs_fwd(&**rule, *order, *xs, *ys, *out, ws),
+            Instr::HermiteInterp {
+                order,
+                x,
+                xs,
+                ys,
+                d,
+                out,
+            } => hermite::interp_fwd(*order, *x, *xs, *ys, *d, *out, ws),
             Instr::Lookup {
                 table,
                 rows,
