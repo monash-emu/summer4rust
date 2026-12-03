@@ -59,7 +59,23 @@ checks, commits and records provenance.
 
 Order: 1a and 1b first (they unblock everything else), then 1c and 1d.
 
-### Phase 2: expressions and models (after D1–D3)
+**Status (2026-12-03): phase 1 done.**
+- 1a: step counts match diffrax exactly on all six solver references; saves and adjoint gradients
+  agree to about 1e-14.
+- 1b: references for P1, P2, P3, P5 (three variants), P6 (two) and P7.
+- 1c: 67 tests, with L0 property-map parity on every exported case.
+- 1d: Enzyme correct in every probe, about 1.12x the hand-written VJP's cost (indicative).
+
+Open item: the solver references' accepted step *times* differ from ours by up to 2.5e-9
+relative, while states agree to 1e-14. The exporter's step-recording solve is suspect; check it
+before tightening the step-time tolerance.
+
+### Phase 2: expressions and models (D1–D3 decided)
+
+Cards and their order are in `docs/specs/expr-model-tape.md` §10 and
+`docs/specs/conditions-and-hermite.md` §6. Change from the spec: there is no export loader (card
+L1). summer4 can export expression trees only as text, so the parity tests rebuild each ladder
+model with the Rust builder API. This also exercises the builder.
 
 An Opus spec first (types, tape instruction set with VJP rules, workspace plan, value-kind
 inference, test assertions), then implementation:
