@@ -774,6 +774,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "summer4-outputs"
+version = "0.0.0"
+dependencies = [
+ "summer4-expr",
+ "summer4-taxonomy",
+ "thiserror",
+]
+
+[[package]]
 name = "summer4-solve"
 version = "0.0.0"
 dependencies = [
