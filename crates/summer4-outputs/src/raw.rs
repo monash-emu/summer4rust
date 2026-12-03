@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use summer4_model::{CompiledModel, RawSave, SaveAxis};
+use summer4_taxonomy::PropertyMap;
 
 use crate::axes::{AxisName, Labels, Strata, TimeAxis};
 use crate::error::{OutputError, Result};
@@ -48,7 +49,9 @@ pub fn save_meta(
         SaveAxis::Prop(p) => Some(Strata {
             name: AxisName::Prop(p.name_arc().clone()),
             width,
-            labels: None,
+            // summer4 wraps grouped captures and saved expressions with `over` as
+            // `PropertyData(PropertyMap.from_property(prop), ..)` (`results/eval.py`).
+            labels: Some(Labels::Map(Arc::new(PropertyMap::from_property(p)))),
         }),
     };
     Ok(OutMeta {
