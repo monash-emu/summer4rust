@@ -1,0 +1,12 @@
+[package]
+name = "summer4-model"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Flow models, lowering and tapes (forward and reverse) for summer4rust."
+
+[dependencies]
+summer4-expr = { path = "../summer4-expr" }
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+thiserror = "2"

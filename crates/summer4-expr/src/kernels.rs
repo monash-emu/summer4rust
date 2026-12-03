@@ -105,7 +105,6 @@ pub fn apply_binary<S: Scalar>(op: BinaryOp, a: S, b: S) -> S {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
-        BinaryOp::Div => a / b,
         _ => {
             let (f, da, db) = binary(op, a.re(), b.re());
             S::chain2(a, b, f, da, db)

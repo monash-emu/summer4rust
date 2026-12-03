@@ -3,6 +3,8 @@
 use std::fmt::Debug;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 
+use crate::registry::DynFn;
+
 /// A number type for forward evaluation. All non-arithmetic ops go through
 /// [`crate::kernels`] and `chain*`; `+ - * /` use the type's operators.
 pub trait Scalar:
@@ -29,6 +31,10 @@ pub trait Scalar:
     fn chain2(a: Self, b: Self, f: f64, dfa: f64, dfb: f64) -> Self;
     /// Value `f`, tangent `Σ dfs[i] · ẋs[i]` (registry functions).
     fn chain_n(xs: &[Self], f: f64, dfs: &[f64]) -> Self;
+    /// Evaluate a registry function in this number type (static dispatch to
+    /// `DynFn::eval_f64` / `DynFn::eval_dual`). Added by card T1 so a generic tape interpreter
+    /// can call registry functions without allocating.
+    fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]);
 }
 
 impl Scalar for f64 {
@@ -46,6 +52,9 @@ impl Scalar for f64 {
     }
     fn chain_n(_xs: &[Self], f: f64, _dfs: &[f64]) -> Self {
         f
+    }
+    fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]) {
+        f.eval_f64(args, out);
     }
 }
 
@@ -72,5 +81,8 @@ impl Scalar for Dual64 {
             eps += d * x.eps;
         }
         Dual64::new(f, eps)
+    }
+    fn call_dyn(f: &dyn DynFn, args: &[&[Self]], out: &mut [&mut [Self]]) {
+        f.eval_dual(args, out);
     }
 }
