@@ -12,8 +12,10 @@ pub mod axes;
 pub mod error;
 pub mod index;
 pub mod kernels;
+pub mod likelihood;
 pub mod output;
 pub mod repr;
+pub mod special;
 pub mod typed;
 
 pub use axes::{AxisName, Labels, Strata, TimeAxis};
