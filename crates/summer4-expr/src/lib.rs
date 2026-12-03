@@ -9,6 +9,7 @@ pub mod cond;
 pub mod error;
 pub mod expr;
 pub mod foi;
+pub mod hermite;
 pub mod kernels;
 pub mod kind;
 pub mod node;
@@ -30,6 +31,7 @@ pub use expr::{
 pub use foi::{
     FoiKind, ForceOfInfection, InfectiousnessNormalize, MixingMatrix, MixingNormalize, MixingSource,
 };
+pub use hermite::{DynRule, Hermite, Rule, RuleKey, RuleRef, Ruled, rules};
 pub use kind::{FieldSpec, FlowInfo, Kind, KindCtx, KindMemo, bcast, infer};
 pub use node::{F64Bits, FlowReduce, InterpKind, NdArray, Node, NodeRef};
 pub use ops::{BinaryOp, Op, UnaryOp};

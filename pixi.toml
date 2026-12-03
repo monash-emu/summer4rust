@@ -45,6 +45,7 @@ JAX_PLATFORMS = "cpu"
 
 [feature.parity.tasks]
 parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all", description = "Regenerate every parity reference (solver and summer4 model exports)" }
+smooth-ref = { cmd = "python tools/export_smooth.py", description = "Regenerate parity/refs/smooth from summer4 smooth.py at the pinned commit (set SUMMER4_REPO or SMOOTH_PY, else it downloads it)" }
 parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
 
 # --- Enzyme probe (lane F) ---------------------------------------------------------------------

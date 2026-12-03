@@ -1,6 +1,7 @@
 //! The tape instruction set (spec §5). Forward and reverse rules live in `forward.rs` and
 //! `reverse.rs`; this file only declares the data.
 
+use summer4_expr::hermite::RuleRef;
 use summer4_expr::registry::FnRef;
 use summer4_expr::{BinaryOp, InterpKind, UnaryOp};
 
@@ -270,6 +271,39 @@ pub enum Instr {
         /// Scalar index.
         index: Slot,
         /// Output (row_len).
+        out: Slot,
+    },
+
+    // --- smooth Hermite interpolation (card H1, conditions-and-hermite §3.4, §3.5) ---
+    /// Knot derivatives of a Hermite interpolant (run tape). `xs` (n) are the breakpoints, `ys`
+    /// (n x K, row-major) the values; `out` is `order x n x K`, laid out `out[(o*n + i)*K + k]`,
+    /// with zero end derivatives. `K = ys.len / xs.len`.
+    KnotDerivs {
+        /// The derivative rule.
+        rule: RuleRef,
+        /// Highest derivative computed (1 or 2).
+        order: u8,
+        /// Breakpoints.
+        xs: Slot,
+        /// Knot values.
+        ys: Slot,
+        /// Output.
+        out: Slot,
+    },
+    /// Piecewise Hermite interpolation at scalar `x`: `xs` (n), `ys` (n x K), `d` (`order x n x
+    /// K`, ignored at order 0), `out` (K). Clamps to the end values outside the knots.
+    HermiteInterp {
+        /// Continuity order: 0, 1 or 2.
+        order: u8,
+        /// Scalar argument.
+        x: Slot,
+        /// Breakpoints.
+        xs: Slot,
+        /// Knot values.
+        ys: Slot,
+        /// Knot derivatives.
+        d: Slot,
+        /// Output (K).
         out: Slot,
     },
 

@@ -17,3 +17,6 @@ num-dual = { version = "0.16", optional = true }
 [features]
 default = ["dual"]
 dual = ["dep:num-dual"]
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }

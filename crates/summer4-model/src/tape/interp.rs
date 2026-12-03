@@ -23,7 +23,7 @@ pub(crate) enum Wrt {
 
 /// `searchsorted(xp, x, side="right")`: the number of `xp[j] <= x`. A NaN argument counts as
 /// larger than every knot (NaN sorts last in JAX).
-fn search_right(n: usize, xp: &impl Fn(usize) -> f64, x: f64) -> usize {
+pub(crate) fn search_right(n: usize, xp: &impl Fn(usize) -> f64, x: f64) -> usize {
     if x.is_nan() {
         return n;
     }

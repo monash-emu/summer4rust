@@ -8,6 +8,7 @@
 use summer4_expr::kernels::{binary, unary};
 
 use super::forward::lookup_row;
+use super::hermite;
 use super::init_kernel;
 use super::instr::{Instr, MAX_CALL_ARGS};
 use super::interp::{self, Wrt};
@@ -234,6 +235,21 @@ impl Tape {
                 }
                 adj[x.at(0)] += dx;
             }
+            Instr::KnotDerivs {
+                rule,
+                order,
+                xs,
+                ys,
+                out,
+            } => hermite::knot_derivs_rev(&**rule, *order, *xs, *ys, *out, ws, adj),
+            Instr::HermiteInterp {
+                order,
+                x,
+                xs,
+                ys,
+                d,
+                out,
+            } => hermite::interp_rev(*order, *x, *xs, *ys, *d, *out, ws, adj),
             Instr::Lookup {
                 table,
                 rows,

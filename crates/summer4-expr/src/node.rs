@@ -10,6 +10,7 @@ use summer4_taxonomy::{Property, Selector, str_repr};
 use crate::cond::CondNode;
 use crate::error::{ExprError, shape_repr};
 use crate::foi::ForceOfInfection;
+use crate::hermite::RuleRef;
 use crate::ops::{BinaryOp, UnaryOp};
 use crate::param::ParamPath;
 use crate::post::{PostOpKind, Quantity};
@@ -219,6 +220,37 @@ pub enum Node {
         /// Sigmoidal curvature.
         sharpness: f64,
     },
+    /// The knot derivatives of a Hermite interpolant (card H1): `rule` applied to every column of
+    /// `values`, with zero end derivatives. Kind `Array([order, n])` or `Array([order, n, K])`;
+    /// run stage when the knots are.
+    KnotDerivs {
+        /// The derivative rule.
+        rule: RuleRef,
+        /// Highest derivative computed (1 or 2).
+        order: u8,
+        /// Knot positions (scalars).
+        breakpoints: Box<[NodeRef]>,
+        /// Knot values, `Array([n])` or `Array([n, K])` (usually a [`Node::Stack`]).
+        values: NodeRef,
+    },
+    /// Piecewise Hermite interpolation of `values` at `arg`, with knot derivatives `derivs`
+    /// (card H1). Order 0 ignores `derivs` (it holds the `values` node).
+    HermiteInterp {
+        /// Continuity order: 0, 1 or 2.
+        order: u8,
+        /// Evaluation point.
+        arg: NodeRef,
+        /// Knot positions (scalars).
+        breakpoints: Box<[NodeRef]>,
+        /// Knot values, `Array([n])` or `Array([n, K])`.
+        values: NodeRef,
+        /// Knot derivatives, `Array([order, n(, K)])`.
+        derivs: NodeRef,
+        /// The property whose traits the `K` columns are, when the result is grouped.
+        over: Option<Property>,
+    },
+    /// Stack scalar (or one-axis array) operands into one array: `Array([n])` or `Array([n, K])`.
+    Stack(Box<[NodeRef]>),
     /// One row of a table along its first axis.
     Lookup {
         /// The table.
@@ -382,6 +414,46 @@ impl PartialEq for Node {
                     && s1.to_bits() == s2.to_bits()
             }
             (
+                KnotDerivs {
+                    rule: r1,
+                    order: o1,
+                    breakpoints: b1,
+                    values: v1,
+                },
+                KnotDerivs {
+                    rule: r2,
+                    order: o2,
+                    breakpoints: b2,
+                    values: v2,
+                },
+            ) => o1 == o2 && r1.key() == r2.key() && same_all(b1, b2) && same(v1, v2),
+            (
+                HermiteInterp {
+                    order: o1,
+                    arg: a1,
+                    breakpoints: b1,
+                    values: v1,
+                    derivs: d1,
+                    over: p1,
+                },
+                HermiteInterp {
+                    order: o2,
+                    arg: a2,
+                    breakpoints: b2,
+                    values: v2,
+                    derivs: d2,
+                    over: p2,
+                },
+            ) => {
+                o1 == o2
+                    && p1 == p2
+                    && same(a1, a2)
+                    && same_all(b1, b2)
+                    && same(v1, v2)
+                    && same(d1, d2)
+            }
+            (Stack(a), Stack(b)) => same_all(a, b),
+            (
                 Lookup {
                     table: t1,
                     index: i1,
@@ -498,6 +570,33 @@ impl Hash for Node {
                 arg.hash(h);
                 sharpness.to_bits().hash(h);
             }
+            KnotDerivs {
+                rule,
+                order,
+                breakpoints,
+                values,
+            } => {
+                rule.key().hash(h);
+                order.hash(h);
+                breakpoints.hash(h);
+                values.hash(h);
+            }
+            HermiteInterp {
+                order,
+                arg,
+                breakpoints,
+                values,
+                derivs,
+                over,
+            } => {
+                order.hash(h);
+                arg.hash(h);
+                breakpoints.hash(h);
+                values.hash(h);
+                derivs.hash(h);
+                over.hash(h);
+            }
+            Stack(parts) => parts.hash(h),
             Lookup {
                 table,
                 index,
@@ -576,6 +675,27 @@ impl Node {
                 v.push(arg);
             }
             TableInterp { arg, .. } => v.push(arg),
+            KnotDerivs {
+                breakpoints,
+                values,
+                ..
+            } => {
+                v.extend(breakpoints.iter());
+                v.push(values);
+            }
+            HermiteInterp {
+                arg,
+                breakpoints,
+                values,
+                derivs,
+                ..
+            } => {
+                v.extend(breakpoints.iter());
+                v.push(values);
+                v.push(derivs);
+                v.push(arg);
+            }
+            Stack(parts) => v.extend(parts.iter()),
             Lookup { table, index, .. } => {
                 v.push(table);
                 v.push(index);
@@ -725,6 +845,33 @@ impl Node {
                 arg.py_repr(),
                 py_float_repr(*sharpness)
             ),
+            KnotDerivs {
+                rule,
+                order,
+                breakpoints,
+                values,
+            } => format!(
+                "KnotDerivs(rule={}, order={order}, breakpoints={}, values={})",
+                str_repr(&rule.key().name),
+                tup(breakpoints),
+                values.py_repr()
+            ),
+            HermiteInterp {
+                order,
+                arg,
+                breakpoints,
+                values,
+                derivs,
+                over,
+            } => format!(
+                "HermiteInterp(order={order}, breakpoints={}, values={}, derivs={}, arg={}, over={})",
+                tup(breakpoints),
+                values.py_repr(),
+                derivs.py_repr(),
+                arg.py_repr(),
+                over.as_ref().map_or("None".into(), |o| str_repr(o.name()))
+            ),
+            Stack(parts) => format!("Stack({})", tup(parts)),
             Lookup {
                 table,
                 index,

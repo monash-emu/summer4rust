@@ -7,6 +7,9 @@
 //! (recompute-then-reverse).
 
 mod forward;
+mod hermite;
+#[cfg(test)]
+mod hermite_tests;
 mod init_kernel;
 mod instr;
 mod interp;

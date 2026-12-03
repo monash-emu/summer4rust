@@ -120,6 +120,50 @@ fn flow_info(cx: &KindCtx, name: &str) -> Result<FlowInfo, ExprError> {
     (cx.flows)(name).ok_or_else(|| ExprError::UnknownFlow { name: name.into() })
 }
 
+/// Check the knots of a Hermite node: scalar breakpoints, `values` of kind `Array([n])` or
+/// `Array([n, K])` with `n = breakpoints.len()`, and (when given) `derivs` of kind
+/// `Array([order, n])` / `Array([order, n, K])`. Returns `(n, K)`.
+fn hermite_knots(
+    breakpoints: &[crate::node::NodeRef],
+    values: &Node,
+    derivs: Option<(&crate::node::NodeRef, u8)>,
+    cx: &KindCtx,
+    memo: &mut KindMemo,
+) -> Result<(usize, Option<usize>), ExprError> {
+    for b in breakpoints {
+        let k = infer(b, cx, memo)?;
+        if k != Kind::Scalar {
+            return Err(ExprError::InterpBreakpointKinds {
+                kind: k.to_string(),
+            });
+        }
+    }
+    let n = breakpoints.len();
+    let bad = |what: &str, got: &Kind| ExprError::HermiteKinds {
+        detail: format!("{what} must have shape (n,) or (n, K) with n = {n}, got {got}"),
+    };
+    let vk = infer(values, cx, memo)?;
+    let k = match &vk {
+        Kind::Array(s) if s.len() == 1 && s[0] == n => None,
+        Kind::Array(s) if s.len() == 2 && s[0] == n => Some(s[1]),
+        other => return Err(bad("values", other)),
+    };
+    if let Some((d, order)) = derivs {
+        let dk = infer(d, cx, memo)?;
+        let mut want: Vec<usize> = vec![order as usize, n];
+        want.extend(k);
+        if dk != Kind::Array(want.iter().copied().collect()) {
+            return Err(ExprError::HermiteKinds {
+                detail: format!(
+                    "derivs must have shape {}, got {dk}",
+                    crate::error::shape_repr(&want)
+                ),
+            });
+        }
+    }
+    Ok((n, k))
+}
+
 /// Infer the kind of `node` (spec §2.5 table), memoised by node address.
 pub fn infer(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind, ExprError> {
     let key = node as *const Node;
@@ -252,6 +296,77 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
                 return Err(ExprError::InterpValueKinds {
                     kinds: names.join(", "),
                 });
+            }
+        }
+        Stack(parts) => {
+            let kinds = parts
+                .iter()
+                .map(|p| infer(p, cx, memo))
+                .collect::<Result<Vec<_>, _>>()?;
+            let first = kinds.first().cloned().unwrap_or(Kind::Scalar);
+            let width = match &first {
+                Kind::Scalar => None,
+                Kind::Array(s) if s.len() == 1 => Some(s[0]),
+                _ => None,
+            };
+            let uniform = kinds.iter().all(|k| *k == first)
+                && matches!(&first, Kind::Scalar | Kind::Array(_))
+                && (matches!(&first, Kind::Scalar) || width.is_some());
+            if !uniform {
+                let names: Vec<String> = kinds.iter().map(ToString::to_string).collect();
+                return Err(ExprError::HermiteKinds {
+                    detail: format!(
+                        "stacked values must be all scalars or all one-axis arrays of one length, got {}",
+                        names.join(", ")
+                    ),
+                });
+            }
+            match width {
+                None => Kind::array(&[kinds.len()]),
+                Some(k) => Kind::array(&[kinds.len(), k]),
+            }
+        }
+        KnotDerivs {
+            order,
+            breakpoints,
+            values,
+            ..
+        } => {
+            let (n, k) = hermite_knots(breakpoints, values, None, cx, memo)?;
+            let mut shape: Vec<usize> = vec![*order as usize, n];
+            shape.extend(k);
+            Kind::Array(shape.into_iter().collect())
+        }
+        HermiteInterp {
+            order,
+            arg,
+            breakpoints,
+            values,
+            derivs,
+            over,
+        } => {
+            let ak = infer(arg, cx, memo)?;
+            if ak != Kind::Scalar {
+                return Err(ExprError::InterpBreakpointKinds {
+                    kind: ak.to_string(),
+                });
+            }
+            let want = (*order > 0).then_some(derivs);
+            let (_, k) = hermite_knots(breakpoints, values, want.map(|d| (d, *order)), cx, memo)?;
+            match (k, over) {
+                (None, None) => Kind::Scalar,
+                (Some(k), None) => Kind::array(&[k]),
+                (Some(k), Some(p)) if k == p.n_traits() => Kind::Grouped(p.clone()),
+                (k, Some(p)) => {
+                    return Err(ExprError::HermiteKinds {
+                        detail: format!(
+                            "values have {} columns but property {} has {} traits",
+                            k.unwrap_or(1),
+                            p.name(),
+                            p.n_traits()
+                        ),
+                    });
+                }
             }
         }
         Call { f, args } => {

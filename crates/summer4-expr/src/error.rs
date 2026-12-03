@@ -18,6 +18,10 @@ pub fn shape_repr(shape: &[usize]) -> String {
     }
 }
 
+fn cubic_note(rule: &str) -> &'static str {
+    if rule == "spline" { " (cubic)" } else { "" }
+}
+
 /// Every error of `summer4-expr`. `to_string()` equals summer4's message where one exists.
 #[derive(thiserror::Error, Clone, PartialEq, Debug)]
 #[allow(missing_docs)]
@@ -135,6 +139,14 @@ pub enum ExprError {
         "staircase needs at least one time and exactly one more level than times, got {times} times and {levels} levels."
     )]
     StaircaseLengths { times: usize, levels: usize },
+    #[error("Hermite order must be 0, 1 or 2, got {order}.")]
+    HermiteOrder { order: u8 },
+    #[error("{rule} is implemented for order={max}{} only", cubic_note(.rule))]
+    RuleOrder { rule: Arc<str>, order: u8, max: u8 },
+    #[error("Hermite interpolation requires at least two breakpoints, got {n}.")]
+    HermiteTooFewKnots { n: usize },
+    #[error("Hermite knots are inconsistent: {detail}.")]
+    HermiteKinds { detail: String },
     #[error("Function {name} takes {expected} arguments, got {got}.")]
     ArityMismatch {
         name: Arc<str>,
