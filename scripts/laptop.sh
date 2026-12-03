@@ -5,16 +5,18 @@
 #   scripts/laptop.sh -e parity pytest  # pixi run -e parity pytest
 #   LAPTOP_BENCH=1 scripts/laptop.sh bench   # devq bench --strict instead of devq build
 #
-# Environment: LAPTOP_HOST (default "laptop"), LAPTOP_DIR (default "dev/EMU/summer4rust",
-# relative to the remote home). Build output and the pixi env stay on the laptop.
+# Environment: LAPTOP_HOST (default "laptop"), LAPTOP_DIR (relative to the remote home; default
+# "dev/EMU/summer4rust-builds/<name of this checkout's folder>", so every checkout or worktree gets
+# its own folder and parallel lanes never overwrite each other). Build output and the pixi env
+# stay on the laptop.
 #
 # Fallback (maintainers' decision, 2026-12-03): when the laptop doesn't answer SSH, the same pixi
 # task runs here, through this machine's devq queue, in this working tree. LAPTOP_NO_FALLBACK=1
 # turns that off (the script then exits 255).
 set -euo pipefail
 host="${LAPTOP_HOST:-laptop}"
-dir="${LAPTOP_DIR:-dev/EMU/summer4rust}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
+dir="${LAPTOP_DIR:-dev/EMU/summer4rust-builds/$(basename "$root")}"
 if [[ $# -eq 0 ]]; then set -- toolchain; fi
 
 if ! ssh -o ConnectTimeout=8 -o BatchMode=yes "$host" true 2>/dev/null; then
