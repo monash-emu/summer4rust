@@ -4,13 +4,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use summer4_expr::{Expr, FlowReduce, ParamPath, Step, flow_ref};
+use summer4_expr::{Expr, FlowReduce, ParamLayout, ParamPath, Step, flow_ref};
 use summer4_taxonomy::{Property, PropertyMap, Selector, str_repr};
 
 use crate::actualize::actualize;
 use crate::adjust::Adjustment;
+use crate::compiled::CompiledModel;
 use crate::error::ModelError;
 use crate::flow::{Flow, FlowEdges};
+use crate::lower::lower_model;
 use crate::topo::{CaptureInfo, check_flow_stages, collect_captures, topo_sort};
 
 type Result<T> = std::result::Result<T, ModelError>;
@@ -188,5 +190,30 @@ impl FlowModel {
             order,
             captures,
         })
+    }
+
+    /// Compile to a [`CompiledModel`]: actualize, order, lower to the run and step tapes
+    /// (spec section 4). The flat parameter layout is the sorted set of parameter paths read by
+    /// the flows' expressions, with shapes from `opts.param_shapes` (scalar by default).
+    ///
+    /// Not lowered yet (card M4): force of infection, `Interp`, `TableInterp`, `Lookup`
+    /// (they fail with [`ModelError::NotLowered`]). An initial population (card M3) is not
+    /// lowered either: start from `CompiledModel::prepare_with_y0`.
+    pub fn compile(&self, opts: &CompileOptions) -> Result<CompiledModel> {
+        let am = self.actualize(opts)?;
+        let paths = am
+            .flows
+            .iter()
+            .flat_map(|f| f.roots())
+            .flat_map(|r| r.param_paths());
+        let params = ParamLayout::new(paths, &opts.param_shapes)?;
+        let lowered = lower_model(&am, &params)?;
+        Ok(CompiledModel::new(
+            am.pmap.clone(),
+            params,
+            am.order.clone(),
+            am.flows,
+            lowered,
+        ))
     }
 }

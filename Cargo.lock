@@ -767,6 +767,7 @@ dependencies = [
  "ndarray-npy",
  "serde_json",
  "summer4-expr",
+ "summer4-solve",
  "summer4-taxonomy",
  "thiserror",
 ]

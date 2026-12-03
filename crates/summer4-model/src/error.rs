@@ -119,6 +119,35 @@ pub enum ModelError {
     PostStageFlow { flow: String },
     #[error("Capture name {name} is used by two different expressions.")]
     DuplicateCapture { name: String },
+    // ---- lowering and the compiled model (card M2)
+    #[error("Cannot align grouped rate over {prop}: some gather rows lack that property.")]
+    AlignGrouped { prop: String },
+    #[error("Rate last axis {n} matches neither pmap.size {size} nor n_edges {edges}.{hint}")]
+    AlignLastAxis {
+        n: usize,
+        size: usize,
+        edges: usize,
+        hint: String,
+    },
+    #[error(
+        "Flow {flow}: split[{prop}][{trait_}] must evaluate to a scalar (per batch), got shape {shape}."
+    )]
+    SplitNotScalar {
+        flow: String,
+        prop: String,
+        trait_: String,
+        shape: String,
+    },
+    #[error("Unknown flow {name}. Known: {known}")]
+    UnknownFlowKnown { name: String, known: String },
+    #[error("Parameter vector has {got} entries, expected {expected}.")]
+    ParamLen { expected: usize, got: usize },
+    #[error("State vector has {got} entries, expected {expected}.")]
+    StateLen { expected: usize, got: usize },
+    #[error("No initial population is set on this model; pass y0 explicitly (prepare_with_y0).")]
+    NoInitialPopulation,
+    #[error("{node} cannot be lowered yet (card M4).")]
+    NotLowered { node: &'static str },
 }
 
 impl ModelError {
@@ -128,9 +157,10 @@ impl ModelError {
         match self {
             Taxonomy(e) => e.py_exc(),
             Expr(e) => e.py_exc(),
-            UnknownFlow { .. } | ChainUnknownTrait { .. } | UnknownFlowRefs { .. } => {
-                PyExc::KeyError
-            }
+            UnknownFlow { .. }
+            | UnknownFlowKnown { .. }
+            | ChainUnknownTrait { .. }
+            | UnknownFlowRefs { .. } => PyExc::KeyError,
             _ => PyExc::ValueError,
         }
     }

@@ -1,0 +1,75 @@
+//! Reading `parity/refs/models/<case>/{meta.json, arrays.npz}` (keys: `parity/README.md`).
+
+use std::fs::File;
+use std::path::PathBuf;
+
+use ndarray::{Array2, OwnedRepr};
+use ndarray_npy::NpzReader;
+
+pub type Npz = NpzReader<File>;
+
+pub fn case_dir(case: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../parity/refs/models")
+        .join(case)
+}
+
+/// The case's `meta.json` and arrays, or `None` (with a message) when the case is absent.
+pub fn open_case(case: &str) -> Option<(serde_json::Value, Npz)> {
+    let dir = case_dir(case);
+    if !dir.is_dir() {
+        eprintln!("skipping {case}: {} is absent", dir.display());
+        return None;
+    }
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+    let npz = NpzReader::new(File::open(dir.join("arrays.npz")).unwrap()).unwrap();
+    Some((meta, npz))
+}
+
+pub fn has(npz: &mut Npz, key: &str) -> bool {
+    npz.names()
+        .unwrap()
+        .iter()
+        .any(|n| n.trim_end_matches(".npy") == key)
+}
+
+pub fn get1<T: ndarray_npy::ReadableElement + Clone>(npz: &mut Npz, key: &str) -> Option<Vec<T>> {
+    if !has(npz, key) {
+        return None;
+    }
+    // Any rank (a hoisted scalar is stored 0-d), flattened row-major.
+    let a: ndarray::ArrayD<T> = npz
+        .by_name::<OwnedRepr<T>, _>(key)
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+    Some(a.iter().cloned().collect())
+}
+
+/// An `f64` array of any rank as `n` rows of its flattened trailing axes (`None` if absent).
+pub fn get_rows(npz: &mut Npz, key: &str, n: usize) -> Option<Vec<Vec<f64>>> {
+    if !has(npz, key) {
+        return None;
+    }
+    let a: ndarray::ArrayD<f64> = npz
+        .by_name::<OwnedRepr<f64>, _>(key)
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+    assert_eq!(a.shape()[0], n, "{key}: leading axis");
+    Some(
+        a.axis_iter(ndarray::Axis(0))
+            .map(|r| r.iter().copied().collect())
+            .collect(),
+    )
+}
+
+pub fn get2<T: ndarray_npy::ReadableElement + Clone>(
+    npz: &mut Npz,
+    key: &str,
+) -> Option<Vec<Vec<T>>> {
+    if !has(npz, key) {
+        return None;
+    }
+    let a: Array2<T> = npz
+        .by_name::<OwnedRepr<T>, _>(key)
+        .unwrap_or_else(|e| panic!("{key}: {e}"));
+    Some(a.outer_iter().map(|r| r.to_vec()).collect())
+}

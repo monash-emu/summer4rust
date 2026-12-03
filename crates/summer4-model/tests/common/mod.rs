@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 //! Shared helpers for the integration tests.
 
+pub mod models;
+pub mod npz;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
