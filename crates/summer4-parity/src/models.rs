@@ -1,19 +1,21 @@
 //! The ladder models of `parity/refs/models`, built with the Rust builder API (transcribed from
-//! the summer4 notebook or test named in each case's `meta.json["source"]`). Shared by the L0
-//! and the L1-L2 parity tests.
+//! the summer4 notebook or test named in each case's `meta.json["source"]`). Shared by the L0,
+//! L1 and L2 parity tests. Models that summer4's export runs from an initial population carry
+//! it here, so one builder serves every ladder level.
 
 use summer4_expr::{
     Expr, FlowReduce, FoiKind, ForceOfInfection, MixingMatrix, MixingNormalize, NdArray, Step,
     flow_ref, foi, param, reduce,
 };
 use summer4_model::{
-    Adjustment, ChainRate, EntryFlow, ExitFlow, FlowModel, Pairing, SplitSpec, SplitValue,
-    TraitChain, TransitionFlow,
+    Adjustment, ChainRate, EntryFlow, ExitFlow, FlowModel, InitSplit, InitWeight, InitWeights,
+    InitialPopulation, Pairing, SplitSpec, SplitValue, TraitChain, TransitionFlow,
 };
 use summer4_taxonomy::{EdgeSelector, Property, PropertyMap, Selector};
 
-use super::*;
+use crate::{prop, sel};
 
+/// A force-of-infection rate expression over `infectious`, grouped and mixed as given.
 pub fn foi_rate(
     name: &str,
     infectious: Selector,
@@ -32,14 +34,35 @@ pub fn foi_rate(
     foi(f).unwrap()
 }
 
+/// The SIR property map (`state` with `S`, `I`, `R`) and the property.
 pub fn sir() -> (Property, PropertyMap) {
     let state = prop("state", &["S", "I", "R"]);
     let pm = PropertyMap::from_property(&state);
     (state, pm)
 }
 
-/// `docs/guide/01-basic-model.ipynb` (P2) and `08-calibration.ipynb` (P7, recovery 0.2).
-pub fn basic_sir(recovery: Expr<Step>) -> FlowModel {
+fn pop(items: Vec<(Selector, f64)>) -> InitialPopulation {
+    InitialPopulation::new(items)
+}
+
+/// P1: `tests/helpers/loss.py::analytic_sir_model`. summer4's export runs it from an explicit
+/// y0 of `[999, 1, 0]`; the population `{S: 999, I: 1}` gives the same vector.
+pub fn p1() -> FlowModel {
+    let (state, pm) = sir();
+    let mut model = FlowModel::new(pm);
+    for (n, a, b, r) in [("infection", "S", "I", 0.3), ("recovery", "I", "R", 0.1)] {
+        model
+            .add_flow(TransitionFlow::new(n, sel(&state, a), sel(&state, b), r))
+            .unwrap();
+    }
+    model.set_initial_population(pop(vec![
+        (sel(&state, "S"), 999.0),
+        (sel(&state, "I"), 1.0),
+    ]));
+    model
+}
+
+fn basic_sir(recovery: Expr<Step>, s: f64, i: f64) -> FlowModel {
     let (state, pm) = sir();
     let mut model = FlowModel::new(pm);
     model
@@ -58,30 +81,13 @@ pub fn basic_sir(recovery: Expr<Step>) -> FlowModel {
             recovery,
         ))
         .unwrap();
+    model.set_initial_population(pop(vec![(sel(&state, "S"), s), (sel(&state, "I"), i)]));
     model
 }
 
-/// P1: `tests/helpers/loss.py::analytic_sir_model`.
-pub fn p1() -> FlowModel {
-    let (state, pm) = sir();
-    let mut model = FlowModel::new(pm);
-    model
-        .add_flow(TransitionFlow::new(
-            "infection",
-            sel(&state, "S"),
-            sel(&state, "I"),
-            0.3,
-        ))
-        .unwrap();
-    model
-        .add_flow(TransitionFlow::new(
-            "recovery",
-            sel(&state, "I"),
-            sel(&state, "R"),
-            0.1,
-        ))
-        .unwrap();
-    model
+/// P2 (`01-basic-model.ipynb`): initial population 990 / 10.
+pub fn p2() -> FlowModel {
+    basic_sir(param("recovery_rate").up(), 990.0, 10.0)
 }
 
 /// P3: `docs/guide/09-predator-prey.ipynb`.
@@ -120,7 +126,7 @@ pub fn p3() -> FlowModel {
     model
 }
 
-/// P5a: `docs/guide/05-stratification.ipynb`, cells 2-6 (uses a force of infection).
+/// P5a (`05-stratification.ipynb`): SIR x age with `Split(state, ...)`.
 pub fn p5a() -> FlowModel {
     let (state, pm) = sir();
     let age = prop("age", &["young", "old"]);
@@ -154,11 +160,28 @@ pub fn p5a() -> FlowModel {
             vec![Adjustment::multiply(0.5).where_compartment(sel(&age, "old"))],
         )
         .unwrap();
+    model.set_initial_population(
+        pop(vec![(sel(&age, "young"), 700.0), (sel(&age, "old"), 300.0)]).with_split(
+            InitSplit::new(
+                &state,
+                InitWeights::map([
+                    ("S", InitWeight::Number(0.99)),
+                    ("I", InitWeight::Number(0.01)),
+                    ("R", InitWeight::Number(0.0)),
+                ]),
+            ),
+        ),
+    );
     model
 }
 
-/// P5b (`adjusted = false`, a dynamic split) and P5b_adjust (`Dest` adjustments):
-/// `docs/guide/05-stratification.ipynb`, cells 14 and 18.
+/// P7 (`08-calibration.ipynb`): recovery 0.2, initial population 9990 / 10.
+pub fn p7() -> FlowModel {
+    basic_sir(Expr::from(0.2), 9990.0, 10.0)
+}
+
+/// P5b and P5b_adjust (`05-stratification.ipynb`): ragged stage x focus. `adjusted = false` is
+/// the dynamic split; `true` is the `Dest` adjustments.
 pub fn tb(adjusted: bool) -> FlowModel {
     let stage = prop("stage", &["incipient", "active", "cleared"]);
     let focus = prop("focus", &["low", "high"]);
@@ -202,10 +225,11 @@ pub fn tb(adjusted: bool) -> FlowModel {
         Adjustment::multiply(param("high_focus_clearance")).where_compartment(sel(&focus, "high")),
     ];
     model.add_flow(clearance).unwrap();
+    model.set_initial_population(pop(vec![(sel(&stage, "incipient"), 1000.0)]));
     model
 }
 
-/// P6: `docs/guide/06-mixing.ipynb`, `build_model`.
+/// P6 (`06-mixing.ipynb`): proportionate (`vec![1.0; 9]`) or assortative mixing.
 pub fn mixing_model(matrix: Vec<f64>) -> FlowModel {
     let state = prop("state", &["S", "I", "R"]);
     let age = prop("age", &["child", "adult", "elder"]);
@@ -245,7 +269,7 @@ pub fn mixing_model(matrix: Vec<f64>) -> FlowModel {
     let mut ageing = TransitionFlow::new("ageing", age.present(), age.present(), 1.0);
     ageing.pairing = Some(Pairing::Chain(
         TraitChain::new(
-            age,
+            age.clone(),
             [("child", "adult"), ("adult", "elder")],
             Some(vec![
                 ChainRate::Number(1.0 / 15.0),
@@ -255,5 +279,11 @@ pub fn mixing_model(matrix: Vec<f64>) -> FlowModel {
         .unwrap(),
     ));
     model.add_flow(ageing).unwrap();
+    model.set_initial_population(pop(vec![
+        (sel(&state, "S") & sel(&age, "child"), 2990.0),
+        (sel(&state, "I") & sel(&age, "child"), 10.0),
+        (sel(&state, "S") & sel(&age, "adult"), 5000.0),
+        (sel(&state, "S") & sel(&age, "elder"), 2000.0),
+    ]));
     model
 }
