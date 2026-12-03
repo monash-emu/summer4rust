@@ -580,7 +580,7 @@ fn free_paths(free: &Bound<'_, PyAny>) -> PyResult<Vec<ParamPath>> {
 #[pyfunction]
 #[pyo3(signature = (compiled, targets, *, t0, dt, t1=None, steps=None, solver=None, rtol=None,
                     atol=None, max_steps=None, outputs=None, save=None, fixed=None, y0=None,
-                    free=None, export="loglik", export_names=None))]
+                    free=None, export="loglik", export_names=None, drop_unused_free=false))]
 #[allow(clippy::too_many_arguments)]
 fn build_problem(
     py: Python<'_>,
@@ -601,6 +601,7 @@ fn build_problem(
     free: Option<&Bound<'_, PyAny>>,
     export: &str,
     export_names: Option<Vec<String>>,
+    drop_unused_free: bool,
 ) -> PyResult<PyProblem> {
     if t1.is_some() == steps.is_some() {
         return Err(PyValueError::new_err("Provide exactly one of t1 or steps."));
@@ -683,6 +684,7 @@ fn build_problem(
                 .base(base)
                 .free(paths)
                 .fixed(values)
+                .drop_unused(drop_unused_free)
                 .export(exp);
             if let Some(o) = &set {
                 b = b.outputs(o);
