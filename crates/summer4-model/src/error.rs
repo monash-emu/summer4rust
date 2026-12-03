@@ -177,6 +177,8 @@ pub enum ModelError {
     DtNotPositive { dt: String },
     #[error("t1 must be >= t0.")]
     T1BeforeT0,
+    #[error("rtol/atol apply to adaptive diffrax solvers, not euler.")]
+    EulerWithTolerances,
     #[error("this model has no save tape; call plan_saves first.")]
     NoSaveTape,
     #[error("GroupedOutput {name} not captured. Known: {known}.")]
