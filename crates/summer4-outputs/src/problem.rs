@@ -1,28 +1,29 @@
-//! [`Problem`]: the compiled calibration unit, forward only (spec §6.5; card O3).
+//! [`Problem`]: the compiled calibration unit (spec §6.5; cards O3, O4 and Y4b).
 //!
 //! A problem composes a model, a save plan built from an [`OutputSet`] and a [`TargetSet`], a
 //! run specification and a list of free parameters into functions of a flat `theta`: the named
 //! outputs ([`Problem::evaluate`]), an export vector ([`Problem::forward`]) and the
 //! log-likelihood with summer4's failure rule ([`Problem::log_likelihood`]).
 //!
-//! Gradients (`vjp`, `log_likelihood_and_grad`) are card O4. Every quantity O4 needs is kept
-//! available here: [`Target::log_prob`] returns the partials with respect to the prediction and
-//! the scale, and the post expressions are plain trees over [`Output`] methods that have
-//! forward and VJP kernels in [`crate::kernels`].
+//! Gradients: [`Problem::log_likelihood_and_grad`] and [`Problem::vjp`] (the VJP of the export
+//! vector, cards O4 and Y4b); [`Problem::run_taped`] keeps the solve's tapes so a forward value and
+//! its reverse pass share one solve.
 
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use summer4_expr::{ExtraParams, NdArray, NodeRef, ParamPath, ParamValues};
-use summer4_model::{CompiledModel, PlanOptions, RawResult, RunSpec, SavePlan, SavedModel};
+use summer4_model::{
+    CompiledModel, PlanOptions, RawResult, RunSpec, RunTape, SavePlan, SavedModel,
+};
 use summer4_solve::Status;
 
 use crate::error::{OutputError, Result};
 use crate::likelihood::{LogLikStatus, Scale, apply_failure_rule};
 use crate::output::Output;
 use crate::outputset::OutputSet;
-use crate::post_tape::{PostTape, closed_lens, dedup_closed};
-use crate::targets::TargetSet;
+use crate::post_tape::{PostTape, PostWs, closed_lens, dedup_closed};
+use crate::targets::{Target, TargetSet};
 
 /// What [`Problem::forward`] writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -430,14 +431,18 @@ impl Problem {
         )))
     }
 
-    fn score(&self, raw: &RawResult, closed: &[f64]) -> Result<Scored> {
-        let outputs = self.outputs_of(raw, closed)?;
+    fn score_with(
+        &self,
+        outputs: &IndexMap<Arc<str>, Output>,
+        raw: &RawResult,
+        closed: &[f64],
+    ) -> Result<Scored> {
         let mut total = 0.0;
         let mut parts = Vec::with_capacity(self.targets.targets.len());
         for t in &self.targets.targets {
             let scale =
                 self.resolve_scale(t.likelihood.as_ref().and_then(|l| l.scale()), closed)?;
-            let src = self.source_of(&t.key, &outputs, raw)?;
+            let src = self.source_of(&t.key, outputs, raw)?;
             let lp = t.log_prob(&src, scale)?;
             total += lp.ll;
             parts.push((lp.pred, scale));
@@ -454,10 +459,27 @@ impl Problem {
 
     fn log_likelihood_of(&self, raw: &RawResult, closed: &[f64]) -> Result<LogLik> {
         if raw.status != Status::Success {
-            let (value, status) = apply_failure_rule(0.0, Some(raw.status), &mut []);
-            return Ok(LogLik { value, status });
+            return Ok(Self::failed_loglik(raw.status));
         }
-        let (ll, _) = self.score(raw, closed)?;
+        let outputs = self.outputs_of(raw, closed)?;
+        self.log_likelihood_with(&outputs, raw, closed)
+    }
+
+    fn failed_loglik(status: Status) -> LogLik {
+        let (value, status) = apply_failure_rule(0.0, Some(status), &mut []);
+        LogLik { value, status }
+    }
+
+    fn log_likelihood_with(
+        &self,
+        outputs: &IndexMap<Arc<str>, Output>,
+        raw: &RawResult,
+        closed: &[f64],
+    ) -> Result<LogLik> {
+        if raw.status != Status::Success {
+            return Ok(Self::failed_loglik(raw.status));
+        }
+        let (ll, _) = self.score_with(outputs, raw, closed)?;
         let (value, status) = apply_failure_rule(ll, Some(raw.status), &mut []);
         Ok(LogLik { value, status })
     }
@@ -469,6 +491,18 @@ impl Problem {
     /// without `allow_hard_conditions`). A failed solve or a non-finite density gives
     /// `-1e30`, the status, and an exactly zero gradient.
     pub fn log_likelihood_and_grad(&self, theta: &[f64]) -> Result<(f64, Vec<f64>, LogLikStatus)> {
+        self.run_taped(theta)?.log_likelihood_and_grad()
+    }
+
+    /// Solve at `theta` keeping everything the reverse pass needs: the solver's step record,
+    /// the post tape's forward values and the named outputs. Refuses like
+    /// [`Problem::log_likelihood_and_grad`] for a model that is not calibratable.
+    ///
+    /// The result serves the export vector ([`Taped::export`]), the log-likelihood and its
+    /// gradient ([`Taped::log_likelihood_and_grad`]) and the VJP of the export
+    /// ([`Taped::vjp`]) without a second solve. It is a pure function of `theta`, so it can be
+    /// cached by `theta`.
+    pub fn run_taped(&self, theta: &[f64]) -> Result<Taped<'_>> {
         self.saved
             .model()
             .check_calibratable()
@@ -483,14 +517,12 @@ impl Problem {
             .saved
             .run_with_tape(prepared, &self.run)
             .map_err(|e| OutputError::Model(e.to_string()))?;
-        let mut zero = vec![0.0; self.n_theta];
-        if raw.status != Status::Success {
-            let (v, st) = apply_failure_rule(0.0, Some(raw.status), &mut [&mut zero]);
-            return Ok((v, zero, st));
-        }
-        // Forward through the post tape, keeping the workspace for the reverse sweep.
-        let mut ws = self.tape.as_ref().map(|t| t.new_ws());
-        if let (Some(tape), Some(ws)) = (&self.tape, ws.as_mut()) {
+        let mut ws = None;
+        let mut outputs = IndexMap::new();
+        if raw.status == Status::Success
+            && let (Some(o), Some(tape)) = (&self.outputs, &self.tape)
+        {
+            let mut w = tape.new_ws();
             let saves: Vec<&[f64]> = tape
                 .save_keys()
                 .iter()
@@ -501,86 +533,34 @@ impl Problem {
                         .ok_or_else(|| OutputError::key(format!("the result has no save '{k}'.")))
                 })
                 .collect::<Result<_>>()?;
-            tape.forward(ws, &saves, &closed)?;
-        }
-        let outputs = match (&self.outputs, &self.tape, &ws) {
-            (Some(o), Some(tape), Some(ws)) => o
-                .keys()
-                .into_iter()
-                .map(|n| Ok((n.clone(), tape.to_output(ws, &n)?)))
-                .collect::<Result<IndexMap<_, _>>>()?,
-            _ => IndexMap::new(),
-        };
-        let lens = closed_lens(self.saved.model());
-        let mut closed_bar = vec![0.0; lens.iter().sum()];
-        let mut total = 0.0;
-        // Cotangents on named outputs and on raw saves, summed over targets.
-        let mut out_bars: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
-        let mut s_bar: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
-        for t in &self.targets.targets {
-            let scale_expr = t.likelihood.as_ref().and_then(|l| l.scale());
-            let scale = self.resolve_scale(scale_expr, &closed)?;
-            let src = self.source_of(&t.key, &outputs, &raw)?;
-            let lp = t.log_prob(&src, scale)?;
-            total += lp.ll;
-            let bar = t.align_vjp(&src, &lp.pred_bar)?;
-            let dst = if outputs.contains_key(&t.key) {
-                &mut out_bars
-            } else {
-                &mut s_bar
-            };
-            match dst.get_mut(&t.key) {
-                Some(acc) => acc.iter_mut().zip(&bar).for_each(|(a, b)| *a += b),
-                None => {
-                    dst.insert(t.key.clone(), bar);
-                }
+            tape.forward(&mut w, &saves, &closed)?;
+            for n in o.keys() {
+                let out = tape.to_output(&w, &n)?;
+                outputs.insert(n, out);
             }
-            if let Some(Scale::Expr(e)) = scale_expr {
-                let i = self
-                    .closed
-                    .iter()
-                    .position(|c| **c == **e.node())
-                    .expect("resolve_scale checked it");
-                let at: usize = lens[..i].iter().sum();
-                closed_bar[at] += lp.scale_bar;
-            }
+            ws = Some(w);
         }
-        let (value, status) = apply_failure_rule(total, Some(raw.status), &mut [&mut zero]);
-        if status != LogLikStatus::Ok {
-            return Ok((value, zero, status));
-        }
-        if let (Some(tape), Some(ws)) = (&self.tape, ws.as_mut()) {
-            let bars: Vec<(&str, &[f64])> =
-                out_bars.iter().map(|(k, v)| (&**k, v.as_slice())).collect();
-            let pb = tape.vjp(ws, &bars)?;
-            for (k, v) in tape.save_keys().iter().zip(pb.saves) {
-                match s_bar.get_mut(k) {
-                    Some(acc) => acc.iter_mut().zip(&v).for_each(|(a, b)| *a += b),
-                    None => {
-                        s_bar.insert(k.clone(), v);
-                    }
-                }
-            }
-            // The tape's closed roots are `self.closed` in order, as are the run layout's.
-            closed_bar
-                .iter_mut()
-                .zip(&pb.closed)
-                .for_each(|(a, b)| *a += b);
-        }
-        let g = self
-            .saved
-            .vjp(&rt, &s_bar, &closed_bar)
-            .map_err(|e| OutputError::Model(e.to_string()))?;
-        let mut grad = vec![0.0; self.n_theta];
-        for f in &self.free {
-            grad[f.theta_at..f.theta_at + f.len].copy_from_slice(&g.p_bar[f.p_at..f.p_at + f.len]);
-        }
-        if grad.iter().any(|g| !g.is_finite()) {
-            let mut z = vec![0.0; self.n_theta];
-            let (v, st) = apply_failure_rule(f64::NAN, Some(raw.status), &mut [&mut z]);
-            return Ok((v, z, st));
-        }
-        Ok((value, grad, status))
+        Ok(Taped {
+            problem: self,
+            raw,
+            closed,
+            rt,
+            ws,
+            outputs,
+        })
+    }
+
+    /// The VJP of the export vector: `theta_bar = J(theta)^T cot`, where `J` is the Jacobian of
+    /// [`Problem::forward`]'s output with respect to `theta` (spec §7).
+    ///
+    /// `cot` has [`Problem::export_len`] values and `theta_bar` has [`Problem::n_free`]. Export
+    /// kinds: `Outputs` (each named output's values), `Targets` (predictions, then the scale
+    /// when the likelihood has one) and `LogLik` (`cot[0]` times the gradient; a zero gradient
+    /// on a failed solve). A failed solve gives an exactly zero `theta_bar`. It is the gradient
+    /// of the discretised solve (see `summer4_model::grad`), so it differs from a finite
+    /// difference of `forward` by the solver's own error.
+    pub fn vjp(&self, theta: &[f64], cot: &[f64], theta_bar: &mut [f64]) -> Result<()> {
+        self.run_taped(theta)?.vjp(cot, theta_bar)
     }
 
     /// Fill `out` (length [`Problem::export_len`]) with the export vector at `theta`. Returns
@@ -588,11 +568,33 @@ impl Problem {
     pub fn forward(&self, theta: &[f64], out: &mut [f64]) -> Result<bool> {
         let (raw, closed) = self.run_full(theta)?;
         let ok = raw.status == Status::Success;
+        let outputs = match &self.export {
+            Export::LogLik => IndexMap::new(),
+            _ => self.outputs_of(&raw, &closed)?,
+        };
+        self.write_export(&outputs, &raw, &closed, out)?;
+        Ok(ok)
+    }
+
+    fn write_export(
+        &self,
+        outputs: &IndexMap<Arc<str>, Output>,
+        raw: &RawResult,
+        closed: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
         let mut w = Vec::new();
         match &self.export {
-            Export::LogLik => w.push(self.log_likelihood_of(&raw, &closed)?.value),
+            Export::LogLik => {
+                let ll = if outputs.is_empty() {
+                    self.log_likelihood_of(raw, closed)?
+                } else {
+                    self.log_likelihood_with(outputs, raw, closed)?
+                };
+                w.push(ll.value)
+            }
             Export::Targets => {
-                let (_, parts) = self.score(&raw, &closed)?;
+                let (_, parts) = self.score_with(outputs, raw, closed)?;
                 for (t, (pred, scale)) in self.targets.targets.iter().zip(parts) {
                     w.extend(pred);
                     if t.likelihood.as_ref().is_some_and(|l| l.scale().is_some()) {
@@ -601,7 +603,6 @@ impl Problem {
                 }
             }
             Export::Outputs(names) => {
-                let outputs = self.outputs_of(&raw, &closed)?;
                 for n in names {
                     let o = outputs.get(n).ok_or_else(|| unknown_output(n))?;
                     w.extend_from_slice(&o.values);
@@ -616,7 +617,228 @@ impl Problem {
             )));
         }
         out.copy_from_slice(&w);
-        Ok(ok)
+        Ok(())
+    }
+
+    /// Offset of a closed scale expression in the concatenated closed vector.
+    fn closed_offset(&self, e: &summer4_expr::Expr<summer4_expr::Run>, lens: &[usize]) -> usize {
+        let i = self
+            .closed
+            .iter()
+            .position(|c| **c == **e.node())
+            .expect("resolve_scale checked it");
+        lens[..i].iter().sum()
+    }
+}
+
+/// A solve at one `theta` with the tapes the reverse pass needs (see [`Problem::run_taped`]).
+///
+/// Read-only after construction, so one value serves several threads and can be cached by
+/// `theta`.
+pub struct Taped<'p> {
+    problem: &'p Problem,
+    raw: RawResult,
+    closed: Vec<f64>,
+    rt: RunTape<'p>,
+    ws: Option<PostWs>,
+    outputs: IndexMap<Arc<str>, Output>,
+}
+
+impl Taped<'_> {
+    /// Whether the solve succeeded.
+    pub fn ok(&self) -> bool {
+        self.raw.status == Status::Success
+    }
+
+    /// The raw result of the solve.
+    pub fn raw(&self) -> &RawResult {
+        &self.raw
+    }
+
+    /// Fill `out` (length [`Problem::export_len`]) with the export vector, as
+    /// [`Problem::forward`] would, without solving again.
+    pub fn export(&self, out: &mut [f64]) -> Result<()> {
+        if !self.ok() && !matches!(self.problem.export, Export::LogLik) {
+            // The post tape did not run on a failed solve: evaluate the outputs the slow way.
+            let outputs = self.problem.outputs_of(&self.raw, &self.closed)?;
+            return self
+                .problem
+                .write_export(&outputs, &self.raw, &self.closed, out);
+        }
+        self.problem
+            .write_export(&self.outputs, &self.raw, &self.closed, out)
+    }
+
+    /// The log-likelihood, its gradient and status (see [`Problem::log_likelihood_and_grad`]).
+    pub fn log_likelihood_and_grad(&self) -> Result<(f64, Vec<f64>, LogLikStatus)> {
+        let pb = self.problem;
+        let mut zero = vec![0.0; pb.n_theta];
+        if !self.ok() {
+            let (v, st) = apply_failure_rule(0.0, Some(self.raw.status), &mut [&mut zero]);
+            return Ok((v, zero, st));
+        }
+        let lens = closed_lens(pb.saved.model());
+        let mut closed_bar = vec![0.0; lens.iter().sum()];
+        let mut total = 0.0;
+        // Cotangents on named outputs and on raw saves, summed over targets.
+        let mut out_bars: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
+        let mut s_bar: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
+        for t in &pb.targets.targets {
+            let scale_expr = t.likelihood.as_ref().and_then(|l| l.scale());
+            let scale = pb.resolve_scale(scale_expr, &self.closed)?;
+            let src = pb.source_of(&t.key, &self.outputs, &self.raw)?;
+            let lp = t.log_prob(&src, scale)?;
+            total += lp.ll;
+            self.seed_prediction(t, &src, &lp.pred_bar, &mut out_bars, &mut s_bar)?;
+            if let Some(Scale::Expr(e)) = scale_expr {
+                closed_bar[pb.closed_offset(e, &lens)] += lp.scale_bar;
+            }
+        }
+        let (value, status) = apply_failure_rule(total, Some(self.raw.status), &mut [&mut zero]);
+        if status != LogLikStatus::Ok {
+            return Ok((value, zero, status));
+        }
+        let grad = self.backprop(&out_bars, s_bar, closed_bar)?;
+        if grad.iter().any(|g| !g.is_finite()) {
+            let mut z = vec![0.0; pb.n_theta];
+            let (v, st) = apply_failure_rule(f64::NAN, Some(self.raw.status), &mut [&mut z]);
+            return Ok((v, z, st));
+        }
+        Ok((value, grad, status))
+    }
+
+    /// `theta_bar = J^T cot` for the export vector (see [`Problem::vjp`]).
+    pub fn vjp(&self, cot: &[f64], theta_bar: &mut [f64]) -> Result<()> {
+        let pb = self.problem;
+        // `Problem::export_len` of an outputs export solves once, so read the length here.
+        let m = match &pb.export {
+            Export::Outputs(names) if self.ok() => names
+                .iter()
+                .map(|n| {
+                    self.outputs
+                        .get(n)
+                        .map(|o| o.values.len())
+                        .ok_or_else(|| unknown_output(n))
+                })
+                .sum::<Result<usize>>()?,
+            // A failed solve has no outputs to measure; take the length the slow way.
+            Export::Outputs(_) => pb.export_len().unwrap_or(cot.len()),
+            _ => pb.export_len()?,
+        };
+        if cot.len() != m || theta_bar.len() != pb.n_theta {
+            return Err(OutputError::value(format!(
+                "vjp needs a cotangent of {m} values and a theta_bar of {} values, got {} and {}.",
+                pb.n_theta,
+                cot.len(),
+                theta_bar.len()
+            )));
+        }
+        if let Export::LogLik = pb.export {
+            let (_, g, _) = self.log_likelihood_and_grad()?;
+            for (o, g) in theta_bar.iter_mut().zip(g) {
+                *o = g * cot[0];
+            }
+            return Ok(());
+        }
+        if !self.ok() {
+            theta_bar.fill(0.0);
+            return Ok(());
+        }
+        let lens = closed_lens(pb.saved.model());
+        let mut closed_bar = vec![0.0; lens.iter().sum()];
+        let mut out_bars: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
+        let mut s_bar: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
+        match &pb.export {
+            Export::LogLik => unreachable!("handled above"),
+            Export::Outputs(names) => {
+                let mut at = 0;
+                for n in names {
+                    let o = self.outputs.get(n).ok_or_else(|| unknown_output(n))?;
+                    let seg = &cot[at..at + o.values.len()];
+                    at += o.values.len();
+                    accumulate(&mut out_bars, n, seg.to_vec());
+                }
+            }
+            Export::Targets => {
+                let mut at = 0;
+                for t in &pb.targets.targets {
+                    let n = t.times.len();
+                    let src = pb.source_of(&t.key, &self.outputs, &self.raw)?;
+                    self.seed_prediction(t, &src, &cot[at..at + n], &mut out_bars, &mut s_bar)?;
+                    at += n;
+                    if let Some(sc) = t.likelihood.as_ref().and_then(|l| l.scale()) {
+                        if let Scale::Expr(e) = sc {
+                            closed_bar[pb.closed_offset(e, &lens)] += cot[at];
+                        }
+                        at += 1;
+                    }
+                }
+            }
+        }
+        let g = self.backprop(&out_bars, s_bar, closed_bar)?;
+        theta_bar.copy_from_slice(&g);
+        Ok(())
+    }
+
+    /// Route a prediction cotangent to the output or raw save a target reads.
+    fn seed_prediction(
+        &self,
+        t: &Target,
+        src: &Output,
+        pred_bar: &[f64],
+        out_bars: &mut IndexMap<Arc<str>, Vec<f64>>,
+        s_bar: &mut IndexMap<Arc<str>, Vec<f64>>,
+    ) -> Result<()> {
+        let bar = t.align_vjp(src, pred_bar)?;
+        let dst = if self.outputs.contains_key(&t.key) {
+            out_bars
+        } else {
+            s_bar
+        };
+        accumulate(dst, &t.key, bar);
+        Ok(())
+    }
+
+    /// Post-tape reverse, then the model's `vjp`, then the free parameters' share of `p_bar`.
+    fn backprop(
+        &self,
+        out_bars: &IndexMap<Arc<str>, Vec<f64>>,
+        mut s_bar: IndexMap<Arc<str>, Vec<f64>>,
+        mut closed_bar: Vec<f64>,
+    ) -> Result<Vec<f64>> {
+        let pb = self.problem;
+        if let (Some(tape), Some(ws)) = (&pb.tape, &self.ws) {
+            let mut ws = ws.clone();
+            let bars: Vec<(&str, &[f64])> =
+                out_bars.iter().map(|(k, v)| (&**k, v.as_slice())).collect();
+            let post = tape.vjp(&mut ws, &bars)?;
+            for (k, v) in tape.save_keys().iter().zip(post.saves) {
+                accumulate(&mut s_bar, k, v);
+            }
+            // The tape's closed roots are `pb.closed` in order, as are the run layout's.
+            closed_bar
+                .iter_mut()
+                .zip(&post.closed)
+                .for_each(|(a, b)| *a += b);
+        }
+        let g = pb
+            .saved
+            .vjp(&self.rt, &s_bar, &closed_bar)
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        let mut grad = vec![0.0; pb.n_theta];
+        for f in &pb.free {
+            grad[f.theta_at..f.theta_at + f.len].copy_from_slice(&g.p_bar[f.p_at..f.p_at + f.len]);
+        }
+        Ok(grad)
+    }
+}
+
+fn accumulate(map: &mut IndexMap<Arc<str>, Vec<f64>>, key: &Arc<str>, v: Vec<f64>) {
+    match map.get_mut(key) {
+        Some(acc) => acc.iter_mut().zip(&v).for_each(|(a, b)| *a += b),
+        None => {
+            map.insert(key.clone(), v);
+        }
     }
 }
 

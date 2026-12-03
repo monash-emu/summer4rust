@@ -129,10 +129,92 @@ def test_potential_fn_from_initialize_model(p7):
     assert np.isfinite(float(u[0]))
 
 
-def test_bridge_overhead(p7):
-    """Prints the per-call time of the bare Rust call and of the jitted bridge (not asserted)."""
-    _, _, bm = p7
+def test_rust_equals_numpyro_likelihood_on_p7(refs):
+    """Rust scoring and numpyro scoring of the same Rust predictions: value and gradient agree
+    (decision-0005 envelope, and printed at what tolerance they really agree)."""
+    meta, arrays = refs("P7")
+    rtol, atol, k = envelope(meta)
+    bm_r = build(s4, arrays)
+    bm_n = build(s4, arrays, likelihood="numpyro")
+    assert bm_n.problem.export == "targets" and bm_r.problem.export == "loglik"
+    vg_r = jax.jit(jax.value_and_grad(lambda d: bm_r.log_likelihood(d, strict=True)))
+    vg_n = jax.jit(jax.value_and_grad(lambda d: bm_n.log_likelihood(d, strict=True)))
+    for x in (0.2, 0.3, 0.5, 0.7, 0.9, 1.3):
+        d = {"contact_rate": jnp.asarray(x)}
+        (vr, gr), (vn, gn) = vg_r(d), vg_n(d)
+        vr, vn = float(vr), float(vn)
+        gr, gn = float(gr["contact_rate"]), float(gn["contact_rate"])
+        print(f"rust vs numpyro {x}: value {vr:.12e} {vn:.12e} (rel {abs(vr - vn) / abs(vr):.1e});"
+              f" grad {gr:.12e} {gn:.12e} (rel {abs(gr - gn) / abs(gr):.1e})")
+        assert abs(vr - vn) <= k * (atol + rtol * abs(vr))
+        assert abs(gr - gn) <= k * (atol + rtol * abs(gr))
+        assert abs(vr - vn) <= 1e-9 * abs(vr)
+        assert abs(gr - gn) <= 1e-8 * abs(gr)
+
+
+def test_numpyro_likelihood_under_vmap_and_failure(refs):
+    _, arrays = refs("P7")
+    bm = build(s4, arrays, likelihood="numpyro")
+    xs = jnp.array([0.3, 0.5, 0.7, 0.9])
+    vg = jax.jit(jax.vmap(jax.value_and_grad(lambda x: bm.log_likelihood({"contact_rate": x}))))
+    v, g = vg(xs)
+    for i, x in enumerate(np.asarray(xs)):
+        v1, g1 = jax.value_and_grad(lambda t: bm.log_likelihood({"contact_rate": t}))(jnp.asarray(x))
+        assert abs(float(v[i]) - float(v1)) <= 1e-12 * abs(float(v1))
+        assert abs(float(g[i]) - float(g1)) <= 1e-10 * abs(float(g1))
+    bad = build(s4, arrays, likelihood="numpyro", max_steps=5)
+    v, g = jax.jit(jax.value_and_grad(bad.log_likelihood))({"contact_rate": jnp.asarray(0.5)})
+    assert float(v) == -1e30 and float(g["contact_rate"]) == 0.0
+
+
+def test_numpyro_likelihood_with_a_prior_scale_matches_rust(refs):
+    """A Normal target whose sd is a sampled site: the scale slot of the export carries its
+    gradient into Rust's VJP."""
+    import summer4rust.epi as epi
+    from ladder_runs import output_set
+    from models import LADDER
+
+    _, arrays = refs("P7")
+    cm = LADDER["P7"](s4).compile()
+
+    def make(lk):
+        t = s4.Target(
+            key="new_infections",
+            times=arrays["L5.obs_times"],
+            values=arrays["L5.obs_values"],
+            likelihood=epi.NormalLikelihood(epi.Uniform("sd", 1.0, 50.0)),
+        )
+        return epi.BayesianModel(
+            cm, {}, [epi.Uniform("contact_rate", 0.1, 1.5)], s4.TargetSet([t]),
+            outputs=output_set(s4, "P7", cm.pmap), run_kwargs=dict(t0=0.0, t1=60.0, dt=1.0),
+            likelihood=lk,
+        )
+
+    br, bn = make("rust"), make("numpyro")
+    d = {"contact_rate": jnp.asarray(0.5), "sd": jnp.asarray(10.0)}
+    (vr, gr) = jax.jit(jax.value_and_grad(br.log_likelihood))(d)
+    (vn, gn) = jax.jit(jax.value_and_grad(bn.log_likelihood))(d)
+    assert abs(float(vr) - float(vn)) <= 1e-9 * abs(float(vr))
+    for k_ in ("contact_rate", "sd"):
+        assert abs(float(gr[k_]) - float(gn[k_])) <= 1e-8 * abs(float(gr[k_]))
+
+
+def test_bridge_overhead(p7, refs):
+    """Prints the per-call time of the bare Rust call, the jitted bridge and a vmap batch of 8
+    (not asserted); both likelihood paths."""
+    _, arrays = refs("P7")
     n = 300
+
+    def timeit(fn, arg):
+        jax.block_until_ready(fn(arg))
+        for _ in range(20):
+            jax.block_until_ready(fn(arg))
+        t0 = time.perf_counter()
+        for _ in range(n):
+            jax.block_until_ready(fn(arg))
+        return (time.perf_counter() - t0) / n
+
+    _, _, bm = p7
     pr = bm.problem
     theta = np.array([0.5])
     for _ in range(20):
@@ -141,26 +223,23 @@ def test_bridge_overhead(p7):
     for _ in range(n):
         pr.log_likelihood_and_grad(theta)
     bare = (time.perf_counter() - t0) / n
-    vg = jax.jit(jax.value_and_grad(bm.log_likelihood))
+    thetas8 = np.linspace(0.3, 0.9, 8).reshape(8, 1)
+    t0 = time.perf_counter()
+    for _ in range(n):
+        pr.forward_batch(thetas8)
+    fwd8 = (time.perf_counter() - t0) / n
     d = {"contact_rate": jnp.asarray(0.5)}
-    jax.block_until_ready(vg(d))
-    for _ in range(20):
-        jax.block_until_ready(vg(d))
-    t0 = time.perf_counter()
-    for _ in range(n):
-        jax.block_until_ready(vg(d))
-    bridged = (time.perf_counter() - t0) / n
-    # a single native call = forward-only solve, for reference
-    t0 = time.perf_counter()
-    for _ in range(n):
-        pr.forward_batch(np.array([[0.5]]))
-    fwd = (time.perf_counter() - t0) / n
-    print(
-        f"OVERHEAD P7: bare log_likelihood_and_grad {bare * 1e6:.0f} us; jit(value_and_grad) "
-        f"through the bridge {bridged * 1e6:.0f} us (forward callback + backward callback, "
-        f"the backward re-solves); bare forward_batch {fwd * 1e6:.0f} us; "
-        f"bridge - bare = {(bridged - bare) * 1e6:.0f} us"
-    )
+    xs8 = jnp.asarray(thetas8[:, 0])
+    for name, lk in (("rust", None), ("numpyro", "numpyro")):
+        b = build(s4, arrays, likelihood=lk)
+        vg = jax.jit(jax.value_and_grad(b.log_likelihood))
+        vgb = jax.jit(jax.vmap(jax.value_and_grad(lambda x: b.log_likelihood({"contact_rate": x}))))
+        one, eight = timeit(vg, d), timeit(vgb, xs8)
+        print(
+            f"OVERHEAD P7 likelihood={name}: bare native log_likelihood_and_grad {bare * 1e6:.0f} us; "
+            f"jit(value_and_grad) {one * 1e6:.0f} us; vmap batch of 8 {eight * 1e6:.0f} us "
+            f"(native forward batch of 8: {fwd8 * 1e6:.0f} us)"
+        )
 
 
 # ---- live comparison with summer4 (needs `import summer4`)

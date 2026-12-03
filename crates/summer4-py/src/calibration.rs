@@ -6,16 +6,19 @@
 //! `aggregate` attributes. The `Problem` wraps `summer4_outputs::Problem`: every method forwards
 //! to it, releases the GIL around the solves and runs a batch of thetas on scoped threads.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use summer4_expr::{Expr, ParamPath, ParamValues, Run, param};
 use summer4_model::{End, RunSpec};
 use summer4_outputs::likelihood::{Aggregate, Likelihood, LogLikStatus, Scale};
-use summer4_outputs::{Export, OutputSet, Problem, ProblemBuilder, ReduceHow, Target, TargetSet};
+use summer4_outputs::{
+    Export, OutputSet, Problem, ProblemBuilder, ReduceHow, Taped, Target, TargetSet,
+};
 use summer4_solve::Status;
 
 use crate::convert::{array1, array2, f64_vec};
@@ -38,7 +41,7 @@ fn aggregate_of(obj: &Bound<'_, PyAny>) -> PyResult<Aggregate> {
         "mean" => Ok(Aggregate::Mean),
         "sum" => Ok(Aggregate::Sum),
         other => Err(PyValueError::new_err(format!(
-            "aggregate must be 'mean' or 'sum', got '{other}'."
+            "Unknown likelihood aggregate '{other}'. Known: 'mean', 'sum'."
         ))),
     }
 }
@@ -130,7 +133,7 @@ impl PyTarget {
             Some("mean") => t = t.with_reduce(ReduceHow::Mean),
             Some(other) => {
                 return Err(PyValueError::new_err(format!(
-                    "reduce must be 'sum' or 'mean', got '{other}'."
+                    "Unknown Target.reduce '{other}'. Known: 'sum', 'mean'."
                 )));
             }
         }
@@ -289,12 +292,70 @@ fn check_shape(name: &str, got: &[usize], rows_cols: (Option<usize>, usize)) -> 
 /// `(values (B, m), ok (B,))` of a forward batch.
 type ForwardBatch<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>);
 
+/// `(values (B, 1), ok (B,), grad (B, n_free))` of a loglik forward-and-gradient batch.
+type ForwardGradBatch<'py> = (
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<f64>>,
+);
+
+/// Taped solves kept from `forward_taped_batch` for the `vjp_batch` that follows it.
+///
+/// Memoisation keyed by the exact bits of `theta`: a taped solve is a pure function of `theta`,
+/// so a hit is always the right answer and a miss only costs a second solve. Oldest entries are
+/// dropped first.
+struct TapeCache {
+    cap: usize,
+    entries: VecDeque<(Vec<u64>, Arc<Taped<'static>>)>,
+}
+
+impl TapeCache {
+    fn key(theta: &[f64]) -> Vec<u64> {
+        theta.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn get(&self, theta: &[f64]) -> Option<Arc<Taped<'static>>> {
+        let k = Self::key(theta);
+        self.entries
+            .iter()
+            .rev()
+            .find(|(e, _)| *e == k)
+            .map(|(_, t)| t.clone())
+    }
+
+    fn put(&mut self, theta: &[f64], t: Arc<Taped<'static>>) {
+        let k = Self::key(theta);
+        if self.entries.iter().any(|(e, _)| *e == k) {
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((k, t));
+    }
+}
+
 /// The compiled calibration unit: the model, its save plan, targets and free parameters as
 /// functions of a flat `theta`. Thread-safe; share it freely.
+///
+/// The native problem is leaked (`Box::leak`) when built, so a taped solve (which borrows it)
+/// can sit in the cache without `unsafe`; building a `Problem` therefore costs its compiled model
+/// for the life of the process.
 #[pyclass(frozen, skip_from_py_object, name = "Problem", module = "summer4rust")]
 pub struct PyProblem {
-    inner: Arc<Problem>,
+    inner: &'static Problem,
     export: String,
+    export_len: usize,
+    cache: Mutex<TapeCache>,
+}
+
+impl PyProblem {
+    fn cached(&self, thetas: &[f64], n: usize, b: usize) -> Vec<Option<Arc<Taped<'static>>>> {
+        let cache = self.cache.lock().expect("tape cache poisoned");
+        (0..b)
+            .map(|i| cache.get(&thetas[i * n..(i + 1) * n]))
+            .collect()
+    }
 }
 
 #[pymethods]
@@ -307,8 +368,8 @@ impl PyProblem {
 
     /// Length of the export vector.
     #[getter]
-    fn export_len(&self) -> PyResult<usize> {
-        self.inner.export_len().map_err(pe)
+    fn export_len(&self) -> usize {
+        self.export_len
     }
 
     /// What `forward_batch` returns: `"loglik"`, `"targets"` or `"outputs"`.
@@ -340,8 +401,8 @@ impl PyProblem {
         check_shape("thetas", thetas.as_array().shape(), (None, n))?;
         let b = thetas.as_array().shape()[0];
         let flat: Vec<f64> = thetas.as_array().iter().copied().collect();
-        let m = self.inner.export_len().map_err(pe)?;
-        let problem = self.inner.clone();
+        let m = self.export_len;
+        let problem = self.inner;
         let rows = py.detach(move || {
             par_rows(b, |i| {
                 let mut out = vec![0.0; m];
@@ -360,10 +421,88 @@ impl PyProblem {
         Ok((array2(py, values, b, m)?, array1(py, ok)?))
     }
 
-    /// `(thetas (B, n_free), cot (B, export_len))` to `theta_bar (B, n_free)`.
-    ///
-    /// Only `export="loglik"` has a reverse pass today (`Problem::log_likelihood_and_grad`);
-    /// the other exports raise `NotImplementedError` until `summer4-outputs` has `Problem::vjp`.
+    /// Like `forward_batch`, but each row is solved with the tapes the reverse pass needs and
+    /// the tape is kept, so the `vjp_batch` at the same `thetas` does no solve (the JAX bridge's
+    /// forward rule). The values equal `forward_batch`'s.
+    fn forward_taped_batch<'py>(
+        &self,
+        py: Python<'py>,
+        thetas: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<ForwardBatch<'py>> {
+        let n = self.inner.n_free();
+        check_shape("thetas", thetas.as_array().shape(), (None, n))?;
+        let b = thetas.as_array().shape()[0];
+        let flat: Vec<f64> = thetas.as_array().iter().copied().collect();
+        let m = self.export_len;
+        let problem = self.inner;
+        let rows = py.detach(|| {
+            par_rows(b, |i| {
+                let taped = problem.run_taped(&flat[i * n..(i + 1) * n])?;
+                let mut out = vec![0.0; m];
+                taped.export(&mut out)?;
+                Ok::<_, summer4_outputs::OutputError>((out, Arc::new(taped)))
+            })
+        });
+        let mut values = Vec::with_capacity(b * m);
+        let mut ok = Vec::with_capacity(b);
+        {
+            let mut cache = self.cache.lock().expect("tape cache poisoned");
+            for (i, r) in rows.into_iter().enumerate() {
+                let (v, taped) = r.map_err(pe)?;
+                values.extend(v);
+                ok.push(if taped.ok() { 1.0 } else { 0.0 });
+                cache.put(&flat[i * n..(i + 1) * n], taped);
+            }
+        }
+        Ok((array2(py, values, b, m)?, array1(py, ok)?))
+    }
+
+    /// `export="loglik"` only: `thetas` `(B, n_free)` to `(values (B, 1), ok (B,), grad (B,
+    /// n_free))` from one taped solve per row: the value and the gradient together, so the JAX
+    /// bridge needs no reverse callback (the backward scales `grad` by the cotangent). A failed
+    /// solve gives `-1e30`, `ok = 0.0` and an exactly zero gradient.
+    fn forward_grad_batch<'py>(
+        &self,
+        py: Python<'py>,
+        thetas: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<ForwardGradBatch<'py>> {
+        let n = self.inner.n_free();
+        check_shape("thetas", thetas.as_array().shape(), (None, n))?;
+        if self.export != "loglik" {
+            return Err(PyValueError::new_err(format!(
+                "forward_grad_batch needs export='loglik' (this problem exports '{}').",
+                self.export
+            )));
+        }
+        let b = thetas.as_array().shape()[0];
+        let flat: Vec<f64> = thetas.as_array().iter().copied().collect();
+        let problem = self.inner;
+        let rows = py.detach(|| {
+            par_rows(b, |i| {
+                let taped = problem.run_taped(&flat[i * n..(i + 1) * n])?;
+                let (v, g, _) = taped.log_likelihood_and_grad()?;
+                Ok::<_, summer4_outputs::OutputError>((v, g, taped.ok()))
+            })
+        });
+        let mut values = Vec::with_capacity(b);
+        let mut ok = Vec::with_capacity(b);
+        let mut grad = Vec::with_capacity(b * n);
+        for r in rows {
+            let (v, g, o) = r.map_err(pe)?;
+            values.push(v);
+            ok.push(if o { 1.0 } else { 0.0 });
+            grad.extend(g);
+        }
+        Ok((
+            array2(py, values, b, 1)?,
+            array1(py, ok)?,
+            array2(py, grad, b, n)?,
+        ))
+    }
+
+    /// `(thetas (B, n_free), cot (B, export_len))` to `theta_bar (B, n_free)`: `Problem::vjp`
+    /// of every export kind. A row whose `theta` was just given to `forward_taped_batch` reuses
+    /// that solve; any other row solves again.
     fn vjp_batch<'py>(
         &self,
         py: Python<'py>,
@@ -373,23 +512,21 @@ impl PyProblem {
         let n = self.inner.n_free();
         check_shape("thetas", thetas.as_array().shape(), (None, n))?;
         let b = thetas.as_array().shape()[0];
-        let m = self.inner.export_len().map_err(pe)?;
+        let m = self.export_len;
         check_shape("cot", cot.as_array().shape(), (Some(b), m))?;
-        if self.export != "loglik" {
-            return Err(PyNotImplementedError::new_err(format!(
-                "vjp_batch is only available for export='loglik' (this problem exports \
-                 '{}'): summer4-outputs has no Problem::vjp for the exported vector yet.",
-                self.export
-            )));
-        }
         let flat: Vec<f64> = thetas.as_array().iter().copied().collect();
         let cots: Vec<f64> = cot.as_array().iter().copied().collect();
-        let problem = self.inner.clone();
-        let rows = py.detach(move || {
+        let hits = self.cached(&flat, n, b);
+        let problem = self.inner;
+        let rows = py.detach(|| {
             par_rows(b, |i| {
-                problem
-                    .log_likelihood_and_grad(&flat[i * n..(i + 1) * n])
-                    .map(|(_, g, _)| g.into_iter().map(|x| x * cots[i]).collect::<Vec<f64>>())
+                let mut bar = vec![0.0; n];
+                let c = &cots[i * m..(i + 1) * m];
+                match &hits[i] {
+                    Some(t) => t.vjp(c, &mut bar),
+                    None => problem.vjp(&flat[i * n..(i + 1) * n], c, &mut bar),
+                }
+                .map(|()| bar)
             })
         });
         let mut out = Vec::with_capacity(b * n);
@@ -408,7 +545,7 @@ impl PyProblem {
         theta: PyReadonlyArray1<'py, f64>,
     ) -> PyResult<(f64, String, Bound<'py, PyArray1<f64>>)> {
         let th: Vec<f64> = theta.as_array().iter().copied().collect();
-        let problem = self.inner.clone();
+        let problem = self.inner;
         let (v, g, st) = py
             .detach(move || problem.log_likelihood_and_grad(&th))
             .map_err(pe)?;
@@ -556,9 +693,15 @@ fn build_problem(
             b.build()
         })
         .map_err(pe)?;
+    let export_len = problem.export_len().map_err(pe)?;
     Ok(PyProblem {
-        inner: Arc::new(problem),
+        inner: Box::leak(Box::new(problem)),
         export: export.to_string(),
+        export_len,
+        cache: Mutex::new(TapeCache {
+            cap: 256,
+            entries: VecDeque::new(),
+        }),
     })
 }
 

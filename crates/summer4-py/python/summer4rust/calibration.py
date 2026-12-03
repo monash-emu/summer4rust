@@ -22,7 +22,7 @@ _FAILURE = -1e30
 
 def _check_aggregate(aggregate: str) -> str:
     if aggregate not in ("mean", "sum"):
-        raise ValueError(f"aggregate must be 'mean' or 'sum', got '{aggregate}'.")
+        raise ValueError(f"Unknown likelihood aggregate '{aggregate}'. Known: 'mean', 'sum'.")
     return aggregate
 
 
@@ -104,10 +104,14 @@ def _set_path(tree: dict, path: tuple[str, ...], value) -> None:
 class BayesianModel:
     """A model, priors and targets as a numpyro model backed by Rust.
 
-    The log-likelihood is Rust's (``likelihood="rust"``, one callback per call). summer4's
-    default, scoring the targets with numpyro distributions over Rust outputs
-    (``likelihood="numpyro"``, decision D6), needs a reverse pass over the exported targets that
-    ``summer4-outputs`` does not have yet; it raises ``NotImplementedError``.
+    ``likelihood`` picks who scores the targets (open decision D16):
+
+    * ``"rust"`` (the default for now): Rust computes the log-likelihood and its gradient in one
+      solve; the JAX bridge has one callback per call.
+    * ``"numpyro"`` (summer4's own idiom, decision D6): Rust exports the aligned target
+      predictions (and the resolved scales) and numpyro's ``Normal``, ``Poisson`` and
+      ``NegativeBinomial2`` score them, with summer4's aggregation. Gradients flow through numpyro
+      into Rust's VJP over the exported vector. Use it when a likelihood must stay in JAX.
     """
 
     def __init__(
@@ -128,32 +132,30 @@ class BayesianModel:
                 "BayesianModel(preprocess=...) is not supported by summer4rust: the model is "
                 "compiled to Rust and runs without Python callbacks."
             )
-        if likelihood == "numpyro":
-            raise NotImplementedError(
-                "likelihood='numpyro' needs Problem::vjp over the exported targets, which "
-                "summer4-outputs does not provide yet; use likelihood='rust'."
-            )
-        if likelihood != "rust":
+        if likelihood not in ("rust", "numpyro"):
             raise ValueError(f"likelihood must be 'rust' or 'numpyro', got '{likelihood}'.")
         run_kwargs = dict(run_kwargs or {})
         if "save" in run_kwargs:
             raise ValueError(
-                "run_kwargs must not contain 'save': BayesianModel plans the saves from the "
+                "run_kwargs must not include save=; BayesianModel builds the save plan from "
                 "targets and outputs."
             )
         if not isinstance(targets, TargetSet):
             targets = TargetSet(targets)
-        priors = list(priors)
-        seen: set[str] = set()
-        for p in priors:
+        seen: dict[str, Any] = {}
+        given, priors = list(priors), []
+        for p in given:
             if p.name in seen:
-                raise ValueError(f"Duplicate prior name '{p.name}'.")
-            seen.add(p.name)
+                if seen[p.name] != p:
+                    raise ValueError(f"Duplicate prior name '{p.name}'.")
+                continue  # the same prior given twice is one site, as in summer4
+            seen[p.name] = p
+            priors.append(p)
         sites = list(priors)
         for t in targets.targets:
             sc = getattr(t.likelihood, "scale", None) if t.likelihood is not None else None
             if sc is not None and _is_prior(sc) and sc.name not in seen:
-                seen.add(sc.name)
+                seen[sc.name] = sc
                 sites.append(sc)
         # Refuse hard conditions on parameters before any work (decision 0004).
         compiled.check_calibratable()
@@ -167,7 +169,9 @@ class BayesianModel:
         self.likelihood = likelihood
         self.run_kwargs = run_kwargs
         paths: list[tuple[str, ...]] = [tuple(p) for p in compiled.param_names()]
-        for s in sites:
+        # Only prior-valued likelihood scales add parameters (`Param(name)` in a closed root);
+        # a prior the model never reads is an unused sample site, as in summer4.
+        for s in sites[len(priors) :]:
             if (s.name,) not in paths:
                 paths.append((s.name,))
         from ._native import build_problem
@@ -179,7 +183,7 @@ class BayesianModel:
             fixed=self.fixed_params,
             y0=y0,
             free=paths,
-            export="loglik",
+            export="loglik" if likelihood == "rust" else "targets",
             **run_kwargs,
         )
         self._paths = [tuple(p) for p, _ in self.problem.param_paths()]
@@ -232,13 +236,55 @@ class BayesianModel:
         """The log-likelihood at ``draws`` (a traceable JAX scalar; gradients flow to draws)."""
         import jax.numpy as jnp
 
+        for t in self.targets.targets:
+            if t.likelihood is None:
+                raise ValueError(
+                    f"Target '{t.key}' has no likelihood; set Target(..., likelihood=...) before "
+                    "log_likelihood."
+                )
         f = self._rust_fn()
         params = self.merge_params(draws)
         if strict:
+            missing = [n for n in self.prior_names() if n not in dict(draws)]
+            if missing:
+                raise ValueError(f"missing prior sites: {missing}")
             self.check_params(params)
         values, ok = f(self._theta(params, jnp))
-        ll = jnp.where(ok > 0.5, values[0], _FAILURE)
+        ll = values[0] if self.likelihood == "rust" else self._score(values)
+        ll = jnp.where(ok > 0.5, ll, _FAILURE)
         return jnp.nan_to_num(ll, nan=_FAILURE, posinf=_FAILURE, neginf=_FAILURE)
+
+    def _score(self, values):
+        """Sum over targets of the aggregated numpyro log density of the exported predictions
+        (``values``: per target its predictions, then its scale if the likelihood has one)."""
+        import jax.numpy as jnp
+        import numpyro.distributions as dist
+
+        total = 0.0
+        at = 0
+        for t in self.targets.targets:
+            lk = t.likelihood
+            if lk is None:
+                raise ValueError(
+                    f"Target '{t.key}' has no likelihood; set Target(..., likelihood=...) before "
+                    "log_likelihood."
+                )
+            n = len(t.times)
+            pred = values[at : at + n]
+            at += n
+            obs = jnp.asarray(t.values)
+            if lk.kind == "poisson":
+                d = dist.Poisson(pred)
+            else:
+                scale = values[at]
+                at += 1
+                if lk.kind == "normal":
+                    d = dist.Normal(pred, scale)
+                else:
+                    d = dist.NegativeBinomial2(pred, scale)
+            lp = d.log_prob(obs)
+            total = total + (jnp.mean(lp) if lk.aggregate == "mean" else jnp.sum(lp))
+        return total
 
     def numpyro_model(self):
         """A numpyro model: each site sampled from its prior, then ``factor`` of the likelihood."""

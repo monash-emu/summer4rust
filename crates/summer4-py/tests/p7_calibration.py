@@ -16,8 +16,8 @@ RUN_KWARGS = dict(t0=0.0, t1=60.0, dt=1.0)
 POINTS = (0.3, 0.5, 0.9)
 
 
-def build(s4, arrays, **extra_run_kwargs):
-    """The P7 ``BayesianModel`` of package ``s4``."""
+def build(s4, arrays, *, likelihood=None, **extra_run_kwargs):
+    """The P7 ``BayesianModel`` of package ``s4`` (``likelihood=`` only for summer4rust)."""
     epi = importlib.import_module(s4.__name__ + ".epi")
     cm = LADDER["P7"](s4).compile()
     outputs = output_set(s4, "P7", cm.pmap)
@@ -34,6 +34,7 @@ def build(s4, arrays, **extra_run_kwargs):
         s4.TargetSet((target,)),
         outputs=outputs,
         run_kwargs={**RUN_KWARGS, **extra_run_kwargs},
+        **({} if likelihood is None else {"likelihood": likelihood}),
     )
 
 
