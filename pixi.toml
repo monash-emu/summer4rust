@@ -96,6 +96,8 @@ test-p9-l5 = { cmd = "pytest crates/summer4-py/tests/test_p9_l5.py -q -s -m jax"
 calibrate-p9 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p9.py -q -s -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P9 (linear, smooth) through Rust, 600+800 draws; 30-70 min per variant (-k smooth or -k linear selects one; P9_SMOKE=1 for a 20+20 smoke run)" }
 bench-p7 = { cmd = "python crates/summer4-py/bench/bench_p7.py", description = "P7 timing, Rust vs summer4 (run with LAPTOP_BENCH=1)" }
 
+bench-p9 = { cmd = "python crates/summer4-py/bench/bench_p9.py", description = "P9 timing and scaling, Rust vs summer4 (run with LAPTOP_BENCH=1 after develop; pass --smoke for a quick non-bench check; 10-15 min)" }
+
 [environments]
 parity = { features = ["parity"], no-default-feature = true }
 enzyme = { features = ["enzyme"], no-default-feature = true }

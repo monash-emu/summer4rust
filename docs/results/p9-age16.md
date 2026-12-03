@@ -142,4 +142,90 @@ The `beta(t)` posterior (200 draws) is nearly identical for the two variants: me
 
 ## Benchmarks
 
-(Card B9.)
+Card B9, spec section 4.3. Script `crates/summer4-py/bench/bench_p9.py`
+(`LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p9`), data
+`crates/summer4-py/bench/results-p9.json`, plot `p9-scaling.svg`.
+
+**Status: indicative, not a clean strict bench.** The strict run (`devq bench --strict
+--opportunistic --wait 1500`) completed once but exited 76: macOS scanners were busy (peak 73% CPU),
+so devq marks the timings as possibly skewed. The rerun after 76 and an earlier attempt both exited
+75 or never started: another project's job of more than 7 hours held the build machine, so there
+was no quiet window (3 attempts). The numbers below are that completed, flagged run. Its min-to-median spread is
+small (under 5% for most cells; the maxima reach 60% above the median in two vmap-4 cells), but treat the absolute values as
+indicative and the ratios as the result. A clean rerun is still open.
+
+Settings: point = the L5 `truth` point (P7: `contact_rate` 0.5), 3 warm-up calls then 50 repeats,
+median / min / max in ms, JAX x64 on CPU. "Native" is summer4rust through `Problem` with no JAX
+(value: `forward_batch` on one row; gradient: `log_likelihood_and_grad`); "bridge" is
+`jax.jit` of `bm.log_likelihood` (or `value_and_grad`) of summer4rust; "summer4" is the same
+function of summer4's `BayesianModel`. vmap-4 is `jax.jit(jax.vmap(value_and_grad))` over 4 points
+(what vectorized NUTS issues). All three P9 data sets are the same observations (the group bounds
+20 and 60 are band edges for n_age 4, 8, 16).
+
+| Model (states) | Measured | summer4rust native | summer4rust bridge | summer4 |
+|---|---|---|---|---|
+| P7 (3) | value | 0.018 / 0.017 / 0.020 | 0.116 / 0.111 / 0.143 | 0.042 / 0.040 / 0.057 |
+| | gradient | 0.050 / 0.049 / 0.052 | 0.157 / 0.152 / 0.181 | 0.066 / 0.064 / 0.075 |
+| | vmap-4 gradient | | 0.228 / 0.201 / 0.382 | 0.129 / 0.127 / 0.144 |
+| P9-linear n_age 4 (16) | value | 0.251 / 0.243 / 0.266 | 0.490 / 0.479 / 0.509 | 0.284 / 0.280 / 0.299 |
+| | gradient | 0.826 / 0.807 / 0.891 | 1.157 / 1.124 / 1.475 | 0.833 / 0.820 / 1.251 |
+| | vmap-4 gradient | | 1.418 / 1.244 / 2.312 | 3.075 / 2.996 / 3.362 |
+| P9-linear n_age 8 (32) | value | 0.445 / 0.432 / 0.492 | 0.628 / 0.609 / 0.864 | 0.387 / 0.383 / 0.402 |
+| | gradient | 1.576 / 1.562 / 1.727 | 1.842 / 1.774 / 2.089 | 1.186 / 1.175 / 1.222 |
+| | vmap-4 gradient | | 2.050 / 1.925 / 2.484 | 4.801 / 4.735 / 5.276 |
+| P9-linear n_age 16 (64) | value | 0.886 / 0.867 / 1.102 | 0.973 / 0.926 / 1.543 | 0.582 / 0.575 / 0.611 |
+| | gradient | 3.101 / 3.056 / 3.493 | 3.192 / 3.149 / 3.470 | 2.018 / 1.994 / 2.236 |
+| | vmap-4 gradient | | 3.450 / 3.353 / 3.830 | 7.277 / 7.176 / 8.591 |
+| P9-smooth n_age 16 (64) | value | 0.688 / 0.639 / 0.863 | 0.858 / 0.847 / 0.886 | 0.515 / 0.506 / 0.544 |
+| | gradient | 2.657 / 2.639 / 2.696 | 3.007 / 2.886 / 3.411 | 1.713 / 1.686 / 1.899 |
+| | vmap-4 gradient | | 3.291 / 3.118 / 3.612 | 5.877 / 5.767 / 7.045 |
+
+Cells are median / min / max in ms over 50 repeats.
+
+### Speed-ups (summer4 median divided by summer4rust median; below 1 means summer4 is faster)
+
+| Model | gradient, native | gradient, bridge | vmap-4 gradient, bridge |
+|---|---|---|---|
+| P7 | 1.33x (0.066 / 0.050 ms) | 0.42x (0.066 / 0.157) | 0.57x (0.129 / 0.228) |
+| P9-linear 4 | 1.01x (0.833 / 0.826) | 0.72x (0.833 / 1.157) | 2.17x (3.075 / 1.418) |
+| P9-linear 8 | 0.75x (1.186 / 1.576) | 0.64x (1.186 / 1.842) | 2.34x (4.801 / 2.050) |
+| P9-linear 16 | 0.65x (2.018 / 3.101) | 0.63x (2.018 / 3.192) | 2.11x (7.277 / 3.450) |
+| P9-smooth 16 | 0.64x (1.713 / 2.657) | 0.57x (1.713 / 3.007) | 1.79x (5.877 / 3.291) |
+
+For one gradient call, summer4 is about 1.5x faster than summer4rust at the 64-state P9 models, and
+the two are level at 16 states. Under `vmap` of 4 (the shape vectorized NUTS makes) summer4rust is
+1.8x to 2.3x faster at every P9 size: summer4 runs the 4 solves as one batched while loop whose cost
+is roughly 4x, while the Rust callback solves the rows in parallel. P7 is the exception in both
+directions (native 1.33x faster, anything through JAX slower), since at 0.05 ms the JAX dispatch
+and callback overhead dominates.
+
+### Scaling
+
+![ms per gradient against state count](p9-scaling.svg)
+
+Fitted log-log slope of the median gradient time against state count, over P7 and the three
+P9-linear sizes (3, 16, 32, 64 states): summer4rust native **1.37**, summer4rust bridge **0.99**,
+summer4 **1.13**. The fit is pulled by P7, whose structure differs from P9. Over the P9-linear sizes
+only (16 to 64 states, 4x): native 0.96, bridge 0.73, summer4 0.64. The gradient cost grows about 3.8x
+for native, 2.8x for the bridge and 2.4x for summer4 when the state count grows 4x (and the mixing
+matrix 16x). The solver step count is not controlled across n_age, so part of the growth may come
+from the solves themselves.
+
+### Reading, with the tape profile
+
+[`p9-tape-profile.md`](p9-tape-profile.md) found the summer4rust gradient dominated by
+per-instruction overhead: about 50 000 instruction executions per P9 gradient, almost all scalar.
+If that overhead were everything, the native time would barely move with n_age. It does move,
+near-linearly (0.96 over 16 to 64 states), so the per-element work (more edges, longer gather and
+scatter lists, 16 x 16 mixing) is not negligible at 64 states. summer4's JAX kernels grow more
+slowly (0.64) because XLA fuses per-state work into vector ops with a fixed dispatch cost. That
+points to the same remedy as the profile: fewer, longer instructions (vectorising the scalar ops
+and fusing the per-stage sequences) would help most at the sizes P9 uses. Not tested here.
+
+### NUTS wall time (indicative, not a strict bench)
+
+From `<case>.json` (summer4) and the Y9 runs above (summer4rust), 4 chains, 600 + 800, compile
+included, shared machine: P9-linear 863 s against 2355 s (2.7x), P9-smooth 935 s against 1979 s
+(2.1x). This agrees with the vmap-4 column and not with the single-call column, because vectorized
+NUTS issues batched calls. Per-call timings do not carry over to NUTS directly: the leapfrog counts
+differ (linear 95.7 against 120.7 steps per draw; smooth 125.6 against 109.0).
