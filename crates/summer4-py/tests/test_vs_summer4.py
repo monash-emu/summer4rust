@@ -13,6 +13,16 @@ import pytest
 
 summer4 = pytest.importorskip("summer4")
 import summer4rust as rust  # noqa: E402
+from equivalence import Envelope, assert_equivalent, euler_envelope, jax_error_of  # noqa: E402
+from ladder_runs import (  # noqa: E402
+    as_array,
+    l3_keys,
+    l4_keys,
+    run_outputs,
+    run_saves,
+    solver_kwargs,
+    tolerances,
+)
 from models import LADDER  # noqa: E402
 
 pytestmark = pytest.mark.summer4
@@ -332,3 +342,286 @@ def test_refusals_that_are_deliberate_deviations():
     model.add_flow(rust.ExitFlow("d", rust.Everything(), 0.1))
     with pytest.raises(TypeError, match="not supported by summer4rust"):
         model.compile(prepare_fn=lambda p: p)
+
+
+# ---- running: L3 saves and L4 outputs, the same builders on both packages
+
+
+def _env(run):
+    rtol, atol, euler = tolerances(run)
+    return euler_envelope() if euler else Envelope.solver(rtol, atol)
+
+
+def _runs(meta):
+    return [r for r in meta["runs"] if solver_kwargs(r) is not None]
+
+
+def _flat(x):
+    return np.asarray(x, dtype=np.float64).reshape(-1)
+
+
+def _info(res):
+    s = res.solver
+    return {
+        "solver": s.solver,
+        "num_steps": None if s.num_steps is None else int(s.num_steps),
+        "accepted": None if s.num_accepted_steps is None else int(s.num_accepted_steps),
+        "rejected": None if s.num_rejected_steps is None else int(s.num_rejected_steps),
+        "result_code": None if s.result_code is None else int(s.result_code),
+        "max_steps": None if s.max_steps is None else int(s.max_steps),
+        "ok": bool(s.ok),
+    }
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_run_saves_agree_with_summer4(case, refs, capsys):
+    """L3 live: both packages run the exported runs; saves agree within the envelope and
+    summer4rust is as accurate as summer4 against the high-accuracy truth."""
+    meta, arrays = refs(case)
+    cm_a = LADDER[case](summer4).compile()
+    cm_b = LADDER[case](rust).compile()
+    lines = []
+    for run in _runs(meta):
+        name = run["name"]
+        a = run_saves(summer4, cm_a, case, run, arrays)
+        b = run_saves(rust, cm_b, case, run, arrays)
+        assert list(a.keys()) == list(b.keys()) == l3_keys(run)
+        env = _env(run)
+        for key in l3_keys(run):
+            va, vb = np.asarray(a[key].array()), as_array(b[key])
+            assert va.shape == vb.shape, f"{case}/{name}/{key}"
+            np.testing.assert_array_equal(np.asarray(a[key].times.values), b[key].times.values)
+            assert tuple(a[key].dims) == tuple(b[key].dims), f"{case}/{name}/{key}: dims"
+            width = vb.shape[-1] if vb.ndim > 1 else 1
+            r = assert_equivalent(
+                f"{case}/{name}/{key}",
+                vb,
+                va,  # summer4's live values play the baseline
+                _flat(arrays[f"TRUTH.{name}.saves.{key}"]),
+                width,
+                jax_error_of(arrays, name, "saves", key),
+                env,
+            )
+            lines.append(f"{case}/{name}/{key:<22} agree {r['agree_ratio']:8.2e} x envelope")
+        ia, ib = _info(a), _info(b)
+        for field in ("solver", "max_steps", "result_code", "ok"):
+            assert ia[field] == ib[field], f"{case}/{name}: SolverInfo.{field}: {ia} vs {ib}"
+        if run["solver"]["name"] == "euler":
+            assert ia["num_steps"] == ib["num_steps"], f"{case}/{name}: Euler step count"
+        lines.append(f"{case}/{name} steps summer4 {ia} | summer4rust {ib}")
+        fa, fb = np.asarray(a.final_state.data), np.asarray(b.final_state.data)
+        np.testing.assert_allclose(fb, fa, rtol=env.k * env.rtol, atol=env.k * env.atol)
+        np.testing.assert_allclose(float(b.final_time), float(a.final_time))
+    with capsys.disabled():
+        print(f"\nlive L3 {case}")
+        for line in lines:
+            print("  " + line)
+
+
+@pytest.mark.parametrize("case", [c for c in CASES if c not in ("P1", "P2")])
+def test_run_outputs_agree_with_summer4(case, refs, capsys):
+    """L4 live: ``OutputSet`` outputs of both packages, same names, dims and values."""
+    meta, arrays = refs(case)
+    cm_a = LADDER[case](summer4).compile()
+    cm_b = LADDER[case](rust).compile()
+    lines = []
+    for run in _runs(meta):
+        if not l4_keys(run):
+            continue
+        name = run["name"]
+        a = run_outputs(summer4, cm_a, case, run, arrays)
+        b = run_outputs(rust, cm_b, case, run, arrays)
+        assert list(a.keys()) == list(b.keys())
+        env = _env(run)
+        for key in l4_keys(run):
+            va, vb = np.asarray(a[key].array()), as_array(b[key])
+            assert va.shape == vb.shape, f"{case}/{name}/{key}"
+            assert tuple(a[key].dims) == tuple(b[key].dims), f"{case}/{name}/{key}: dims"
+            width = vb.shape[-1] if vb.ndim > 1 else 1
+            r = assert_equivalent(
+                f"{case}/{name}/{key}",
+                vb,
+                va,
+                _flat(arrays[f"TRUTH.{name}.outputs.{key}"]),
+                width,
+                jax_error_of(arrays, name, "outputs", key),
+                env,
+            )
+            lines.append(f"{case}/{name}/{key:<26} agree {r['agree_ratio']:8.2e} x envelope")
+    with capsys.disabled():
+        print(f"\nlive L4 {case}")
+        for line in lines:
+            print("  " + line)
+
+
+# ---- frames: column names and the index name, byte for byte (D18)
+
+
+@pytest.mark.parametrize("case", ["P5a", "P6_assortative"])
+def test_to_frame_columns_match_summer4(case, refs):
+    pytest.importorskip("polars")
+    meta, arrays = refs(case)
+    run = _runs(meta)[0]
+    cm_a = LADDER[case](summer4).compile()
+    cm_b = LADDER[case](rust).compile()
+    a = run_saves(summer4, cm_a, case, run, arrays)
+    b = run_saves(rust, cm_b, case, run, arrays)
+    for key in l3_keys(run):
+        fa, fb = a[key].to_frame(), b[key].to_frame()
+        assert list(fa.columns) == list(fb.columns), f"{case}/{key}"
+        np.testing.assert_allclose(fb["time"].to_numpy(), fa["time"].to_numpy())
+        # The reduced and time-free shapes too (one row; a series; per-group columns).
+        for label, ea, eb in (
+            ("sum_by", a[key].sum_by(), b[key].sum_by()),
+            ("integrate", a[key].sum_by().integrate(), b[key].sum_by().integrate()),
+            ("at", a[key].at(10.0), b[key].at(10.0)),
+        ):
+            assert list(ea.to_frame().columns) == list(eb.to_frame().columns), (
+                f"{case}/{key}/{label}"
+            )
+    if l4_keys(run):
+        oa = run_outputs(summer4, cm_a, case, run, arrays)
+        ob = run_outputs(rust, cm_b, case, run, arrays)
+        for key in l4_keys(run):
+            assert list(oa[key].to_frame().columns) == list(ob[key].to_frame().columns), key
+    pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    key = l3_keys(run)[0]
+    pa, pb = a[key].to_pandas(), b[key].to_pandas()
+    assert pa.index.name == pb.index.name == "time"
+    assert list(pa.columns) == list(pb.columns)
+
+
+# ---- error cases of running and outputs: same class, same message
+
+
+def _sir(m):
+    state = m.Property("state", ("S", "I", "R"))
+    age = m.Property("age", ("child", "adult"))
+    model = m.FlowModel(m.PropertyMap.from_property(state).stratify(age))
+    model.add_flow(m.TransitionFlow("infection", state["S"], state["I"], 0.2))
+    model.add_flow(m.TransitionFlow("recovery", state["I"], state["R"], 0.1))
+    y0 = np.arange(1.0, 7.0)
+    return state, age, model.compile(), y0
+
+
+def _result(m):
+    state, age, cm, y0 = _sir(m)
+    return state, age, cm.run({}, y0, t0=0.0, t1=5.0, dt=1.0, solver="euler")
+
+
+def _run_kw(**kw):
+    def case(m):
+        _s, _a, cm, y0 = _sir(m)
+        cm.run({}, y0, **{"t0": 0.0, "dt": 1.0, **kw})
+
+    return case
+
+
+def _res_op(fn):
+    def case(m):
+        state, age, res = _result(m)
+        fn(m, state, age, res)
+
+    return case
+
+
+def _outputs_case(fn):
+    def case(m):
+        state, age, cm, y0 = _sir(m)
+        fn(m, state, age, cm, y0)
+
+    return case
+
+
+def _o_cycle(m, state, age, cm, y0):
+    o = m.OutputSet()
+    o["a"] = o.ref("b")
+    o["b"] = o.ref("a") + 1.0
+    o.plan()
+
+
+def _o_missing(m, state, age, cm, y0):
+    o = m.OutputSet()
+    o["a"] = o.ref("nope")
+    o.plan()
+
+
+def _o_clash(m, state, age, cm, y0):
+    o = m.OutputSet()
+    o["I"] = m.Compartments(where=state["I"])
+    o.plan(m.SavePlan(requests={"I": m.SaveRequest(m.FlowMass("recovery"))}))
+
+
+def _o_flow_values(m, state, age, cm, y0):
+    m.OutputSet(flow_values="x")
+
+
+def _o_aggregate_empty(m, state, age, cm, y0):
+    m.OutputSet().aggregate("a", [])
+
+
+def _o_getitem(m, state, age, cm, y0):
+    m.OutputSet()["zzz"]
+
+
+def _o_unknown_flow(m, state, age, cm, y0):
+    o = m.OutputSet()
+    o["x"] = m.FlowMass("nope").sum_by()
+    cm.run({}, y0, t0=0.0, t1=3.0, dt=1.0, solver="euler", outputs=o)
+
+
+CASES_ERR_RUN = {
+    "run_no_window": _run_kw(),
+    "run_both_t1_and_steps": _run_kw(t1=3.0, steps=3),
+    "run_dt_zero": _run_kw(t1=3.0, dt=0.0),
+    "run_t1_before_t0": _run_kw(t0=5.0, t1=1.0),
+    "run_unknown_solver": _run_kw(t1=3.0, solver="nope"),
+    "run_euler_tolerances": _run_kw(t1=3.0, solver="euler", rtol=1e-3),
+    "run_bad_save": _run_kw(t1=3.0, save={"a": 1}),
+    "flowmass_empty": lambda m: m.FlowMass(()),
+    "flowmass_repeat": lambda m: m.FlowMass(("a", "a")),
+    "sum_by_flow_without_side": _res_op(lambda m, s, a, r: r["recovery"].sum_by(a)),
+    "sum_by_compartments_with_side": _res_op(
+        lambda m, s, a, r: r["compartments"].sum_by(a, side="source")
+    ),
+    "sum_by_series": _res_op(lambda m, s, a, r: r["compartments"].sum_by().sum_by()),
+    "scalar_on_series": _res_op(lambda m, s, a, r: r["compartments"].sum_by().scalar()),
+    "at_times_time_free": _res_op(
+        lambda m, s, a, r: r["compartments"].sum_by().integrate().at_times([1.0])
+    ),
+    "with_values_shape": _res_op(lambda m, s, a, r: r["compartments"].with_values(np.ones(2))),
+    "with_values_output": _res_op(
+        lambda m, s, a, r: r["compartments"].with_values(r["compartments"])
+    ),
+    "cumulative_integral_method": _res_op(
+        lambda m, s, a, r: r["compartments"].cumulative_integral(method="simpson")
+    ),
+    "result_unknown_key": _res_op(lambda m, s, a, r: r["nope"]),
+    "outputset_cycle": _outputs_case(_o_cycle),
+    "outputset_missing_ref": _outputs_case(_o_missing),
+    "outputset_key_clash": _outputs_case(_o_clash),
+    "outputset_flow_values": _outputs_case(_o_flow_values),
+    "outputset_aggregate_empty": _outputs_case(_o_aggregate_empty),
+    "outputset_getitem": _outputs_case(_o_getitem),
+    "outputset_unknown_flow": _outputs_case(_o_unknown_flow),
+}
+
+# Message differences found by this comparison, with the reason (as ``KNOWN_DIFFERENCES`` above).
+# A case listed here must still raise the same class in both packages.
+KNOWN_RUN_DIFFERENCES: dict[str, str] = {
+    "outputset_key_clash": "summer4-outputs prints the two quantities with Rust Debug formatting "
+    "instead of Python reprs (OutputSet::plan); class and the 'is already' text agree",
+}
+
+
+@pytest.mark.parametrize("name", list(CASES_ERR_RUN))
+def test_run_and_output_error_cases_match_summer4(name):
+    fn = CASES_ERR_RUN[name]
+    a = _outcome(fn, summer4)
+    b = _outcome(fn, rust)
+    assert a[0] != "ok" and b[0] != "ok", f"{name}: summer4 {a}, summer4rust {b}"
+    if name in KNOWN_RUN_DIFFERENCES:
+        assert a[0] == b[0], f"{name}: class differs: {a[0]} vs {b[0]}"
+        return
+    assert a == b, f"{name}:\n  summer4:     {a}\n  summer4rust: {b}"

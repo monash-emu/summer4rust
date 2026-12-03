@@ -13,15 +13,16 @@ use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyNotImplemented, PyTuple};
 use summer4_expr::cond::hard;
+use summer4_expr::post::{IntegrateRule, RollingHow};
 use summer4_expr::{
     BinaryOp, Expr, FlowReduce, Hermite, InterpKind, NdArray, Node, NodeRef, Op, ParamPath, Post,
     RampOrder, Run, SoftCond, StageKind, UnaryOp, rules, stage,
 };
-use summer4_taxonomy::Selector;
+use summer4_taxonomy::{Selector, Side};
 
 use crate::convert::f64_vec;
 use crate::errors::AsPyErr;
-use crate::taxonomy::{PyProperty, extract_comp};
+use crate::taxonomy::{PyProperty, PySel, PySelector, extract_comp, extract_sel};
 
 const COMPARE_MSG: &str =
     "use x.gt(at, width) for a smooth condition or summer4rust.hard.gt(x, at) for a hard one";
@@ -126,6 +127,69 @@ pub fn stage_name(s: StageKind) -> &'static str {
         StageKind::Step => "step",
         StageKind::Post => "post",
     }
+}
+
+/// `"source"` or `"dest"` as an edge side.
+pub fn side_of(s: &str) -> PyResult<Side> {
+    match s {
+        "source" => Ok(Side::Source),
+        "dest" => Ok(Side::Dest),
+        other => Err(PyValueError::new_err(format!(
+            "side must be 'source' or 'dest', got '{other}'."
+        ))),
+    }
+}
+
+/// `"trapezoid"` or `"simpson"`.
+pub fn quad_rule(s: &str) -> PyResult<IntegrateRule> {
+    match s {
+        "trapezoid" => Ok(IntegrateRule::Trapezoid),
+        "simpson" => Ok(IntegrateRule::Simpson),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown integrate method '{other}'."
+        ))),
+    }
+}
+
+/// `"sum"` or `"mean"` (a string or a string enum).
+pub fn rolling_how(how: &Bound<'_, PyAny>) -> PyResult<RollingHow> {
+    let s: String = match how.getattr("value") {
+        Ok(v) => v.extract()?,
+        Err(_) => how.extract()?,
+    };
+    match s.as_str() {
+        "sum" => Ok(RollingHow::Sum),
+        "mean" => Ok(RollingHow::Mean),
+        other => Err(PyValueError::new_err(format!(
+            "Unknown rolling reduction '{other}'."
+        ))),
+    }
+}
+
+/// A boolean array-like as a `Vec<bool>`.
+pub fn bool_mask(obj: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
+    let np = obj.py().import("numpy")?;
+    let arr = np.call_method1("asarray", (obj,))?;
+    let kind: String = arr.getattr("dtype")?.getattr("kind")?.extract()?;
+    if kind != "b" {
+        return Err(PyTypeError::new_err(
+            "select() takes a Selector or a boolean array.",
+        ));
+    }
+    let flat = arr.call_method0("ravel")?;
+    let view: numpy::PyReadonlyArray1<'_, bool> = flat.extract()?;
+    Ok(view.as_array().iter().copied().collect())
+}
+
+/// Property names from `*props` (each a `Property` or a name).
+pub fn prop_names(props: &Bound<'_, PyTuple>) -> PyResult<Vec<String>> {
+    props
+        .iter()
+        .map(|p| match p.extract::<String>() {
+            Ok(s) => Ok(s),
+            Err(_) => Ok(p.extract::<PyProperty>()?.0.name().to_string()),
+        })
+        .collect()
 }
 
 fn bin_node(op: BinaryOp, lhs: NodeRef, rhs: NodeRef) -> NodeRef {
@@ -280,6 +344,121 @@ impl PyExpr {
             _ => return Ok(not_implemented(py)),
         };
         Ok(expr_obj(py, node)?.unbind())
+    }
+
+    // --- post-stage operations (summer4's `OutputExpr` chaining; spec section 2.4) ------------
+
+    /// Keep the strata where `sel` is Kleene-true: a compartment selector, an edge selector
+    /// (`Source`/`Dest`) or a boolean mask. Evaluated after the solve.
+    fn select(&self, sel: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        let e = post(&self.0);
+        let out = if sel.is_instance_of::<PySelector>() {
+            match extract_sel(sel)? {
+                PySel::Comp(s) => e.select(s),
+                PySel::Edge(s) => e.select_edges(s),
+            }
+        } else {
+            e.select_mask(&bool_mask(sel)?)
+        };
+        Ok(PyExpr(out.into_node()))
+    }
+
+    /// Sum over the strata keeping time and the traits of `props` (`sum_by()` adds up every
+    /// compartment or edge). `side` is `"source"` or `"dest"` and belongs to edge outputs.
+    #[pyo3(signature = (*props, side=None))]
+    fn sum_by(&self, props: &Bound<'_, PyTuple>, side: Option<&str>) -> PyResult<PyExpr> {
+        let names = prop_names(props)?;
+        let e = post(&self.0);
+        if names.is_empty() {
+            if side.is_some() {
+                return Err(PyValueError::new_err(
+                    "side= is only valid with properties to keep.",
+                ));
+            }
+            return Ok(PyExpr(e.total().into_node()));
+        }
+        let out = match side {
+            None => e.sum_by(names.as_slice()),
+            Some(s) => e.sum_by_side(names.as_slice(), side_of(s)?),
+        };
+        Ok(PyExpr(out.into_node()))
+    }
+
+    /// Rolling `"sum"` or `"mean"` along time.
+    #[pyo3(signature = (window, *, how=None, center=false, min_periods=None))]
+    fn rolling(
+        &self,
+        window: usize,
+        how: Option<&Bound<'_, PyAny>>,
+        center: bool,
+        min_periods: Option<usize>,
+    ) -> PyResult<PyExpr> {
+        let how = match how {
+            Some(h) => rolling_how(h)?,
+            None => RollingHow::Mean,
+        };
+        Ok(PyExpr(
+            post(&self.0)
+                .rolling(window, how, center, min_periods)
+                .into_node(),
+        ))
+    }
+
+    /// Running sum along time from `start` to `end` (save times).
+    #[pyo3(signature = (*, start=None, end=None))]
+    fn cumsum(&self, start: Option<f64>, end: Option<f64>) -> PyExpr {
+        PyExpr(post(&self.0).cumsum(start, end).into_node())
+    }
+
+    /// Running trapezoid integral along time from `start` to `end` (save times).
+    #[pyo3(signature = (*, start=None, end=None, method="trapezoid"))]
+    fn cumulative_integral(
+        &self,
+        start: Option<f64>,
+        end: Option<f64>,
+        method: &str,
+    ) -> PyResult<PyExpr> {
+        if method != "trapezoid" {
+            return Err(PyValueError::new_err(format!(
+                "cumulative_integral supports method='trapezoid' only, got '{method}'."
+            )));
+        }
+        Ok(PyExpr(
+            post(&self.0).cumulative_integral(start, end).into_node(),
+        ))
+    }
+
+    /// summer2's midpoint convention for flows.
+    fn midpoint(&self) -> PyExpr {
+        PyExpr(post(&self.0).midpoint().into_node())
+    }
+
+    /// One integral per save interval.
+    #[pyo3(signature = (method="trapezoid"))]
+    fn integrate_intervals(&self, method: &str) -> PyResult<PyExpr> {
+        Ok(PyExpr(
+            post(&self.0)
+                .integrate_intervals(quad_rule(method)?)
+                .into_node(),
+        ))
+    }
+
+    /// The integral over the whole window (a time-free output).
+    #[pyo3(signature = (method="trapezoid"))]
+    fn integrate(&self, method: &str) -> PyResult<PyExpr> {
+        Ok(PyExpr(
+            post(&self.0).integrate(quad_rule(method)?).into_node(),
+        ))
+    }
+
+    /// The value at the save time nearest `when` (a time-free output).
+    fn at(&self, when: f64) -> PyExpr {
+        PyExpr(post(&self.0).at(when).into_node())
+    }
+
+    /// Linear interpolation onto `ts`.
+    fn at_times(&self, ts: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr(post(&self.0).at_times(&f64_vec(ts)?).into_node()))
     }
 
     #[classattr]

@@ -472,7 +472,8 @@ fn str_items(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
         .collect()
 }
 
-fn trait_to_py(py: Python<'_>, t: Trait) -> PyResult<Bound<'_, PyAny>> {
+/// The `Trait` selector object for a trait.
+pub fn trait_to_py(py: Python<'_>, t: Trait) -> PyResult<Bound<'_, PyAny>> {
     sel_to_py(py, PySel::Comp(Selector::Trait(t)))
 }
 
