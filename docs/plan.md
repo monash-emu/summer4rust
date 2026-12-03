@@ -138,3 +138,15 @@ trailer. See [../provenance/README.md](../provenance/README.md).
 - `build_problem` (Python) leaks each native `Problem` (`Box::leak`) so cached tapes can borrow it.
   That's fine for one calibration but leaks memory if many problems are built. Hold it in an `Arc` instead.
 - Run the strict P7 bench when the laptop is awake: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p7`.
+- **Jump times (card S-J) for kinked inputs, found on P9-linear.** At the run tolerance both
+  libraries' gradients are about 1e-3 off the exact gradient there, and NUTS through summer4rust
+  diverged on 1.22% of draws against summer4's 0.53% at the same settings. The likely cause is that
+  summer4rust's discrete adjoint holds the accepted step times fixed while JAX also differentiates
+  through the step-size controller, so at a kink summer4rust's gradient is slightly inconsistent with
+  its own log-density. This is a hypothesis. Passing the knots as jump times (D14) should remove both
+  effects; re-run P9-linear's gradient and NUTS checks when it lands.
+- **diffrax's default adjoint is inexact at tight tolerances.** `jax.grad` through
+  `RecursiveCheckpointAdjoint` on a PID Dopri8 solve at rtol 1e-12 was up to 1% wrong on P9-smooth
+  (card X3c); `DirectAdjoint` matches finite differences to about 1e-9. The exporter's truth
+  gradients now use `DirectAdjoint`. Worth reporting upstream (diffrax or summer4) once there is a
+  minimal reproducer.

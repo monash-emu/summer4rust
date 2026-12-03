@@ -150,7 +150,7 @@ def test_model_export_wellformed(path):
         for o in run["outputs"]:
             a = arrays[f"{o['level']}.{pre}{o['key']}"]
             assert list(a.shape) == o["shape"]
-            assert np.all(np.isfinite(a))
+            assert _finite_after_warmup(a)
         if run["accepted_ts"].get("key"):
             assert run["accepted_ts"]["verified_same_step_sequence"] is True
             bounds = arrays[run["accepted_ts"]["key"]]
@@ -293,6 +293,16 @@ def test_posterior_p7():
         assert bad not in text
 
 
+
+def _finite_after_warmup(a) -> bool:
+    """All finite, except a leading block of all-NaN rows (the warm-up of a `rolling` output)."""
+    a = np.asarray(a)
+    if a.ndim == 0:
+        return bool(np.isfinite(a))
+    rows = np.isnan(a).reshape(a.shape[0], -1).all(axis=1)
+    k = int(np.argmin(rows)) if not rows.all() else a.shape[0]
+    return k < a.shape[0] and not rows[k:].any() and bool(np.all(np.isfinite(a[k:])))
+
 # ---- card X2: high-accuracy truth, arbitrary-precision special functions, P7 draws -------------
 # Decision 0005: both implementations are scored against these, not against each other.
 
@@ -355,7 +365,7 @@ def test_model_truth(path):
             for key, stats in tr[kind].items():
                 truth = a[f"TRUTH.{name}.{kind}.{key}"]
                 val = a[f"{level}.{name}.{key}"]
-                assert truth.shape == val.shape and np.all(np.isfinite(truth))
+                assert truth.shape == val.shape and _finite_after_warmup(truth)
                 timed = f"{level}.{name}.{key}.times" in a.files
                 st = es.err_stats(
                     val, truth, timed,

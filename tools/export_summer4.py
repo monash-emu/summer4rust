@@ -503,14 +503,17 @@ def err_stats(
 ) -> dict[str, np.ndarray]:
     """Per flattened column (trailing axes row-major): max abs error, max relative error
     ``|err| / max(|truth|, REL_FLOOR * max_t |truth|)`` and, when ``rtol`` is given, the max of
-    ``|err| / (atol + rtol * |truth|)``."""
+    ``|err| / (atol + rtol * |truth|)``. Rows that are NaN in both (rolling warm-up) are skipped."""
     v, t = _cols(val, timed), _cols(truth, timed)
+    # NaN rows (the warm-up of a `rolling` output) must coincide and are left out.
+    if not np.array_equal(np.isnan(v), np.isnan(t)):
+        raise ValueError("value and truth have NaN in different places")
     err = np.abs(v - t)
-    scale = np.max(np.abs(t), axis=0)
+    scale = np.nanmax(np.abs(t), axis=0)
     rel = err / np.maximum(np.abs(t), REL_FLOOR * scale[None, :] + 1e-300)
-    out = {"max_abs": err.max(axis=0), "max_rel": rel.max(axis=0)}
+    out = {"max_abs": np.nanmax(err, axis=0), "max_rel": np.nanmax(rel, axis=0)}
     if rtol is not None:
-        out["env_ratio"] = (err / (atol + rtol * np.abs(t))).max(axis=0)
+        out["env_ratio"] = np.nanmax(err / (atol + rtol * np.abs(t)), axis=0)
     return out
 
 
