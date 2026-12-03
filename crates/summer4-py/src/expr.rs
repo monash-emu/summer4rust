@@ -693,6 +693,14 @@ fn lookup_fn(table: &Bound<'_, PyAny>, index: &Bound<'_, PyAny>, clamp: bool) ->
     Ok(PyExpr(e.into_node()))
 }
 
+/// `Item(expr, key)`: element `key` of an array-valued expression along its first axis.
+#[pyfunction]
+#[pyo3(name = "Item")]
+fn item_fn(expr: &Bound<'_, PyAny>, key: usize) -> PyResult<PyExpr> {
+    let e = post(&node_of(expr)?);
+    Ok(PyExpr(e.item(key).into_node()))
+}
+
 // ------------------------------------------------------------------------------------------
 // Module functions
 // ------------------------------------------------------------------------------------------
@@ -1165,6 +1173,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capture_fn, m)?)?;
     m.add_function(wrap_pyfunction!(table_interp_fn, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_fn, m)?)?;
+    m.add_function(wrap_pyfunction!(item_fn, m)?)?;
     m.add_function(wrap_pyfunction!(exp_fn, m)?)?;
     m.add_function(wrap_pyfunction!(log_fn, m)?)?;
     m.add_function(wrap_pyfunction!(sqrt_fn, m)?)?;

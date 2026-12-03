@@ -294,6 +294,14 @@ pub enum Node {
         /// Field name.
         name: Arc<str>,
     },
+    /// One element of an array-valued `arg` along its first axis (summer4's `Item` with an
+    /// integer key).
+    Item {
+        /// The array.
+        arg: NodeRef,
+        /// Index along the first axis.
+        index: usize,
+    },
     /// A hard conditional.
     Where {
         /// The condition.
@@ -495,6 +503,16 @@ impl PartialEq for Node {
             }
             (Field { arg: a1, name: n1 }, Field { arg: a2, name: n2 }) => n1 == n2 && same(a1, a2),
             (
+                Item {
+                    arg: a1,
+                    index: i1,
+                },
+                Item {
+                    arg: a2,
+                    index: i2,
+                },
+            ) => i1 == i2 && same(a1, a2),
+            (
                 Where {
                     cond: c1,
                     then: t1,
@@ -630,6 +648,10 @@ impl Hash for Node {
                 arg.hash(h);
                 name.hash(h);
             }
+            Item { arg, index } => {
+                arg.hash(h);
+                index.hash(h);
+            }
             Where { cond, then, else_ } => {
                 cond.hash(h);
                 then.hash(h);
@@ -649,7 +671,7 @@ impl Node {
     /// Children in summer4's `rate_children` order (`rates.py:1081`):
     /// `Binary` lhs, rhs; `Unary` arg; `Interp` breakpoints, values, arg; `GaussianPulse` arg,
     /// centre, width, height; `TableInterp` arg; `Lookup` table, index; `Capture` inner;
-    /// `Call` args; `Field` arg; `Where` the condition's leaves left to right, then, else;
+    /// `Call` args; `Field` and `Item` arg; `Where` the condition's leaves left to right, then, else;
     /// `Foi` contact rate, exponent, infectiousness values, mixing matrix expression;
     /// `PostOp` arg.
     pub fn children(&self) -> SmallVec<[&NodeRef; 4]> {
@@ -659,7 +681,7 @@ impl Node {
             Const(_) | ArrayConst(_) | Param(_) | Time | State | FlowRef { .. } | Reduce { .. } => {
             }
             Saved(_) | OutputRef(_) => {}
-            Unary { arg, .. } | Field { arg, .. } | PostOp { arg, .. } => v.push(arg),
+            Unary { arg, .. } | Field { arg, .. } | Item { arg, .. } | PostOp { arg, .. } => v.push(arg),
             Binary { lhs, rhs, .. } => {
                 v.push(lhs);
                 v.push(rhs);
@@ -904,6 +926,7 @@ impl Node {
             Foi(f) => format!("ForceOfInfection(name={})", str_repr(&f.name)),
             Call { f, args } => format!("Call(f={}, args={})", str_repr(f.name()), tup(args)),
             Field { arg, name } => format!("Field(arg={}, name={})", arg.py_repr(), str_repr(name)),
+            Item { arg, index } => format!("Item(arg={}, key={index})", arg.py_repr()),
             Where { then, else_, .. } => {
                 format!("Where(then={}, else_={})", then.py_repr(), else_.py_repr())
             }
