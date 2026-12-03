@@ -143,3 +143,9 @@ the orchestrator's provisional default is in italics.
 - **D19. Posterior comparison for the numpyro end-to-end test.**
   *Default: means within an MCSE-based band, posterior sds within 15%; `chain_method="vectorized"`.*
 - **D20. Dopri5.** Needed only for P1's second exported run. *Default: a small solver card after M5b.*
+
+## Found while building P9
+
+- **N36 (summer4 bug):** in summer4 v0.3.0a6, multiplying a `rolling(...)` output by a `Param` gives a
+  NaN gradient for that parameter (reproduced in isolation). P9 applies `rho` before the rolling
+  sum, which gives identical values and a finite gradient. Worth reporting upstream together with N4.
