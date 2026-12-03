@@ -1,0 +1,425 @@
+//! [`Problem`]: the compiled calibration unit, forward only (spec §6.5; card O3).
+//!
+//! A problem composes a model, a save plan built from an [`OutputSet`] and a [`TargetSet`], a
+//! run specification and a list of free parameters into functions of a flat `theta`: the named
+//! outputs ([`Problem::evaluate`]), an export vector ([`Problem::forward`]) and the
+//! log-likelihood with summer4's failure rule ([`Problem::log_likelihood`]).
+//!
+//! Gradients (`vjp`, `log_likelihood_and_grad`) are card O4. Every quantity O4 needs is kept
+//! available here: [`Target::log_prob`] returns the partials with respect to the prediction and
+//! the scale, and the post expressions are plain trees over [`Output`] methods that have
+//! forward and VJP kernels in [`crate::kernels`].
+
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
+use summer4_model::{CompiledModel, PlanOptions, RawResult, RunSpec, SavePlan, SavedModel};
+use summer4_solve::Status;
+
+use crate::error::{OutputError, Result};
+use crate::likelihood::{LogLikStatus, Scale, apply_failure_rule};
+use crate::output::Output;
+use crate::outputset::OutputSet;
+use crate::targets::TargetSet;
+
+/// What [`Problem::forward`] writes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Export {
+    /// Each named output's values, flattened, in order.
+    Outputs(Vec<Arc<str>>),
+    /// Per target its predictions, then its scale if the likelihood has one.
+    Targets,
+    /// One value: the log-likelihood.
+    LogLik,
+}
+
+/// A log-likelihood value and how it ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogLik {
+    /// The value; `-1e30` when the solve failed or the density is not finite.
+    pub value: f64,
+    /// Why.
+    pub status: LogLikStatus,
+}
+
+/// Named outputs and the raw result they came from.
+#[derive(Clone, Debug)]
+pub struct Evaluated {
+    /// Every output of the set (hidden ones included), in assignment order.
+    pub outputs: IndexMap<Arc<str>, Output>,
+    /// The raw saves, status and step counts.
+    pub raw: RawResult,
+}
+
+/// Builder of a [`Problem`].
+pub struct ProblemBuilder<'a> {
+    model: &'a CompiledModel,
+    run: RunSpec,
+    outputs: Option<&'a OutputSet>,
+    targets: Option<&'a TargetSet>,
+    base: SavePlan,
+    free: Vec<ParamPath>,
+    fixed: ParamValues,
+    y0: Option<Vec<f64>>,
+    export: Export,
+}
+
+impl<'a> ProblemBuilder<'a> {
+    /// A builder for `model` run as `run` says. Defaults: no outputs, no targets, no free
+    /// parameters, export `LogLik`.
+    pub fn new(model: &'a CompiledModel, run: RunSpec) -> Self {
+        ProblemBuilder {
+            model,
+            run,
+            outputs: None,
+            targets: None,
+            base: SavePlan::default(),
+            free: Vec::new(),
+            fixed: ParamValues::new(),
+            y0: None,
+            export: Export::LogLik,
+        }
+    }
+
+    /// The output set whose saves are planned and whose names targets may score.
+    pub fn outputs(mut self, o: &'a OutputSet) -> Self {
+        self.outputs = Some(o);
+        self
+    }
+
+    /// The targets.
+    pub fn targets(mut self, t: &'a TargetSet) -> Self {
+        self.targets = Some(t);
+        self
+    }
+
+    /// Extra save requests merged first.
+    pub fn base(mut self, base: SavePlan) -> Self {
+        self.base = base;
+        self
+    }
+
+    /// The free parameters, in the order `theta` lists them.
+    pub fn free(mut self, free: Vec<ParamPath>) -> Self {
+        self.free = free;
+        self
+    }
+
+    /// Fixed parameter values.
+    pub fn fixed(mut self, fixed: ParamValues) -> Self {
+        self.fixed = fixed;
+        self
+    }
+
+    /// An initial state overriding the model's initial population.
+    pub fn y0(mut self, y0: Vec<f64>) -> Self {
+        self.y0 = Some(y0);
+        self
+    }
+
+    /// What [`Problem::forward`] writes.
+    pub fn export(mut self, e: Export) -> Self {
+        self.export = e;
+        self
+    }
+
+    /// Plan the saves, bind the parameters and compile.
+    pub fn build(self) -> Result<Problem> {
+        let empty = TargetSet::default();
+        let targets = self.targets.unwrap_or(&empty);
+        let plan = match self.outputs {
+            None => targets.plan(&self.base)?,
+            Some(outs) => {
+                let mut plan = outs.plan(&self.base)?;
+                let names = outs.keys();
+                let used: Vec<Arc<str>> = outs.bindings().into_iter().map(|(_, k)| k).collect();
+                for t in &targets.targets {
+                    if names.contains(&t.key) {
+                        continue;
+                    }
+                    if used.contains(&t.key) {
+                        return Err(OutputError::value(format!(
+                            "Target key '{}' is a save key the OutputSet uses for one of its \
+                             inputs. Rename the target, or name an output instead.",
+                            t.key
+                        )));
+                    }
+                    plan = t.contribute(&plan)?;
+                }
+                plan
+            }
+        };
+        let saved = self
+            .model
+            .plan_saves(&plan, &PlanOptions::default())
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        let layout = saved.params();
+        let unknown: Vec<String> = self
+            .free
+            .iter()
+            .filter(|p| layout.get(p).is_err())
+            .map(|p| format!("'{p}'"))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(OutputError::value(format!(
+                "unknown parameter names: [{}] (not a prior site or a fixed_params name of this model)",
+                unknown.join(", ")
+            )));
+        }
+        let mut values = self.fixed.clone();
+        let mut free = Vec::with_capacity(self.free.len());
+        let mut at = 0;
+        for p in &self.free {
+            let e = layout.get(p).expect("checked above");
+            values.insert(
+                p.clone(),
+                NdArray::new(&e.shape, vec![0.0; e.len])
+                    .map_err(|e| OutputError::Model(e.to_string()))?,
+            );
+            free.push(FreeParam {
+                path: p.clone(),
+                theta_at: at,
+                p_at: e.offset,
+                len: e.len,
+            });
+            at += e.len;
+        }
+        let p_template = layout
+            .flatten(&values, ExtraParams::Ignore)
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        Ok(Problem {
+            saved,
+            run: self.run,
+            outputs: self.outputs.cloned(),
+            targets: targets.clone(),
+            free,
+            n_theta: at,
+            p_template,
+            y0: self.y0,
+            export: self.export,
+        })
+    }
+}
+
+/// Total log density and each target's prediction and resolved scale.
+type Scored = (f64, Vec<(Vec<f64>, f64)>);
+
+#[derive(Clone, Debug)]
+struct FreeParam {
+    path: ParamPath,
+    theta_at: usize,
+    p_at: usize,
+    len: usize,
+}
+
+/// A compiled calibration unit: forward evaluation of outputs, targets and the log-likelihood.
+pub struct Problem {
+    saved: SavedModel,
+    run: RunSpec,
+    outputs: Option<OutputSet>,
+    targets: TargetSet,
+    free: Vec<FreeParam>,
+    n_theta: usize,
+    p_template: Vec<f64>,
+    y0: Option<Vec<f64>>,
+    export: Export,
+}
+
+impl Problem {
+    /// Number of free parameters (the length of `theta`).
+    pub fn n_free(&self) -> usize {
+        self.n_theta
+    }
+
+    /// The free parameters: path, offset in `theta`, number of values.
+    pub fn free_names(&self) -> Vec<(ParamPath, usize, usize)> {
+        self.free
+            .iter()
+            .map(|f| (f.path.clone(), f.theta_at, f.len))
+            .collect()
+    }
+
+    /// The planned model.
+    pub fn saved(&self) -> &SavedModel {
+        &self.saved
+    }
+
+    /// Length of the export vector.
+    pub fn export_len(&self) -> Result<usize> {
+        Ok(match &self.export {
+            Export::LogLik => 1,
+            Export::Targets => self
+                .targets
+                .targets
+                .iter()
+                .map(|t| {
+                    t.times.len()
+                        + usize::from(t.likelihood.as_ref().is_some_and(|l| l.scale().is_some()))
+                })
+                .sum(),
+            Export::Outputs(names) => {
+                let ev = self.evaluate(&self.p_theta_zero())?;
+                names
+                    .iter()
+                    .map(|n| {
+                        ev.outputs
+                            .get(n)
+                            .map(|o| o.values.len())
+                            .ok_or_else(|| unknown_output(n))
+                    })
+                    .sum::<Result<usize>>()?
+            }
+        })
+    }
+
+    fn p_theta_zero(&self) -> Vec<f64> {
+        vec![0.0; self.n_theta]
+    }
+
+    fn bind(&self, theta: &[f64]) -> Result<Vec<f64>> {
+        if theta.len() != self.n_theta {
+            return Err(OutputError::value(format!(
+                "theta has {} values, but the problem has {} free parameter values.",
+                theta.len(),
+                self.n_theta
+            )));
+        }
+        let mut p = self.p_template.clone();
+        for f in &self.free {
+            p[f.p_at..f.p_at + f.len].copy_from_slice(&theta[f.theta_at..f.theta_at + f.len]);
+        }
+        Ok(p)
+    }
+
+    /// Solve at `theta` and return the raw saves (a failed solve is not an error: read
+    /// `status`).
+    pub fn run_raw(&self, theta: &[f64]) -> Result<RawResult> {
+        let p = self.bind(theta)?;
+        let prepared = self
+            .saved
+            .prepare(&p, self.y0.as_deref())
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        self.saved
+            .run(&prepared, &self.run)
+            .map_err(|e| OutputError::Model(e.to_string()))
+    }
+
+    fn outputs_of(&self, raw: &RawResult) -> Result<IndexMap<Arc<str>, Output>> {
+        match &self.outputs {
+            None => Ok(IndexMap::new()),
+            Some(o) => o.evaluate(raw, self.saved.model(), Some(&o.keys())),
+        }
+    }
+
+    /// The named outputs (all names, hidden included) and the raw result at `theta`.
+    pub fn evaluate(&self, theta: &[f64]) -> Result<Evaluated> {
+        let raw = self.run_raw(theta)?;
+        let outputs = self.outputs_of(&raw)?;
+        Ok(Evaluated { outputs, raw })
+    }
+
+    fn resolve_scale(scale: Option<&Scale>) -> Result<f64> {
+        match scale {
+            None => Ok(0.0),
+            Some(Scale::Fixed(v)) => Ok(*v),
+            Some(Scale::Expr(_)) => Err(OutputError::Model(
+                "a likelihood scale given as a parameter expression needs closed roots, which \
+                 arrive with card O4."
+                    .into(),
+            )),
+        }
+    }
+
+    /// The source a target scores: an output name, else the raw save of its key.
+    fn source_of(
+        &self,
+        key: &Arc<str>,
+        outputs: &IndexMap<Arc<str>, Output>,
+        raw: &RawResult,
+    ) -> Result<Output> {
+        if let Some(o) = outputs.get(key) {
+            return Ok(o.clone());
+        }
+        if let Some(s) = raw.saves.get(key) {
+            return Output::from_raw(s, self.saved.model());
+        }
+        let mut known: Vec<String> = outputs.keys().map(|k| format!("'{k}'")).collect();
+        known.extend(raw.saves.keys().map(|k| format!("'{k}'")));
+        Err(OutputError::key(format!(
+            "Target '{key}' names no output or save key. Known: [{}].",
+            known.join(", ")
+        )))
+    }
+
+    fn score(&self, raw: &RawResult) -> Result<Scored> {
+        let outputs = self.outputs_of(raw)?;
+        let mut total = 0.0;
+        let mut parts = Vec::with_capacity(self.targets.targets.len());
+        for t in &self.targets.targets {
+            let scale = Self::resolve_scale(t.likelihood.as_ref().and_then(|l| l.scale()))?;
+            let src = self.source_of(&t.key, &outputs, raw)?;
+            let lp = t.log_prob(&src, scale)?;
+            total += lp.ll;
+            parts.push((lp.pred, scale));
+        }
+        Ok((total, parts))
+    }
+
+    /// The target log-likelihood at `theta` with summer4's failure rule: a failed solve or a
+    /// non-finite density gives `-1e30` and a status saying why.
+    pub fn log_likelihood(&self, theta: &[f64]) -> Result<LogLik> {
+        let raw = self.run_raw(theta)?;
+        self.log_likelihood_of(&raw)
+    }
+
+    fn log_likelihood_of(&self, raw: &RawResult) -> Result<LogLik> {
+        if raw.status != Status::Success {
+            let (value, status) = apply_failure_rule(0.0, Some(raw.status), &mut []);
+            return Ok(LogLik { value, status });
+        }
+        let (ll, _) = self.score(raw)?;
+        let (value, status) = apply_failure_rule(ll, Some(raw.status), &mut []);
+        Ok(LogLik { value, status })
+    }
+
+    /// Fill `out` (length [`Problem::export_len`]) with the export vector at `theta`. Returns
+    /// whether the solve succeeded; on failure the values are still written (`+inf` rows).
+    pub fn forward(&self, theta: &[f64], out: &mut [f64]) -> Result<bool> {
+        let raw = self.run_raw(theta)?;
+        let ok = raw.status == Status::Success;
+        let mut w = Vec::new();
+        match &self.export {
+            Export::LogLik => w.push(self.log_likelihood_of(&raw)?.value),
+            Export::Targets => {
+                let (_, parts) = self.score(&raw)?;
+                for (t, (pred, scale)) in self.targets.targets.iter().zip(parts) {
+                    w.extend(pred);
+                    if t.likelihood.as_ref().is_some_and(|l| l.scale().is_some()) {
+                        w.push(scale);
+                    }
+                }
+            }
+            Export::Outputs(names) => {
+                let outputs = self.outputs_of(&raw)?;
+                for n in names {
+                    let o = outputs.get(n).ok_or_else(|| unknown_output(n))?;
+                    w.extend_from_slice(&o.values);
+                }
+            }
+        }
+        if w.len() != out.len() {
+            return Err(OutputError::value(format!(
+                "export vector has {} values, but out has {}.",
+                w.len(),
+                out.len()
+            )));
+        }
+        out.copy_from_slice(&w);
+        Ok(ok)
+    }
+}
+
+fn unknown_output(n: &str) -> OutputError {
+    OutputError::key(format!("OutputSet has no output '{n}'."))
+}

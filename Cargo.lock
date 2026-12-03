@@ -869,10 +869,14 @@ dependencies = [
 name = "summer4-outputs"
 version = "0.0.0"
 dependencies = [
+ "indexmap",
  "libm",
  "ndarray",
  "ndarray-npy",
+ "serde_json",
  "summer4-expr",
+ "summer4-model",
+ "summer4-parity",
  "summer4-solve",
  "summer4-taxonomy",
  "thiserror",
