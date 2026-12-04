@@ -107,6 +107,7 @@ flowchart TD
   C_187e00fd21b0(("187e00f Add specs for taxonomy, expressions and tapes; record D1-D3 decisions"))
   C_91a047fb9856(("91a047f List the phase-2 spec's break candidates in open decisions"))
   C_4fadd4bca01e(("4fadd4b Spec smooth-first conditions and the Hermite interpolator factory"))
+  C_3f8cc2f12043(("3f8cc2f Spec: JAX rules checked against jax 0.6.2; pow at 0^0 kept as a deviation"))
   C_e5e3e77d0ff9(("e5e3e77 Card X3a: P9 summer4 references (linear and smooth random walk)"))
   C_9d32dde608b6(("9d32dde Record the summer4 rolling-output NaN gradient (N36)"))
   C_5b25da11dd44(("5b25da1 Exclude target.noindex at any depth when syncing to the laptop"))
@@ -170,6 +171,8 @@ flowchart TD
   C_5da5a1ddc5f6(("5da5a1d Decision 0005: gradient envelope for vector gradients"))
   C_d52194877e7e(("d521948 Parity checks: allow rolling-output warm-up rows; NaN-aware truth stats"))
   C_cec26b9ce433(("cec26b9 Provenance and plan: P9 session summary, graph through B9"))
+  C_bc3accd1f784(("bc3accd Provenance: phases in the hierarchy, and an HTML report"))
+  C_455bbd38973c(("455bbd3 Parity tests: read meta.json through the NaN-tolerant reader"))
   S_838f5492 --> A_a56817b8
   S_838f5492 --> A_a8e23db7
   S_838f5492 --> A_a811d43c
@@ -238,6 +241,7 @@ flowchart TD
   A_a4f6f6bb -.-> C_187e00fd21b0
   A_a4f6f6bb -.-> C_91a047fb9856
   A_a4f6f6bb -.-> C_4fadd4bca01e
+  A_a4f6f6bb -.-> C_3f8cc2f12043
   A_a4fd8082 -.-> C_e5e3e77d0ff9
   A_a4fd8082 -.-> C_9d32dde608b6
   A_a50ed4bd -.-> C_5b25da11dd44
@@ -359,4 +363,7 @@ flowchart TD
   S_838f5492 -.-> C_dae068322e09
   S_838f5492 -.-> C_44ef78abc76f
   S_838f5492 -.-> C_cec26b9ce433
+  S_838f5492 -.-> C_bc3accd1f784
+  S_838f5492 -.-> C_455bbd38973c
+  S_838f5492 -.-> C_3f8cc2f12043
 ```
