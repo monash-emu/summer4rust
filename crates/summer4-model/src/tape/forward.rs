@@ -231,11 +231,11 @@ fn flow_mass<S: Scalar>(
 }
 
 impl Tape {
-    /// Run the tape forward (the fast interpreter, or the reference one when `fast_kernels` is
-    /// off). Inputs must already be written into `ws` (see [`Tape::new_ws`]). Both give exactly
-    /// the same values.
+    /// Run the tape forward (the fast interpreter when [`Tape::takes_fast_path`], else the
+    /// reference one). Inputs must already be written into `ws` (see [`Tape::new_ws`]). Both give
+    /// exactly the same values.
     pub fn forward<S: Scalar>(&self, ws: &mut [S]) {
-        if !self.fast_kernels {
+        if !self.takes_fast_path() {
             return self.forward_reference(ws);
         }
         for (i, ins) in self.instrs.iter().enumerate() {

@@ -13,8 +13,9 @@ use common::*;
 use summer4_expr::foi::{FoiKind, ForceOfInfection, MixingMatrix, MixingNormalize};
 use summer4_expr::{ExtraParams, NdArray, NodeRef, ParamPath, ParamValues, constant, foi, param};
 use summer4_model::tape::Instr;
-use summer4_model::{CompileOptions, CompiledModel, FlowModel, TapeOptions, TransitionFlow};
-use summer4_parity::models::p3;
+use summer4_model::{
+    CompileOptions, CompiledModel, EntryFlow, ExitFlow, FlowModel, TapeOptions, TransitionFlow,
+};
 use summer4_parity::p9::{BetaShape, p9};
 use summer4_solve::OdeSystem;
 
@@ -196,16 +197,31 @@ fn accum_shapes(cm: &CompiledModel) -> Vec<(bool, bool, bool, bool)> {
 
 #[test]
 fn flow_accum_operands_follow_flow_kind() {
-    // P3: three exits (gather, minus) and two entries (plus only); the order is topological.
-    let cm = p3().compile(&CompileOptions::default()).unwrap();
+    // Need ≥ 8 compartments so card A6 keeps `fuse_flows` on (tiny state spaces fall back to
+    // the reference instruction stream). Two entries (plus only) and three exits (gather, minus).
+    let (state, _, pm) = sir_age();
+    let mut m = FlowModel::new(pm.clone());
+    // Constant rates so edge weights stay all-ones and `weight` is elided.
+    m.add_flow(EntryFlow::new("birth_s", sel(&state, "S"), 1.0))
+        .unwrap();
+    m.add_flow(EntryFlow::new("birth_i", sel(&state, "I"), 1.0))
+        .unwrap();
+    m.add_flow(ExitFlow::new("death_s", sel(&state, "S"), 0.1))
+        .unwrap();
+    m.add_flow(ExitFlow::new("death_i", sel(&state, "I"), 0.1))
+        .unwrap();
+    m.add_flow(ExitFlow::new("death_r", sel(&state, "R"), 0.1))
+        .unwrap();
+    let cm = m.compile(&CompileOptions::default()).unwrap();
+    assert!(cm.n_states() >= 8);
     let mut shapes = accum_shapes(&cm);
     shapes.sort();
+    // Entries carry a per-edge weight slot (the rate is broadcast); exits with unit weights omit it.
     let exit = (true, true, false, false);
-    let entry = (false, false, true, false);
+    let entry = (false, false, true, true);
     assert_eq!(shapes, vec![entry, entry, exit, exit, exit]);
 
     // An absolute transition keeps its source and destination updates but gathers nothing.
-    let (state, _, pm) = sir_age();
     let mut abs = TransitionFlow::new("abs", sel(&state, "I"), sel(&state, "R"), param("a"));
     abs.absolute = true;
     let mut m = FlowModel::new(pm);
