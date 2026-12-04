@@ -1,10 +1,11 @@
 # Plan: the performance track (tape vectorisation, hoisting, XLA-style rewrites)
 
-Status: plan, 2026-12-04. Phase A has a full implementation spec in
-[perf-phase-a.md](perf-phase-a.md) and is measured in
+Status: plan, 2026-12-04; Phase C section updated 2026-12-05. Phase A has a full implementation
+spec in [perf-phase-a.md](perf-phase-a.md) and is measured in
 [perf-phase-a.md (results)](../results/perf-phase-a.md); Phase B has a full implementation spec in
-[perf-phase-b.md](perf-phase-b.md). Phase C is a card outline; its full spec follows Phase B's
-measurements. Numerics are judged by decision
+[perf-phase-b.md](perf-phase-b.md) and is measured in
+[perf-phase-b.md (results)](../results/perf-phase-b.md); Phase C has a full implementation spec in
+[perf-phase-c.md](perf-phase-c.md). Numerics are judged by decision
 [0005](../decisions/0005-equivalence-not-exact-parity.md); this track adds a stricter internal bar
 (section 4).
 
@@ -62,14 +63,15 @@ What the code says about where the time goes (read from `lower.rs`, `lower_epi.r
 |---|---|---|---|
 | **A. SIMD and vectorisation** ([spec](perf-phase-a.md)) | slice kernels the compiler vectorises; contiguous-run forms of gathers, scatters and segment sums; one fused instruction per flow (mass and `dy` updates); `MatVec` as column sweeps over a transposed copy; activity-pruned reverse; adjoint zeroing of active slots only | tape time about halved; gradient 3.1 to about 1.8-2.2 ms; slope 0.96 to about 0.75-0.8 | exact (same operations in the same order) |
 | **B. Removing sweeps** ([spec](perf-phase-b.md)) | the adjoint evaluates each stage once and reverses it in place, reusing the next step's first stage (967 of 3025 forward sweeps at P9); constant folding and literal adjustment factors; solver loops interchanged so they vectorise. Hoisting run-stage chains and parameter factors moved to Phase C (not exact) | a further 20-25% after Phase A's measured 1.57 ms: about 1.2-1.3 ms | exact (no gated rewrite left in Phase B) |
-| **C. XLA ideas that fit a tape** (section 7) | superinstructions for elementwise chains; multi-output fused reductions; slot reuse and assign-not-accumulate adjoints; compartment layout permutation; reassociated reductions | a further 10-20% at P9 size; more on large models | exact by default; order-changing rewrites opt-in |
+| **C. Cheaper instructions** ([spec](perf-phase-c.md), section 7) | O(1) activity lookups in the reverse; one `MulChain` instruction per run of multiplies and masked adjustments (the exact fusion of parameter adjustment factors); register-blocked `MatVecT` | a further 9-15% after Phase B's measured 1.167 ms: about 1.00-1.06 ms | exact; no order-changing rewrite clears the bar at P9 (D-perf-9) |
 
 Each phase ends with the same measurement (section 3), and its results go to
 `docs/results/perf-phase-<x>.md` with the before/after tables.
 
 Why this order works: Phase A cuts the per-element cost, which section 1 shows is what grows with
 the model. Phase B removes whole sweeps, which helps every model size equally. Phase C trims
-dispatch and memory traffic, which matters once A and B have made each instruction cheap.
+per-instruction overhead (activity scans, instruction setup, accumulator traffic), which matters
+once A and B have made each instruction's arithmetic cheap.
 
 ### Choice of SIMD mechanism (Phase A)
 
@@ -193,30 +195,56 @@ Corrections to the earlier outline, from the code:
   sum over edges). At P9 they gain nothing beyond B2 (its only run-stage chain is the constant
   ageing `Mul`; its mixing matrix is static, already `MatVecT`; `susc_young` is a parameter). They
   move to Phase C as opt-in rewrites (D-perf-7); the exact fusion of parameter adjustments joins
-  C1. The outline's "1-3 instructions per RHS at P9" for B2 is 1, and B3's "4 instructions become
+  Phase C (card C2 of perf-phase-c.md, `MulChain`). The outline's "1-3 instructions per RHS at P9" for B2 is 1, and B3's "4 instructions become
   1" is 2 become 1 (the literal factor only).
 - **Old B5** (knot-segment cache) is dropped: under 1% by the A0 profile, below its own 2% bar.
 - **B4's share:** A0/A5 measured a tape share of 0.83-0.95, so the solver's loops are part of at
   most about 0.27 ms of a 1.57 ms gradient; 3-7% is the estimate, not the outline's 5-10%.
 - S-J (jump times) has merged; B1 and B4 keep its semantics (perf-phase-b.md section 11).
 
-## 7. Phase C outline: what to borrow from XLA
+## 7. Phase C: cheaper instructions
 
-What fits an interpreted tape without JIT, and what does not.
+Full implementation spec: [perf-phase-c.md](perf-phase-c.md). Its section 1 grounds every item in
+B5's measurements and a `tape-profile` ranking of the Phase B default; its section 1.2 gives the
+reasons for each change to the outline below in full.
 
-| Card | XLA idea | Tape form | Expected | Numerics |
+| Card | Scope (files) | What | Expected (P9-linear 64 states, from 1.167 ms) | Numerics |
 |---|---|---|---|---|
-| **C1 superinstructions** | operator fusion of elementwise chains | A chain of same-length elementwise instructions (`Binary`, `Unary`, `MaskSelect`, `MaskedScale`, `Where`) whose intermediates have one consumer becomes one `Fused { prog, inputs, out }`. The micro-program runs over chunks of 8 or 16 lanes in a stack buffer; the reverse recomputes intermediates per chunk (rematerialisation, as XLA does in backward passes). Intermediates leave the workspace | fewer dispatches; at P9 about 6 instructions fewer per RHS | exact (same ops per element) |
-| **C2 CSE and algebraic simplification** | CSE, algebraic simplifier | Instruction CSE exists (spec section 4.5). Add exact identities only: multiplying by a literal 1 (scalar or all-ones array), `MaskSelect` with an all-true or all-false mask, double negation. Never `x + 0` (it changes `-0`) | small | exact |
-| **C3 multi-output fused reductions** | multi-output fusion, fused reductions | Two `SegmentSum`s over the same operand (FoI `I` and `N`) in one pass; the weighted segment sum (`y * cw`, then `SegmentSum`) fused; `Sum` pairs fused | small at P9, larger with infectiousness weights | exact |
-| **C4 buffer assignment** | buffer assignment, in-place reuse | Liveness-based slot reuse for values no VJP reads (operands of `Add`, gathered copies, scatter values); "first adjoint write assigns" analysis so the reverse needs no zeroing | memory and cache; matters for large models (tb_scale), little at P9 | exact |
-| **C5 layout** | layout assignment (structure of arrays) | An internal compartment permutation that makes every flow's source and destination lists contiguous runs (states x strata in the best order for the flows), applied at the boundaries (`y0`, saves, outputs, reciprocity check). The public compartment order is unchanged. Only if Phase A's run statistics show fragmented index lists on target models | depends on model | changes the solver norm's summation order: 0005, opt-in |
-| **C6 reassociated reductions** | XLA reassociates reductions freely | Multi-accumulator sums and dot products for long reductions (k of 32 or more) | small at P9 | 0005, opt-in |
+| **C0 switches** | `model.rs`, `tape/plan.rs`, `lower.rs` | `TapeOptions::{activity_index, fuse_mul_chains, matvec_blocked}`, the matching `Tape` fields, `Tape::with_instrs` | 0 | |
+| **C1 activity index** | `tape/plan.rs` | `Tape::slot_active` from prefix counts (O(1)) instead of scanning the slot; the fast reverse calls it for every operand, and inactive operands (P9's 256-element static mixing matrix, the ageing rate, the constant factor) are scanned to the end on every reverse sweep | 4-6% | exact |
+| **C2 multiply chains** | `tape/*` (new `chain.rs`), `lower.rs` | A run of `Binary(Mul)`, each optionally followed by its `MaskSelect`, becomes one `MulChain` with one loop per factor, reproducing the reference's zero contributions on unmasked lanes (D-perf-7's exact fusion of parameter adjustments). P9 step tape 16 to 13 | 3-5% (6-9% at 16 states) | exact |
+| **C3 blocked `MatVecT`** | new `tape/matvec.rs`, `tape/{forward,reverse}.rs` | Accumulator in a `[S; K]` array for sides 2 to 16 | 2-4% | exact |
+| **C4 measure** | `perf_p9.rs`, `p9_likelihood.rs`, results doc | Six interleaved arms (reference, Phase B, one-item ablations, default), `zero_active_adj` timed, keep-or-revert per item | | |
+
+Corrections to the earlier outline, from the code and the measurements:
+- **Old C1 (general `Fused` micro-program over lane chunks):** reshaped into C2. The memory
+  traffic fusion saves in XLA is nil here (P9's step workspace is 8 KB, in L1); what a fused
+  instruction saves is the per-instruction setup (about 5 ns forward and 7 ns reverse, from B5's
+  B2 ablation and the 16-state per-RHS times), and an interpreted micro-program keeps most of that
+  per op. P9 has one multiply chain (C2 takes it with a dedicated kernel) and one scalar
+  `exp -> Mul` pair (about 1.4%). The outline's "about 6 instructions fewer per RHS" is 3.
+- **Old C2 (CSE, algebraic identities):** dropped; P9's tapes have none after B2.
+- **Old C3 (multi-output fused reductions):** dropped; the two FoI segment sums share `y`, and
+  merging them saves one instruction's setup per sweep, about 1.4%. P9 has no infectiousness
+  weights.
+- **Old C4 (buffer assignment, assign-first adjoints):** dropped for Phase C. Slot reuse has
+  nothing to gain in an L1-resident workspace; assign-first adjoints need an assign variant of
+  every reverse kernel. C4 times `zero_active_adj`, so a later phase can decide on a compact
+  layout if zeroing exceeds 3%.
+- **Old C5 (layout permutation) and C6 (reassociated reductions), and D-perf-7's hoists:** none
+  gains 2% at P9 (P9's index lists are already runs; its longest serial reductions are 16 lanes;
+  P9 has no run-stage rate chain or normalised matrix left, and after C2 the parameter-factor
+  hoist gains under 1%). Each would need the full 0005 acceptance; none is implemented (D-perf-9).
+  perf-phase-c.md section 7.2 is the acceptance protocol for when a model brings one back.
+- **Expected gain:** 9-15% at P9-64 (outline: 10-20%), most of it from C1, which the outline did
+  not have: the profile shows `MatVecT`'s reverse/forward cost ratio rising from 1.03 at `k = 4`
+  to 1.76 at `k = 16` with no extra arithmetic.
 
 Doesn't fit without JIT: code generation per model, register allocation across instructions,
-shape-specialised kernels beyond a small set of enum variants, autotuning. Lane-batching the 4
-`vmap` rows into SIMD lanes doesn't fit either: adaptive step sizes diverge per row, so the rows
-can't run in lockstep. Rows already run in parallel (B9: 2x faster than JAX).
+shape-specialised kernels beyond a small set (C3's const-generic sides 2 to 16 are that set),
+autotuning. Lane-batching the 4 `vmap` rows into SIMD lanes doesn't fit either: adaptive step
+sizes diverge per row, so the rows can't run in lockstep. Rows already run in parallel (B9: 2x
+faster than JAX).
 
 ## 8. Decisions for the maintainers
 
@@ -245,3 +273,7 @@ Provisional ids; numbers are taken on `main` when the decisions land.
   (`SolverKernels` and the `*_with_kernels` functions) and three new `TapeOptions` fields; the
   adjoint's memory (one workspace per stage, no stored stages); hoisting moved to Phase C as
   opt-in. Text and recommendations: [perf-phase-b.md](perf-phase-b.md) section 10.
+- **D-perf-8 and D-perf-9** (Phase C): the three new `TapeOptions` fields and the public
+  `Instr::MulChain` / `ChainFactor`; no order-changing rewrite in Phase C, with the acceptance
+  protocol for when one returns. Text and recommendations:
+  [perf-phase-c.md](perf-phase-c.md) section 11.
