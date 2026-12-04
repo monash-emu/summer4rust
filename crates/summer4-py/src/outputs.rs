@@ -21,7 +21,8 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyNotImplemented, PyTu
 use summer4_expr::post::Quantity;
 use summer4_expr::{BinaryOp, Expr, ExtraParams, Node, Op, ParamValues, Post, UnaryOp};
 use summer4_model::{
-    CompiledModel, End, PlanOptions, RunSpec, SavePlan, SaveSchedule, SavedModel, SolverChoice,
+    CompiledModel, End, Jumps, PlanOptions, RunSpec, SavePlan, SaveSchedule, SavedModel,
+    SolverChoice,
 };
 use summer4_outputs::axes::{AxisName, Labels, Strata};
 use summer4_outputs::repr::{dims_repr, shape_repr};
@@ -1958,6 +1959,7 @@ pub fn run_py(
         dt,
         solver: solver_of(solver, rtol, atol)?,
         max_steps,
+        jumps: Jumps::Auto,
     };
     let values = param_values(params)?;
     let y0: Option<Vec<f64>> = match y0 {

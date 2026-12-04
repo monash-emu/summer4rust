@@ -3,7 +3,7 @@
 //! parameters from `meta.json`.
 
 use summer4_expr::{NdArray, ParamPath, ParamValues};
-use summer4_model::{End, RunSpec, SolverChoice};
+use summer4_model::{End, Jumps, RunSpec, SolverChoice};
 
 use crate::equivalence::{Envelope, JaxError};
 use crate::npz::{Npz, get1};
@@ -85,6 +85,7 @@ pub fn tsit5_run(run: &serde_json::Value) -> (RunSpec, Envelope) {
             atol: Some(atol),
         },
         max_steps: None,
+        jumps: Jumps::Off,
     };
     (spec, Envelope::solver(rtol, atol))
 }

@@ -29,7 +29,7 @@ use summer4_expr::cond::hard;
 use summer4_expr::scalar::Dual64;
 use summer4_expr::{Expr, ExtraParams, NdArray, ParamPath, ParamValues, Step, param, time, where_};
 use summer4_model::{
-    CompileOptions, End, EntryFlow, FlowModel, ModelError, PlanOptions, RunSpec, SavePlan,
+    CompileOptions, End, EntryFlow, FlowModel, Jumps, ModelError, PlanOptions, RunSpec, SavePlan,
     SavedModel, SolverChoice, expand,
 };
 use summer4_parity::equivalence::Envelope;
@@ -123,6 +123,7 @@ fn setups(case: &str, npz: &mut Npz, meta: &serde_json::Value) -> Vec<Setup> {
             dt: sv["dt"].as_f64().unwrap(),
             solver,
             max_steps: None,
+            jumps: Jumps::Off,
         };
         let keys: Vec<String> = run["outputs"]
             .as_array()
@@ -367,6 +368,7 @@ fn grad_p1_euler_scale() {
         dt: sv["dt"].as_f64().unwrap(),
         solver: SolverChoice::Euler,
         max_steps: None,
+        jumps: Jumps::Off,
     };
     let n = ts.len() as f64;
     let loss_at = |scale: f64| -> f64 {
@@ -552,6 +554,7 @@ fn euler_dual_case(case: &str) {
         dt: 0.1,
         solver: SolverChoice::Euler,
         max_steps: None,
+        jumps: Jumps::Off,
     };
     let ladder = ladder_cases().into_iter().find(|c| c.case == case).unwrap();
     let cm = ladder.model.compile(&CompileOptions::default()).unwrap();
@@ -634,6 +637,7 @@ fn gradient_entry_refuses_hard_parameter_threshold() {
         dt: 0.1,
         solver: SolverChoice::Euler,
         max_steps: None,
+        jumps: Jumps::Off,
     };
     let hard_rate = || where_(hard::gt(time(), param("t0")), 1.0, 0.0);
     let cm = gate_model(hard_rate());

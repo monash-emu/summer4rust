@@ -13,8 +13,8 @@ use std::sync::Arc;
 use summer4_expr::post::Quantity;
 use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
 use summer4_model::{
-    CompileOptions, End, ModelError, PlanOptions, RunSpec, SavePlan, SaveSchedule, SolverChoice,
-    expand,
+    CompileOptions, End, Jumps, ModelError, PlanOptions, RunSpec, SavePlan, SaveSchedule,
+    SolverChoice, expand,
 };
 use summer4_parity::equivalence::{Envelope, JaxError, assert_equivalent};
 use summer4_parity::models::p2;
@@ -92,6 +92,7 @@ fn check_case(case: &str) {
             dt: sv["dt"].as_f64().unwrap(),
             solver,
             max_steps: None,
+            jumps: Jumps::Off,
         };
         let keys: Vec<String> = run["outputs"]
             .as_array()
@@ -305,6 +306,7 @@ fn spec(end: End, dt: f64) -> RunSpec {
             atol: None,
         },
         max_steps: None,
+        jumps: Jumps::Off,
     }
 }
 
@@ -548,6 +550,7 @@ fn assert_failed_run(solver: SolverChoice, end: End, dt: f64, max_steps: usize) 
         dt,
         solver,
         max_steps: Some(max_steps),
+        jumps: Jumps::Off,
     };
     let r = p2_run(&plan, &run).unwrap();
     assert_eq!(r.status, Status::MaxStepsReached);
@@ -603,6 +606,7 @@ fn constant_step_tsit5_by_name_runs() {
             atol: None,
         },
         max_steps: None,
+        jumps: Jumps::Off,
     };
     let plan = SavePlan::everything().with(
         "c",

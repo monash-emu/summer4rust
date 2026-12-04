@@ -199,7 +199,9 @@ impl CompiledModel {
     reads those values.
   - summer4 parity models contain no hard conditions, so they never produce jump times and keep
     summer4's no-`jump_ts` behaviour (0004). Step and linear interpolation breakpoints are not jump
-    candidates in this spec, because that would change summer4 parity runs.
+    candidates in this spec, because that would change summer4 parity runs. *Superseded by D14 /
+    card S-J (`docs/specs/jump-times.md`, 2026-12-04): those breakpoints are collected as jump
+    groups, and parity runs keep summer4's behaviour through `Jumps::Off` instead.*
 - **After S-J lands** (S5): a HardThreshold whose site is a jump-time candidate, with every
   parameter it depends on inside `τ`, is downgraded to `severity = Informational`. It stays listed,
   but no longer refuses calibration, since its gradient is then correct.

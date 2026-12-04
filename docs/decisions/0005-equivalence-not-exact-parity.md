@@ -30,6 +30,13 @@ summer4rust and summer4 are **equivalent** when each of the following holds.
 3. **Agreement stays within the solver's envelope.** Directly between the two, saved states and
    outputs agree to `k · (atol + rtol·|y|)` with `k = 10` at the run's own tolerances. Step counts,
    step times and bitwise equality are **reported, never asserted**.
+   - Where summer4's own error against the high-accuracy truth already exceeds the envelope (a
+     saved column, an output, an L5 value), agreement for it is reported, not asserted. Accuracy
+     (`err_rust ≤ max(1.5·err_jax, envelope)`) still binds. First seen on P9-linear, where
+     summer4rust with jump times (the default) is near the truth and summer4 without them is 60
+     times the envelope away at L3 (card S-J, 2026-12-04). Comparisons with a summer4 reference
+     pass exactly the jump times summer4 used, so this applies only where summer4's own solve
+     is the inaccurate side.
 4. **Gradients are correct, and agree.** Correctness is shown on summer4rust alone, by finite
    differences, dual numbers and the adjoint identity. Agreement with `jax.grad` is checked to the
    same envelope as in item 3, applied to the gradient.

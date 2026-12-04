@@ -153,7 +153,8 @@ the orchestrator's provisional default is in italics.
 ## From card S-J (`docs/specs/jump-times.md`)
 
 **D-sj-1 (provisional id; takes the next D number when it merges). Jump times on by default, and
-how equivalence is judged for kinked models.** Implementing D14 raises three questions:
+how equivalence is judged for kinked models.** *Adopted by the maintainers on 2026-12-04: (a), (b)
+and (c) below as written.* Implementing D14 raised three questions:
 - (a) `jumps="auto"` (Rust `Jumps::Auto`) is the default for **every** summer4rust run. summer4rust
   can't tell a ported summer4 model from a native one, so D14's "parity runs keep summer4's
   behaviour" is kept by the parity harness, not by the library default: a comparison with a summer4
@@ -174,5 +175,5 @@ how equivalence is judged for kinked models.** Implementing D14 raises three que
   step-size controller doesn't hold for summer4. diffrax stops the gradient of the step factor and
   of `dt0`, and summer4 passes constant `t0`/`dt0`, so both libraries compute frozen-step
   gradients (spec §1.1).
-- *Recommendation (orchestrator default until answered):* adopt (a), (b) and (c). Cards SJ1–SJ5 don't
-  depend on the answer.
+- *Outcome:* the maintainers adopted (a), (b) and (c) on 2026-12-04. Decision 0005 item 3 now
+  carries (c). Cards SJ1–SJ5 didn't depend on the answer.

@@ -14,7 +14,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use summer4_expr::{Expr, ParamPath, ParamValues, Run, param};
-use summer4_model::{End, RunSpec};
+use summer4_model::{End, Jumps, RunSpec};
 use summer4_outputs::likelihood::{Aggregate, Likelihood, LogLikStatus, Scale};
 use summer4_outputs::{
     Export, OutputSet, Problem, ProblemBuilder, ReduceHow, Taped, Target, TargetSet,
@@ -616,6 +616,7 @@ fn build_problem(
         dt,
         solver: solver_of(solver, rtol, atol)?,
         max_steps,
+        jumps: Jumps::Auto,
     };
     let set: Option<OutputSet> = match outputs.filter(|o| !o.is_none()) {
         Some(o) => Some(
