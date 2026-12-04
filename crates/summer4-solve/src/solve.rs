@@ -1,7 +1,7 @@
 //! The forward solve: diffrax's `_integrate.loop` specialised to ODEs with `SaveAt(ts=...)`.
 
 use crate::controller::{ConstantState, JumpClip, PidState, clip_floor, clip_to_end};
-use crate::spec::{Method, Solution, SolveSpec, Stats, Status, StepControl};
+use crate::spec::{Method, Solution, SolveSpec, SolverKernels, Stats, Status, StepControl};
 use crate::system::OdeSystem;
 use crate::tsit5::{A, B_ERR, C, STAGES, dense_weights};
 
@@ -209,6 +209,7 @@ pub(crate) fn solve_impl<S: OdeSystem>(
     y0: &[f64],
     spec: &SolveSpec,
     mut tape: Option<&mut Tape>,
+    _kernels: SolverKernels,
 ) -> Solution {
     let n = sys.dim();
     if let Err(why) = validate(spec, n, y0) {
@@ -394,7 +395,21 @@ pub fn solve<S: OdeSystem>(
     y0: &[f64],
     spec: &SolveSpec,
 ) -> Solution {
-    solve_impl(sys, ws, y0, spec, None)
+    solve_with_kernels(sys, ws, y0, spec, SolverKernels::default())
+}
+
+/// [`solve`] with explicit kernels (`solve` = `solve_with_kernels(.., SolverKernels::default())`).
+///
+/// Exact: every kernel combination gives the same bits (card B4 uses `vector_loops`; until then
+/// the switch is unused).
+pub fn solve_with_kernels<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    y0: &[f64],
+    spec: &SolveSpec,
+    kernels: SolverKernels,
+) -> Solution {
+    solve_impl(sys, ws, y0, spec, None, kernels)
 }
 
 /// Like [`solve`], also recording the [`Tape`] that [`crate::adjoint`] replays.
@@ -407,6 +422,19 @@ pub fn solve_with_tape<S: OdeSystem>(
     y0: &[f64],
     spec: &SolveSpec,
 ) -> (Solution, Tape) {
+    solve_with_tape_kernels(sys, ws, y0, spec, SolverKernels::default())
+}
+
+/// [`solve_with_tape`] with explicit kernels.
+///
+/// Exact: every kernel combination gives the same bits.
+pub fn solve_with_tape_kernels<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    y0: &[f64],
+    spec: &SolveSpec,
+    kernels: SolverKernels,
+) -> (Solution, Tape) {
     let est = spec.max_steps.min(4096);
     let mut tape = Tape {
         dim: sys.dim(),
@@ -415,7 +443,7 @@ pub fn solve_with_tape<S: OdeSystem>(
         y_starts: Vec::with_capacity(est * sys.dim()),
         saves: Vec::new(),
     };
-    let sol = solve_impl(sys, ws, y0, spec, Some(&mut tape));
+    let sol = solve_impl(sys, ws, y0, spec, Some(&mut tape), kernels);
     (sol, tape)
 }
 

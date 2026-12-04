@@ -1,7 +1,121 @@
 //! Reference systems for tests (here and in other crates): exponential decay, logistic growth,
 //! SIR and Lotka-Volterra, each with a hand-written VJP. Enabled by the `testing` feature.
 
+use std::cell::Cell;
+
 use crate::system::{OdeSystem, OdeVjp};
+
+/// Wraps a test system to check the [`OdeVjp::rhs_vjp_after_rhs`] contract and count calls.
+pub struct Checked<S> {
+    /// The wrapped system.
+    pub inner: S,
+    /// Calls to [`OdeSystem::rhs`].
+    pub rhs_calls: Cell<usize>,
+    /// Calls to [`OdeVjp::rhs_vjp`].
+    pub vjp_calls: Cell<usize>,
+    /// Calls to [`OdeVjp::rhs_vjp_after_rhs`].
+    pub after_rhs_calls: Cell<usize>,
+}
+
+/// The workspace of [`Checked`]: the last forward point.
+pub struct CheckedWs {
+    /// Time of the last [`OdeSystem::rhs`] (or [`OdeVjp::rhs_vjp`]) call.
+    pub t: f64,
+    /// State of that call.
+    pub y: Vec<f64>,
+    /// Whether a forward evaluation has been recorded.
+    pub valid: bool,
+}
+
+impl<S: OdeVjp<Workspace = ()>> Checked<S> {
+    /// Wrap `inner` with zeroed counters.
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            rhs_calls: Cell::new(0),
+            vjp_calls: Cell::new(0),
+            after_rhs_calls: Cell::new(0),
+        }
+    }
+}
+
+impl<S: OdeVjp<Workspace = ()>> OdeSystem for Checked<S> {
+    type Workspace = CheckedWs;
+
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn workspace(&self) -> CheckedWs {
+        CheckedWs {
+            t: 0.0,
+            y: vec![0.0; self.inner.dim()],
+            valid: false,
+        }
+    }
+
+    fn rhs(&self, ws: &mut CheckedWs, t: f64, y: &[f64], dy: &mut [f64]) {
+        ws.t = t;
+        ws.y.clear();
+        ws.y.extend_from_slice(y);
+        ws.valid = true;
+        self.rhs_calls.set(self.rhs_calls.get() + 1);
+        self.inner.rhs(&mut (), t, y, dy);
+    }
+}
+
+impl<S: OdeVjp<Workspace = ()>> OdeVjp for Checked<S> {
+    fn n_params(&self) -> usize {
+        self.inner.n_params()
+    }
+
+    fn rhs_vjp(
+        &self,
+        ws: &mut CheckedWs,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        self.vjp_calls.set(self.vjp_calls.get() + 1);
+        ws.t = t;
+        ws.y.clear();
+        ws.y.extend_from_slice(y);
+        ws.valid = true;
+        self.inner.rhs_vjp(&mut (), t, y, v, y_bar, p_bar);
+    }
+
+    fn rhs_vjp_after_rhs(
+        &self,
+        ws: &mut CheckedWs,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        assert!(
+            ws.valid,
+            "rhs_vjp_after_rhs: workspace has no forward evaluation"
+        );
+        assert!(
+            ws.t.to_bits() == t.to_bits(),
+            "rhs_vjp_after_rhs: t mismatch: ws.t={:e} vs t={:e}",
+            ws.t,
+            t
+        );
+        assert_eq!(ws.y.len(), y.len(), "rhs_vjp_after_rhs: y length mismatch");
+        for (i, (&a, &b)) in ws.y.iter().zip(y).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits(),
+                "rhs_vjp_after_rhs: y[{i}] mismatch: ws={a:e} vs y={b:e}"
+            );
+        }
+        self.after_rhs_calls.set(self.after_rhs_calls.get() + 1);
+        self.inner.rhs_vjp(&mut (), t, y, v, y_bar, p_bar);
+    }
+}
 
 /// A test system whose parameters can be read and rebuilt (for finite differences).
 pub trait TestSystem: OdeVjp<Workspace = ()> + Sized {

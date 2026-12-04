@@ -180,3 +180,40 @@ impl Solution {
         &self.ys[i * self.dim..(i + 1) * self.dim]
     }
 }
+
+/// Implementation switches for the solver's inner loops (performance track, spec
+/// `docs/specs/perf-phase-b.md`). Every combination gives bitwise-identical results (same
+/// operations in the same order); the switches exist for equivalence tests, A/B timing and
+/// bisecting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SolverKernels {
+    /// Tsit5 adjoint: evaluate each stage once into its own workspace and reverse it with
+    /// [`crate::OdeVjp::rhs_vjp_after_rhs`]; reuse the next step's first-stage evaluation for a
+    /// step's last stage when both are the same point. `false`: the original adjoint, which
+    /// recomputes every stage and calls [`crate::OdeVjp::rhs_vjp`].
+    pub reuse_stages: bool,
+    /// Stage combinations, error estimate, dense output and the adjoint's save loop as
+    /// vectorisable loops (component order unchanged). `false`: the original loops.
+    pub vector_loops: bool,
+}
+
+impl Default for SolverKernels {
+    /// Every switch on.
+    fn default() -> Self {
+        Self {
+            reuse_stages: true,
+            vector_loops: true,
+        }
+    }
+}
+
+impl SolverKernels {
+    /// The original solver loops and adjoint (every switch off).
+    pub fn reference() -> Self {
+        Self {
+            reuse_stages: false,
+            vector_loops: false,
+        }
+    }
+}

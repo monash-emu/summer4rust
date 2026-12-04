@@ -99,3 +99,37 @@ fn solve_with_jumps_allocation_count_is_independent_of_step_count() {
     );
     assert!(a_short < 40, "setup allocations: {a_short}");
 }
+
+/// The adjoint allocates only before its step loop; the count does not depend on the step count
+/// (perf-phase-b.md section 7.1).
+#[test]
+fn adjoint_allocation_count_is_independent_of_step_count() {
+    let sys = Sir {
+        beta: 0.4,
+        gamma: 0.1,
+        n: 1000.0,
+    };
+    let y0 = [990.0, 10.0, 0.0];
+    let run = |t1: f64, kernels: SolverKernels| {
+        let save_ts: Vec<f64> = (0..11).map(|i| t1 * i as f64 / 10.0).collect();
+        let mut spec = SolveSpec::new(0.0, t1, 0.1, save_ts);
+        spec.method = Method::Tsit5;
+        spec.control = StepControl::Pid(PidController::default());
+        let (sol, tape) = solve_with_tape(&sys, &mut (), &y0, &spec);
+        assert_eq!(sol.status, Status::Success);
+        let ys_bar = vec![1.0; spec.save_ts.len() * sys.dim()];
+        let before = COUNT.with(|c| c.get());
+        let _ = adjoint_with_kernels(&sys, &mut (), &tape, &spec, &ys_bar, None, kernels);
+        let after = COUNT.with(|c| c.get());
+        after - before
+    };
+    for kernels in [SolverKernels::default(), SolverKernels::reference()] {
+        let a_short = run(10.0, kernels);
+        let a_long = run(1000.0, kernels);
+        assert_eq!(
+            a_short, a_long,
+            "adjoint allocations changed with step count ({kernels:?})"
+        );
+        assert!(a_short < 40, "adjoint setup allocations: {a_short}");
+    }
+}

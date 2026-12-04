@@ -21,10 +21,13 @@
 //!
 //! Gradients: [`adjoint`] differentiates the method with the realised step sequence frozen, which
 //! is what `jax.grad` through `diffeqsolve` computes (diffrax stops gradients through the step-size
-//! controller).
+//! controller). The default adjoint evaluates each Tsit5 stage once into its own workspace and
+//! reverses it in place, reusing the next step's first stage when it is the same point (FSAL; not
+//! after a jump). [`SolverKernels::reference`] restores the original recompute-every-stage path.
 
 mod adjoint;
 mod controller;
+mod reference;
 mod solve;
 mod spec;
 mod system;
@@ -33,7 +36,12 @@ mod tsit5;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use adjoint::{adjoint, adjoint_with_final};
-pub use solve::{Tape, solve, solve_with_tape};
-pub use spec::{Method, PidController, Solution, SolveSpec, Stats, Status, StepControl};
+#[cfg(test)]
+mod equiv_tests;
+
+pub use adjoint::{adjoint, adjoint_with_final, adjoint_with_kernels};
+pub use solve::{Tape, solve, solve_with_kernels, solve_with_tape, solve_with_tape_kernels};
+pub use spec::{
+    Method, PidController, Solution, SolveSpec, SolverKernels, Stats, Status, StepControl,
+};
 pub use system::{OdeSystem, OdeVjp};

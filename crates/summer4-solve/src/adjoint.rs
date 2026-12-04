@@ -2,13 +2,17 @@
 //!
 //! diffrax puts `stop_gradient` on the step-size factor and discards rejected attempts, so
 //! `jax.grad` through `diffeqsolve` is the exact gradient of the map "run the method on the
-//! realised accepted steps". We reproduce it by replaying the accepted steps in reverse: for each
-//! step the stages are recomputed from the stored step-start state (no stages are stored), then
-//! cotangents are pushed back through the stage equations and through the dense output of the
-//! saves that fall in that step. The error estimate carries no gradient.
+//! realised accepted steps". We reproduce it by replaying the accepted steps in reverse.
+//!
+//! The default adjoint (Tsit5, [`crate::SolverKernels::reuse_stages`]) evaluates each stage once
+//! into its own workspace and reverses it in place with [`crate::OdeVjp::rhs_vjp_after_rhs`],
+//! reusing the next step's first-stage evaluation for a step's last stage when both are the same
+//! point (FSAL; not after a jump). The reference adjoint recomputes every stage and calls
+//! [`crate::OdeVjp::rhs_vjp`]. The error estimate carries no gradient.
 
+use crate::reference;
 use crate::solve::{SaveRec, Tape};
-use crate::spec::{Method, SolveSpec};
+use crate::spec::{Method, SolveSpec, SolverKernels};
 use crate::system::OdeVjp;
 use crate::tsit5::{A, C, STAGES, dense_weights};
 
@@ -43,6 +47,46 @@ pub fn adjoint_with_final<S: OdeVjp>(
     ys_bar: &[f64],
     y_final_bar: Option<&[f64]>,
 ) -> (Vec<f64>, Vec<f64>) {
+    adjoint_with_kernels(
+        sys,
+        ws,
+        tape,
+        spec,
+        ys_bar,
+        y_final_bar,
+        SolverKernels::default(),
+    )
+}
+
+/// [`adjoint_with_final`] with explicit kernels. With `kernels.reuse_stages` and Tsit5 the
+/// adjoint makes its own `STAGES` workspaces with [`crate::OdeSystem::workspace`] and leaves `ws`
+/// untouched; otherwise it uses `ws` exactly as before.
+///
+/// Exact: same operations in the same order as the reference adjoint.
+pub fn adjoint_with_kernels<S: OdeVjp>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    tape: &Tape,
+    spec: &SolveSpec,
+    ys_bar: &[f64],
+    y_final_bar: Option<&[f64]>,
+    kernels: SolverKernels,
+) -> (Vec<f64>, Vec<f64>) {
+    if !kernels.reuse_stages || spec.method == Method::Euler {
+        return reference::adjoint_reference(sys, ws, tape, spec, ys_bar, y_final_bar);
+    }
+    adjoint_reuse(sys, tape, spec, ys_bar, y_final_bar, kernels)
+}
+
+/// Tsit5 adjoint that evaluates each stage once and reverses with [`OdeVjp::rhs_vjp_after_rhs`].
+fn adjoint_reuse<S: OdeVjp>(
+    sys: &S,
+    tape: &Tape,
+    spec: &SolveSpec,
+    ys_bar: &[f64],
+    y_final_bar: Option<&[f64]>,
+    kernels: SolverKernels,
+) -> (Vec<f64>, Vec<f64>) {
     let n = sys.dim();
     assert_eq!(tape.dim, n, "tape was recorded for a different dimension");
     assert_eq!(
@@ -74,20 +118,22 @@ pub fn adjoint_with_final<S: OdeVjp>(
     }
 
     let steps = tape.accepted_steps();
-    let stages = if spec.method == Method::Tsit5 {
-        STAGES
+    let last = STAGES - 1; // 6: the stage evaluated at (t1, y1)
+    // One workspace per stage; made only when there is a step to replay.
+    let mut sws: Vec<S::Workspace> = if steps == 0 {
+        Vec::new()
     } else {
-        0
+        (0..STAGES).map(|_| sys.workspace()).collect()
     };
-    let mut k = vec![0.0; stages * n];
-    let mut ystage = vec![0.0; stages * n]; // stage states Y_1..Y_6 (row 0 unused: it is y_n)
-    let mut kbar = vec![0.0; stages * n];
-    let mut gn = vec![0.0; n]; // cotangent of y_n
-    let mut ybar_i = vec![0.0; n]; // cotangent of the stage state being processed
+    let mut k = vec![0.0; STAGES * n];
+    let mut ystage = vec![0.0; STAGES * n]; // row 0 unused (it is y_n)
+    let mut kbar = vec![0.0; STAGES * n];
+    let mut gn = vec![0.0; n];
+    let mut ybar_i = vec![0.0; n];
     let mut v = vec![0.0; n];
-    let mut f = vec![0.0; n];
-
-    // Walk saves backwards alongside the steps.
+    let mut f = vec![0.0; n]; // rhs output of stages 1..=6
+    let mut f0 = vec![0.0; n]; // this step's stage-0 f
+    let mut f_next0 = vec![0.0; n]; // the step after's stage-0 f (valid when s + 1 < steps)
     let mut si = tape.saves.len();
     for s in (0..steps).rev() {
         let t0 = tape.ts[s];
@@ -95,111 +141,120 @@ pub fn adjoint_with_final<S: OdeVjp>(
         let h = t1 - t0;
         let y = &tape.y_starts[s * n..(s + 1) * n];
         gn.fill(0.0);
-
-        match spec.method {
-            Method::Tsit5 => {
-                // Recompute the stages.
-                sys.rhs(ws, t0, y, &mut f);
-                for m in 0..n {
-                    k[m] = f[m] * h;
-                }
-                for i in 1..STAGES {
-                    let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
-                    for m in 0..n {
-                        let mut acc = A[i][0] * k[m];
-                        for j in 1..i {
-                            acc += A[i][j] * k[j * n + m];
-                        }
-                        ystage[i * n + m] = y[m] + acc;
-                    }
-                    sys.rhs(ws, ti, &ystage[i * n..(i + 1) * n], &mut f);
-                    for m in 0..n {
-                        k[i * n + m] = f[m] * h;
-                    }
-                }
-                kbar.fill(0.0);
-                // Saves interpolated in this step: y(theta) = y_n + sum_i b_i(theta) k_i.
-                while si > 0 {
-                    match tape.saves[si - 1] {
-                        SaveRec::InStep { step, theta } if step == s => {
-                            let w = dense_weights(theta);
-                            let row = &ys_bar[(si - 1) * n..si * n];
-                            for m in 0..n {
-                                gn[m] += row[m];
-                                for (i, wi) in w.iter().enumerate() {
-                                    kbar[i * n + m] += wi * row[m];
-                                }
-                            }
-                            si -= 1;
-                        }
-                        SaveRec::InStep { .. } => break,
-                        _ => si -= 1, // unreached or initial: nothing in a step
-                    }
-                }
-                // Stages in reverse. Y_6 is y_{n+1}, so it starts with the incoming cotangent g.
-                for i in (1..STAGES).rev() {
-                    if i == STAGES - 1 {
-                        ybar_i.copy_from_slice(&g);
-                    } else {
-                        ybar_i.fill(0.0);
-                    }
-                    let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
-                    for m in 0..n {
-                        v[m] = h * kbar[i * n + m];
-                    }
-                    sys.rhs_vjp(
-                        ws,
-                        ti,
-                        &ystage[i * n..(i + 1) * n],
-                        &v,
-                        &mut ybar_i,
-                        &mut p_bar,
-                    );
-                    // Y_i = y_n + sum_{j<i} a_ij k_j
-                    for m in 0..n {
-                        gn[m] += ybar_i[m];
-                    }
-                    for j in 0..i {
-                        let a = A[i][j];
-                        for m in 0..n {
-                            kbar[j * n + m] += a * ybar_i[m];
-                        }
-                    }
-                }
-                // Stage 0: k_0 = h f(t0, y_n).
-                for m in 0..n {
-                    v[m] = h * kbar[m];
-                }
-                sys.rhs_vjp(ws, t0, y, &v, &mut gn, &mut p_bar);
-            }
-            Method::Euler => {
-                // Saves: y(theta) = y_n + theta (y_{n+1} - y_n).
-                while si > 0 {
-                    match tape.saves[si - 1] {
-                        SaveRec::InStep { step, theta } if step == s => {
-                            let row = &ys_bar[(si - 1) * n..si * n];
-                            for m in 0..n {
-                                gn[m] += row[m] - theta * row[m];
-                                g[m] += theta * row[m];
-                            }
-                            si -= 1;
-                        }
-                        SaveRec::InStep { .. } => break,
-                        _ => si -= 1,
-                    }
-                }
-                // y_{n+1} = y_n + h f(t0, y_n)
-                for m in 0..n {
-                    gn[m] += g[m];
-                    v[m] = h * g[m];
-                }
-                sys.rhs_vjp(ws, t0, y, &v, &mut gn, &mut p_bar);
+        let have_next = s + 1 < steps;
+        if have_next {
+            // sws[0] holds step s+1's stage-0 forward, at (ts[s+1], y_starts[s+1]): park it in the
+            // last-stage position, where it may be reused below.
+            sws.swap(0, last);
+        }
+        // Stage 0.
+        sys.rhs(&mut sws[0], t0, y, &mut f0);
+        for m in 0..n {
+            k[m] = f0[m] * h;
+        }
+        // Stages 1..=6.
+        for i in 1..STAGES {
+            let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
+            stage_state(
+                &mut ystage[i * n..(i + 1) * n],
+                y,
+                &k,
+                i,
+                n,
+                kernels.vector_loops,
+            );
+            let yi = &ystage[i * n..(i + 1) * n];
+            let reuse = i == last
+                && have_next
+                && tape.ts[s + 1].to_bits() == ti.to_bits()
+                && bits_eq(yi, &tape.y_starts[(s + 1) * n..(s + 2) * n]);
+            let fi: &[f64] = if reuse {
+                &f_next0
+            } else {
+                sys.rhs(&mut sws[i], ti, yi, &mut f);
+                &f
+            };
+            for m in 0..n {
+                k[i * n + m] = fi[m] * h;
             }
         }
+        kbar.fill(0.0);
+        // Saves interpolated in this step: today's loop (B4 adds the vector form).
+        while si > 0 {
+            match tape.saves[si - 1] {
+                SaveRec::InStep { step, theta } if step == s => {
+                    let w = dense_weights(theta);
+                    let row = &ys_bar[(si - 1) * n..si * n];
+                    for m in 0..n {
+                        gn[m] += row[m];
+                        for (i, wi) in w.iter().enumerate() {
+                            kbar[i * n + m] += wi * row[m];
+                        }
+                    }
+                    si -= 1;
+                }
+                SaveRec::InStep { .. } => break,
+                _ => si -= 1,
+            }
+        }
+        // Stages in reverse, exactly today's order and arithmetic, with rhs_vjp replaced.
+        for i in (1..STAGES).rev() {
+            if i == last {
+                ybar_i.copy_from_slice(&g);
+            } else {
+                ybar_i.fill(0.0);
+            }
+            let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
+            for m in 0..n {
+                v[m] = h * kbar[i * n + m];
+            }
+            sys.rhs_vjp_after_rhs(
+                &mut sws[i],
+                ti,
+                &ystage[i * n..(i + 1) * n],
+                &v,
+                &mut ybar_i,
+                &mut p_bar,
+            );
+            for m in 0..n {
+                gn[m] += ybar_i[m];
+            }
+            for j in 0..i {
+                let a = A[i][j];
+                for m in 0..n {
+                    kbar[j * n + m] += a * ybar_i[m];
+                }
+            }
+        }
+        for m in 0..n {
+            v[m] = h * kbar[m];
+        }
+        sys.rhs_vjp_after_rhs(&mut sws[0], t0, y, &v, &mut gn, &mut p_bar);
+        // This step's stage 0 is the candidate for the previous step's last stage.
+        std::mem::swap(&mut f_next0, &mut f0);
         g.copy_from_slice(&gn);
     }
     for m in 0..n {
         g[m] += y0_extra[m];
     }
     (g, p_bar)
+}
+
+/// `out = y + sum_{j<i} A[i][j] k_j`, per component in the order `A[i][0] k_0`, then `j = 1..i-1`.
+///
+/// With `vector == false` (and, until card B4, also when `vector == true`) this is the reference
+/// m-outer loop. Exact.
+fn stage_state(out: &mut [f64], y: &[f64], k: &[f64], i: usize, n: usize, _vector: bool) {
+    for m in 0..n {
+        let mut acc = A[i][0] * k[m];
+        for j in 1..i {
+            acc += A[i][j] * k[j * n + m];
+        }
+        out[m] = y[m] + acc;
+    }
+}
+
+/// Bitwise equality of two equal-length slices.
+fn bits_eq(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
