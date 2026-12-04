@@ -22,7 +22,7 @@ use summer4_model::{
 };
 use summer4_outputs::{OutputSet, ProblemBuilder};
 use summer4_parity::npz::{get1, open_case};
-use summer4_parity::outputs::{l4_names, load_output_refs, run_params, tsit5_run};
+use summer4_parity::outputs::{l4_names, load_output_refs, run_jumps, run_params, tsit5_run};
 use summer4_parity::plans::ladder_cases;
 use summer4_parity::{prop, sel};
 use summer4_taxonomy::Side;
@@ -100,6 +100,8 @@ fn l3_runs(case: &str, opts: &CompileOptions) -> Vec<(String, L3Run)> {
             dt: sv["dt"].as_f64().unwrap(),
             solver,
             max_steps: None,
+            // Exactly the jump times summer4 used for this reference (parity rule, D-sj-1).
+            jumps: run_jumps(run),
         };
         let keys: Vec<String> = run["outputs"]
             .as_array()
