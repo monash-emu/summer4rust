@@ -18,14 +18,30 @@ P3_FLOWS = ("prey_birth", "prey_death", "predation", "predator_birth", "predator
 
 def solver_kwargs(run: dict) -> dict | None:
     """The ``run`` keyword arguments of an exported run, or ``None`` for one not supported
-    (P1's dopri5 run: D20)."""
+    (P1's dopri5 run: D20). ``jumps`` follows the parity rule (``docs/specs/jump-times.md`` 4.4):
+    ``"auto"`` iff summer4's controller had ``jump_ts``, else ``"off"``."""
     sv = run["solver"]
     if sv["name"] == "euler":
-        return {"t0": sv["t0"], "steps": sv["steps"], "dt": sv["dt"], "solver": "euler"}
+        return {"t0": sv["t0"], "steps": sv["steps"], "dt": sv["dt"], "solver": "euler", "jumps": "off"}
     if sv["name"] == "tsit5":
         c = sv["controller"]
-        return {"t0": sv["t0"], "t1": sv["t1"], "dt": sv["dt"], "rtol": c["rtol"], "atol": c["atol"]}
+        return {
+            "t0": sv["t0"],
+            "t1": sv["t1"],
+            "dt": sv["dt"],
+            "rtol": c["rtol"],
+            "atol": c["atol"],
+            "jumps": "auto" if "jump_ts" in c else "off",
+        }
     return None
+
+
+def package_kwargs(s4, run: dict) -> dict:
+    """``solver_kwargs(run)`` for package ``s4``: summer4's ``run`` has no ``jumps`` keyword."""
+    kw = solver_kwargs(run)
+    if s4.__name__ != "summer4rust":
+        kw = {k: v for k, v in kw.items() if k != "jumps"}
+    return kw
 
 
 def tolerances(run: dict) -> tuple[float, float, bool]:
@@ -123,7 +139,7 @@ def y0_of(case: str, run: dict, arrays) -> np.ndarray | None:
 
 def run_saves(s4, cm, case: str, run: dict, arrays):
     """Run ``run`` of ``case`` saving the exported L3 keys at the exported times."""
-    kw = solver_kwargs(run)
+    kw = package_kwargs(s4, run)
     quants = quantities(s4, case, cm.pmap)
     requests = {}
     for key in l3_keys(run):
@@ -135,7 +151,7 @@ def run_saves(s4, cm, case: str, run: dict, arrays):
 
 def run_outputs(s4, cm, case: str, run: dict, arrays):
     """Run ``run`` of ``case`` through its ``OutputSet`` on the exported time grid."""
-    kw = solver_kwargs(run)
+    kw = package_kwargs(s4, run)
     names = l4_keys(run)
     times = arrays[f"L4.{run['name']}.{names[0]}.times"]
     outputs = output_set(s4, case, cm.pmap)

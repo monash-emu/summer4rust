@@ -438,10 +438,14 @@ impl PyCompiledModel {
     /// Integrate and return a `Result` (or, with `outputs=` an `OutputSet`, its evaluated
     /// outputs). Exactly one of `t1` / `steps`. `solver` is `None` (Tsit5 with a PID controller,
     /// rtol 1e-6 / atol 1e-9 unless overridden), `"euler"` or `"tsit5"`. A failed solve is not an
-    /// exception (`result.solver.ok` is `False`) unless `throw=True`.
+    /// exception (`result.solver.ok` is `False`) unless `throw=True`. `jumps` is `'auto'` (the default:
+    /// breakpoints of linear, step and sigmoidal interpolation in time, time tables and hard time
+    /// switches are passed to the adaptive controller as jump times, decision D14) or `'off'` (the
+    /// step sequence summer4 takes). It is a summer4rust extension; summer4's `run` has no such
+    /// argument.
     #[pyo3(signature = (params, y0=None, *, t0, t1=None, dt, steps=None, save=None, solver=None,
                         epoch=None, rtol=None, atol=None, max_steps=None, throw=None,
-                        outputs=None))]
+                        outputs=None, jumps=None))]
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -460,6 +464,7 @@ impl PyCompiledModel {
         max_steps: Option<usize>,
         throw: Option<bool>,
         outputs: Option<&Bound<'_, PyAny>>,
+        jumps: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRunResult> {
         run_py(
             py,
@@ -478,6 +483,7 @@ impl PyCompiledModel {
             max_steps,
             throw,
             outputs,
+            jumps,
         )
     }
 
