@@ -202,3 +202,13 @@ D number when it lands on `main`.
 - **D-perf-3 (provisional id). Adopted 2026-12-04, as recommended.** SIMD baseline: rely on the compiler's baseline
   targets (NEON on aarch64, SSE2 on x86-64) with no runtime dispatch and no SIMD crate. Revisit `pulp` or
   `multiversion` if linux-64 measurements after Phase A show AVX2 would pay.
+
+- **D-perf-4 (provisional id). Adopted by the maintainers on 2026-12-05.** A provided trait method
+  `OdeVjp::rhs_vjp_after_rhs` (non-breaking for existing implementors), as in `docs/specs/perf-phase-b.md`.
+- **D-perf-5 (provisional id). Adopted 2026-12-05, as public API.** `summer4_solve::SolverKernels` with
+  `solve_with_kernels`, `solve_with_tape_kernels` and `adjoint_with_kernels`; `TapeOptions` gains
+  `fold_constants`, `solver_reuse_stages` and `solver_vector_loops`, and its documentation covers the solver.
+- **D-perf-6 (provisional id). Adopted 2026-12-05.** The adjoint keeps one workspace per solver stage (about
+  118 KB at P9), with no stored stage history and no user option.
+- **D-perf-7 (provisional id). Adopted 2026-12-05.** Hoists that change gradient summation order move to
+  Phase C as opt-in `TapeOptions` flags; exact fusion of parameter adjustment factors joins C1.
