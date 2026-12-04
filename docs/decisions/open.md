@@ -149,3 +149,30 @@ the orchestrator's provisional default is in italics.
 - **N36 (summer4 bug):** in summer4 v0.3.0a6, multiplying a `rolling(...)` output by a `Param` gives a
   NaN gradient for that parameter (reproduced in isolation). P9 applies `rho` before the rolling
   sum, which gives identical values and a finite gradient. Worth reporting upstream together with N4.
+
+## From card S-J (`docs/specs/jump-times.md`)
+
+**D-sj-1 (provisional id; takes the next D number when it merges). Jump times on by default, and
+how equivalence is judged for kinked models.** Implementing D14 raises three questions:
+- (a) `jumps="auto"` (Rust `Jumps::Auto`) is the default for **every** summer4rust run. summer4rust
+  can't tell a ported summer4 model from a native one, so D14's "parity runs keep summer4's
+  behaviour" is kept by the parity harness, not by the library default: a comparison with a summer4
+  reference passes exactly the `jump_ts` summer4 used (none for every existing reference). A ported
+  model with linear, step or sigmoidal interpolation in time, a time table or a hard time switch
+  then takes a different, more accurate step sequence than summer4's default `run`.
+- (b) A summer4rust-only keyword `jumps="auto" | "off"` on `CompiledModel.run` and `build_problem`
+  (so `BayesianModel(run_kwargs={"jumps": ...})`). summer4 has no such argument; summer4 code that
+  passes nothing gets `"auto"`. summer4 v0.3.0a6 itself accepts jump times without an API change,
+  through `Diffrax(Tsit5(), stepsize_controller=PIDController(..., jump_ts=...))`.
+- (c) Decision 0005 item 3 gets the exemption item 4 already has: where summer4's own error against
+  the truth exceeds the envelope (a saved column, an output, an L5 value), agreement for it is
+  reported, not asserted, and accuracy binds. Without it, summer4rust at its defaults fails
+  agreement with summer4 at its defaults on P9-linear because it is more accurate: summer4's
+  default solve is 60 × the envelope off the truth at L3 and 28 × at the L5 `near` value, while
+  summer4 with jump times is within about 1 × (measured; spec §1.2).
+- *Also for information:* the P9 results page's hypothesis that JAX differentiates through the
+  step-size controller doesn't hold for summer4. diffrax stops the gradient of the step factor and
+  of `dt0`, and summer4 passes constant `t0`/`dt0`, so both libraries compute frozen-step
+  gradients (spec §1.1).
+- *Recommendation (orchestrator default until answered):* adopt (a), (b) and (c). Cards SJ1–SJ5 don't
+  depend on the answer.
