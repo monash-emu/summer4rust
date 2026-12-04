@@ -69,7 +69,7 @@ knots `0, 2, …, 20` (definition in section 6.2), `jump_ts = 2, 4, …, 18`.
 
 | Case | jumps off: accepted / rejected | jumps on: accepted / rejected |
 |---|---|---|
-| toy, linear `u` | 81 / 118 | 51 / 7 |
+| toy, linear `u` | 71 / 90 | 51 / 7 |
 | toy, step `u` | 124 / 258 | 42 / 5 |
 | P9-linear in summer4 at `true_params()` | 121 / 30 | 124 / 17 |
 
@@ -580,7 +580,7 @@ Common spec: `SolveSpec::new(0.0, 20.0, 0.1, linspace(0, 20, 41))`, PID rtol 1e-
 
 | Test | Assertions |
 |---|---|
-| `jumps_cut_rejections_linear` | off: `rejected >= 100`. On (`jump_ts = forced_jumps()`): `rejected <= 10`, `accepted <= 60`, `stats.jumps == 9`, `status == Success`. (diffrax: 81/118 → 51/7, section 1.2.) |
+| `jumps_cut_rejections_linear` | off: `rejected >= 60` (diffrax 90, Rust 104; the two libraries' jumps-off sequences diverge after the first kink, 6.2). On (`jump_ts = forced_jumps()`): `rejected <= 10`, `accepted <= 60`, `stats.jumps == 9`, `status == Success`. (diffrax: 71/90 → 51/7, section 1.2.) |
 | `jumps_cut_rejections_step` | off: `rejected >= 200`; on: `rejected <= 10`, `accepted <= 50`, `stats.jumps == 9`. (diffrax: 124/258 → 42/5.) |
 | `steps_land_on_jumps` | for each `J`: `step_ends()` contains `prev_float(J)` exactly and `step_times()` contains `next_float(J)` exactly; no step interval `[ts[s], t_ends[s]]` contains any `J` in its closure. |
 | `fsal_restarts_after_jump` | A recording wrapper (`RefCell<Vec<f64>>` of every `rhs` time) around `ForcedStep`: no recorded time lies in `(prev_float(J), next_float(J))` (so `J` is never evaluated); `next_float(J)` is recorded at least once for each `J`; `1 + 6·(acc + rej) + jumps ≤ rhs_evals ≤ 1 + 6·(acc + rej) + jumps + rej`. |
@@ -612,8 +612,17 @@ step) and four cases:
   `N_SAVES = 101` (the knots fall on the save grid, which exercises 2.3's save-at-jump row).
 - The schema gains `"jump_ts": [...]` (absent = none). `accepted_ts` keeps its meaning
   (`SaveAt(steps=True)`, which holds `nextafter(J)` after a jump; see 2.1 item 6).
+- Jumps-off cases with kinked forcing (`forced_linear_tsit5`, `forced_step_tsit5`) are compared by
+  accuracy, not by step sequence (decision 0005): the two libraries' step sequences agree to about
+  1e-11 until the first step that straddles a kink, which amplifies last-bit differences (FMA, `pow`)
+  until a rejection decision flips (`forced_linear`: Rust 76/104, diffrax 71/90). `parity.rs` reports
+  counts, step times and `max |ys − ys_diffrax|` (52 envelopes for `forced_linear`: both solutions are
+  about 50 to 60 envelopes from the truth, so the 10-envelope agreement bound cannot apply once the
+  sequences have diverged) and asserts the accuracy, `max |ys − truth| ≤ max(1.5 max |ys_diffrax −
+  truth|, 1)` in envelopes `atol + rtol |truth|` (Rust 46.7, diffrax 61.1). The jumps-on cases keep exact
+  step-count and step-time assertions.
 - Truth: the closed form, per segment `[a, b)` with `u = α + β (t − a)`:
-  `y(t) = (y(a) − c₀) e^{−k(t−a)} + c₀ + (β/k)(t − a)`, `c₀ = (α − β/k)/k` (`β = 0` for step),
+  `y(t) = (y(a) − c₀) e^{−k(t−a)} + c₀ + (β/k)(t − a)`, `c₀ = (α − β/k)/k` (`β = 0` for step, whose value on `[2j, 2j+2)` is `W[j+1]`: `searchsorted(side="right")` counts the knots `≤ t`, which is `j + 1`),
   chained over segments in float64. Add `closed_form` branches. The diffrax truth for these cases
   passes `jump_ts` at the knots as well as `step_ts` at the remaining save times.
 - CLI `--case NAME` (repeatable) so only the new cases are regenerated.
@@ -742,7 +751,7 @@ Also:
 
 | Run | Before (jumps off) | After (jumps on), expected | Source |
 |---|---|---|---|
-| toy linear | 81 / 118 | 51 / 7 (exact, parity ref) | 6.2 |
+| toy linear | 71 / 90 (diffrax; Rust 76 / 104, see 6.2) | 51 / 7 (exact, parity ref) | 6.2 |
 | toy step | 124 / 258 | 42 / 5 (exact, parity ref) | 6.2 |
 | P9-linear, summer4, true params | 121 / 30 | 124 / 17 | 6.4 |
 | P9-linear, summer4rust, true params | reported by `equiv_l3` | ≈ 124 / 17 (reported) | 6.4 |

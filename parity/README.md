@@ -90,19 +90,29 @@ save times, because diffrax's Dopri8 interpolates between steps with a cubic Her
 Plain diffrax 0.7 (no summer4). Cases: `exp_decay_tsit5`, `logistic_tsit5`, `sir_tsit5`,
 `lotka_tsit5` (Tsit5 + `PIDController(rtol=1e-6, atol=1e-9)`, summer4's defaults,
 `dt0=0.1`), `sir_euler` (Euler, `ConstantStepSize`, dt 0.01), `lotka_tsit5_tight`
-(rtol 1e-8, atol 1e-10). Systems and parameters are in `parity/solver_refs.py`.
+(rtol 1e-8, atol 1e-10). Four forced cases (`forced_linear_tsit5`, `forced_linear_tsit5_jumps`,
+`forced_step_tsit5`, `forced_step_tsit5_jumps`) solve `dy/dt = -k y + u(t)` (`k = 0.5`, `y0 = 0`, `t` in
+[0, 20], rtol 1e-6, atol 1e-9) with `u` piecewise linear (`jnp.interp`) or right-continuous
+piecewise constant (`jnp.searchsorted`) through the knots `0, 2, ..., 20`; the `_jumps` cases use
+`PIDController(..., jump_ts=2, 4, ..., 18)`. Their truth is the exact closed form, chained over the
+segments (the diffrax Dopri8 truth, with `jump_ts` at the knots and `step_ts` at the other save
+times, is stored for comparison). Systems and parameters are in `parity/solver_refs.py`;
+`python parity/solver_refs.py --case NAME` (repeatable) regenerates only the named cases
+(`scripts/laptop.sh -e parity python parity/solver_refs.py --case forced_linear_tsit5`, about 1
+minute; the generated files are on the build laptop, copy them back).
 
 Schema (one object, compact JSON):
 
 | Field | Meaning |
 |---|---|
-| `case`, `system {kind, params}` | name; `exp_decay`, `logistic`, `sir`, `lotka` and the parameter values |
+| `case`, `system {kind, params}` | name; `exp_decay`, `logistic`, `sir`, `lotka`, `forced_linear`, `forced_step` and the parameter values |
 | `y0`, `t0`, `t1`, `dt0` | initial state, window, first (or constant) step |
 | `method` | `"tsit5"` or `"euler"` |
 | `controller` | `"pid"` (diffrax `PIDController`, defaults pcoeff 0, icoeff 1, dcoeff 0) or `"constant"` |
 | `rtol`, `atol` | PID tolerances; **`null` for the constant controller** |
+| `jump_ts` | optional, only in the `_jumps` cases: the jump times given to `PIDController(jump_ts=...)` (diffrax's `ClipStepSizeController`); absent = none |
 | `save_ts`, `ys` | 101 evenly spaced saves on [t0, t1]; `ys[i][j]` |
-| `accepted_ts` | step boundaries: `t0`, then the end of every accepted step (`n_accepted + 1` values), from a second solve with `SaveAt(steps=True)`; the generator checks the stats and step count match the main solve |
+| `accepted_ts` | step boundaries: `t0`, then the end of every accepted step (`n_accepted + 1` values), from a second solve with `SaveAt(steps=True)`; the generator checks the stats and step count match the main solve. After a jump `J` the step starts at `nextafter(J)`, so that value appears here |
 | `n_accepted`, `n_rejected` | diffrax `sol.stats` |
 | `w`, `loss` | `w[i][j] = 1 + 0.01 i + 0.1 j`; `loss = sum(w * ys)` |
 | `grad_y0`, `grad_params` | `jax.grad` of that loss through `diffeqsolve` with the default adjoint (`RecursiveCheckpointAdjoint`, discretise-then-optimise); `grad_params` keyed by parameter name (including `N` for `sir`) |
@@ -238,6 +248,24 @@ integer `t` to rtol 1e-13; (2) `MixingMatrix.validate(C, N)` passes, row sums po
 plausible (final `R/N` in [0.2, 0.9], max weekly cases >= 200 per group); (4) P9-linear only: the array
 spelling (one site `rw_z`, `Item(Param("rw_z"), j)`) gives the same log-likelihood (rtol 1e-12) and
 gradient (rtol 1e-10) as the 15 scalar sites at the 3 points.
+
+## P9 with jump times: `refs/models/P9_linear_jumps/`
+
+The `P9_linear` model, plan, data, L5 points and truth solve, with one change: summer4's solver is
+`Diffrax(Tsit5(), stepsize_controller=PIDController(rtol=1e-6, atol=1e-9, jump_ts=KNOT_TIMES[1:-1]))`
+(summer4 v0.3.0a6 accepts `jump_ts` unchanged; diffrax turns it into a `ClipStepSizeController`). The
+controller is recorded in `meta.runs[0].solver.controller` as `class: "PIDController"`, the PID
+controller's fields and `jump_ts` = `[14.0, 28.0, ..., 196.0]` (14 interior knots). `accepted_ts` holds
+`nextafter(J)` after each jump. Written by `tools/export_summer4.py --case P9_linear_jumps` (about 5
+minutes; part of no pixi task yet, run it with `scripts/laptop.sh -e parity python ...`). The L5 keys use
+the same solver (`bm` has `run_kwargs["solver"]`), so `L5.grad` is the jump-aware gradient.
+
+**Self-checks** (the exporter raises on failure), besides those of `P9_linear` (1 to 4, with the array
+spelling run on the same jump solver): (5) the recorded controller carries the 14 jump times; (6)
+summer4's `L5.grad` error against `TRUTH.L5.grad` is at most 1e-4 at all three points on the effective
+scale `max(|truth_i|, 1e-3 max|truth|)`; (7) every jump is crossed (a step starts at `nextafter(J)`).
+`meta.p9.jump_run` holds the accepted and rejected step counts, the number of jumps crossed and the
+per-point gradient error.
 
 ## Reproducibility
 

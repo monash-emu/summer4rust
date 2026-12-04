@@ -95,6 +95,17 @@ fn run<S: TestSystem>(sys: &S, case: &Value, name: &str, pnames: &[&str], fails:
     let (sol, tape) = solve_with_tape(sys, &mut (), &y0, &spec);
     assert_eq!(sol.status, Status::Success, "{name}");
 
+    // Forced systems with kinks and no jump times: the controller hunts each kink, and the
+    // rejection decisions amplify last-bit differences (see `run_kinked`).
+    let kinked_off = case["system"]["kind"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("forced_"))
+        && case.get("jump_ts").is_none();
+    if kinked_off {
+        run_kinked(case, name, &sol, &tape, fails);
+        return;
+    }
+
     let (ra, rr) = (
         case["n_accepted"].as_u64().unwrap() as usize,
         case["n_rejected"].as_u64().unwrap() as usize,
@@ -180,6 +191,54 @@ fn run<S: TestSystem>(sys: &S, case: &Value, name: &str, pnames: &[&str], fails:
         if err > tol {
             fails.push(format!("{name}: {what} {err:e} > {tol:e}"));
         }
+    }
+}
+
+/// Jumps-off runs of the forced systems (decision 0005: step counts are reported, not asserted).
+///
+/// The forcing has a kink or jump at every knot, so a jumps-off controller rejects steps while it
+/// hunts each one. The two libraries' step sequences agree to about 1e-11 until a trial step
+/// straddles a kink (`forced_linear`: around t = 4, accepted step 16); the error estimate of such a
+/// step depends on where the kink falls inside it, which amplifies last-bit differences (FMA, `pow`)
+/// until a rejection decision flips. Counts and step times then differ (`forced_linear`: Rust
+/// 76/104 against diffrax 71/90). Both solutions are right to within what local error control
+/// delivers on this problem (about 50 to 60 envelopes at the worst save point, `atol + rtol |truth|`).
+/// Asserted: accuracy against the closed-form truth, `max |ys - truth| <= max(1.5 * diffrax's max
+/// error, 1)` in envelopes. Reported only: the step sequence and `max |ys - ys_diffrax|`, which
+/// is about the size of either error once the sequences have diverged, so decision 0005's
+/// 10-envelope agreement bound does not apply to these two solves.
+fn run_kinked(case: &Value, name: &str, sol: &Solution, tape: &Tape, fails: &mut Vec<String>) {
+    let (rtol, atol) = (f(&case["rtol"]), f(&case["atol"]));
+    let ours = &tape.step_times()[1..];
+    let theirs = vec_f(&case["accepted_ts"]);
+    let diverge = ours
+        .iter()
+        .zip(&theirs[1..])
+        .position(|(a, b)| (a - b).abs() > 1e-7 * b.abs());
+    println!(
+        "{name}: steps {}/{} (diffrax {}/{}), first step time differing by more than 1e-7 \
+         relative: {diverge:?} (reported, not asserted)",
+        sol.stats.accepted, sol.stats.rejected, case["n_accepted"], case["n_rejected"],
+    );
+    let ys_ref = flat(&case["ys"]);
+    let truth = flat(&case["truth"]["ys"]);
+    assert_eq!(sol.ys.len(), ys_ref.len(), "{name}: ys size");
+    assert_eq!(truth.len(), ys_ref.len(), "{name}: truth size");
+    let (mut d_env, mut rust_env, mut jax_env) = (0.0f64, 0.0f64, 0.0f64);
+    for ((y, r), t) in sol.ys.iter().zip(&ys_ref).zip(&truth) {
+        let env = atol + rtol * t.abs();
+        d_env = d_env.max((y - r).abs() / env);
+        rust_env = rust_env.max((y - t).abs() / env);
+        jax_env = jax_env.max((r - t).abs() / env);
+    }
+    println!(
+        "{name}: max |rust - diffrax| {d_env:.1} envelopes (reported); max error against truth: \
+         rust {rust_env:.1}, diffrax {jax_env:.1} envelopes"
+    );
+    if rust_env > (1.5 * jax_env).max(1.0) {
+        fails.push(format!(
+            "{name}: error against truth {rust_env:.1} envelopes exceeds max(1.5 x diffrax {jax_env:.1}, 1)"
+        ));
     }
 }
 
