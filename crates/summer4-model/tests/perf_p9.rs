@@ -1,25 +1,29 @@
-//! Card A5 (performance track, `docs/specs/perf-phase-a.md`): Rust-only A/B of the Phase A
-//! tape (default) against `TapeOptions::reference()` in the same process.
+//! Card B5 (performance track, `docs/specs/perf-phase-b.md`): Rust-only multi-arm A/B of Phase B
+//! against Phase A and the reference interpreter in the same process.
 //!
 //! All tests are `#[ignore]`: they are timings, not checks. They print parseable lines,
 //! `PERF <key> <values...>`, and skip with a message when `parity/refs` lacks the case.
 //!
-//! * `p9_scaling`: ms per gradient for P7 and P9 (linear n_age 4/8/16, smooth 16), default and
-//!   reference interleaved, plus the ratio, solver statistics, sweep counts, step-tape
-//!   instruction counts, and the log-log slope of gradient time against state count for both.
-//! * `p9_rhs`: ns per `rhs` and per `rhs_vjp` (default and reference interleaved), and the
-//!   tape-share estimate with the corrected (no double-count) formula.
+//! * `p9_scaling`: ms per gradient for P7 and P9 (linear n_age 4/8/16, smooth 16, linear 16 with
+//!   jumps), six arms interleaved, per-item gains, solver statistics, sweep counts (reference and
+//!   default formulas), step-tape instruction counts, and the log-log slope for `default` and
+//!   `phase_a`.
+//! * `p9_rhs`: ns per `rhs`, `rhs_vjp`, and reverse-alone (`rhs_vjp_after_rhs` after one `rhs`)
+//!   for the default arm, plus the Phase B tape-share estimate.
+//! * `p7_attr`: card A6 attribution (kept for re-checks).
 //!
-//! Run (perf-track section 3.2): build with `scripts/laptop.sh test --release -p summer4-model
+//! Run (perf-phase-b.md section 8): build with `scripts/laptop.sh test --release -p summer4-model
 //! --test perf_p9 --no-run`, then `LAPTOP_BENCH=1 LAPTOP_BENCH_WAIT=1200 scripts/laptop.sh test
-//! --release -p summer4-model --test perf_p9 -- --ignored --nocapture p9_scaling`.
+//! --release -p summer4-model --test perf_p9 -- --ignored --nocapture <test>`.
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
 use indexmap::IndexMap;
 use summer4_expr::ExtraParams;
-use summer4_model::{CompileOptions, PlanOptions, RunSpec, SavePlan, SavedModel, TapeOptions};
+use summer4_model::{
+    CompileOptions, FlowModel, Jumps, PlanOptions, RunSpec, SavePlan, SavedModel, TapeOptions,
+};
 use summer4_parity::models::p7;
 use summer4_parity::npz::open_case;
 use summer4_parity::outputs::{run_params, tsit5_run};
@@ -28,12 +32,16 @@ use summer4_parity::plans::{comp, flow_mass};
 use summer4_solve::{OdeSystem, OdeVjp};
 
 const WARMUPS: usize = 3;
-/// Timed calls per path (reference and default). Interleaved as ref, fast, ref, fast, …
+/// Timed rounds per cell (each round runs every arm once).
 const TIMED: usize = 15;
 const RHS_BATCHES: usize = 20;
 const RHS_BATCH: usize = 100;
+const REV_CALLS: usize = 2000;
 
-/// `(shape, n_age)` of the P9 cells.
+/// Arm order for interleaved timing (perf-phase-b.md section 8.1).
+const ARM_NAMES: [&str; 6] = ["reference", "phase_a", "no_b1", "no_b2", "no_b4", "default"];
+
+/// `(shape, n_age)` of the P9 cells (jumps-off export).
 const P9_CELLS: [(BetaShape, usize); 4] = [
     (BetaShape::Linear, 4),
     (BetaShape::Linear, 8),
@@ -67,77 +75,153 @@ fn opts(tape: TapeOptions) -> CompileOptions {
     }
 }
 
-/// One cell: saved models under both tape options, shared parameters and run spec.
+/// Phase A only: Phase A switches on, Phase B switches off.
+fn phase_a_opts() -> TapeOptions {
+    let mut o = TapeOptions::default();
+    o.fold_constants = false;
+    o.solver_reuse_stages = false;
+    o.solver_vector_loops = false;
+    o
+}
+
+fn arm_opts(name: &str) -> TapeOptions {
+    match name {
+        "reference" => TapeOptions::reference(),
+        "phase_a" => phase_a_opts(),
+        "no_b1" => {
+            let mut o = TapeOptions::default();
+            o.solver_reuse_stages = false;
+            o
+        }
+        "no_b2" => {
+            let mut o = TapeOptions::default();
+            o.fold_constants = false;
+            o
+        }
+        "no_b4" => {
+            let mut o = TapeOptions::default();
+            o.solver_vector_loops = false;
+            o
+        }
+        "default" => TapeOptions::default(),
+        _ => panic!("unknown arm {name}"),
+    }
+}
+
+/// One cell: saved models for every arm, shared parameters and run spec.
 struct Cell {
-    fast: SavedModel,
-    refr: SavedModel,
+    arms: Vec<(String, SavedModel)>,
     p: Vec<f64>,
     spec: RunSpec,
     n_states: usize,
-    /// Step-tape instruction counts: (fast, reference).
-    step_instrs: (usize, usize),
+    /// Step-tape instruction counts: (default, phase_a, reference).
+    step_instrs: (usize, usize, usize),
 }
 
-fn load_p9(shape: BetaShape, n_age: usize) -> Option<Cell> {
+fn compile_arms(model: &FlowModel, plan: &SavePlan, p: Vec<f64>, spec: RunSpec) -> Cell {
+    let mut arms = Vec::with_capacity(ARM_NAMES.len());
+    let mut step_default = 0;
+    let mut step_phase_a = 0;
+    let mut step_ref = 0;
+    for &name in &ARM_NAMES {
+        let cm = model.compile(&opts(arm_opts(name))).unwrap();
+        let n_instr = cm.step_tape().instrs.len();
+        match name {
+            "default" => step_default = n_instr,
+            "phase_a" => step_phase_a = n_instr,
+            "reference" => step_ref = n_instr,
+            _ => {}
+        }
+        let sm = cm.plan_saves(plan, &PlanOptions::default()).unwrap();
+        arms.push((name.to_string(), sm));
+    }
+    let n_states = arms
+        .iter()
+        .find(|(n, _)| n == "default")
+        .unwrap()
+        .1
+        .prepare(&p, None)
+        .unwrap()
+        .y0()
+        .len();
+    Cell {
+        arms,
+        p,
+        spec,
+        n_states,
+        step_instrs: (step_default, step_phase_a, step_ref),
+    }
+}
+
+fn load_p9(shape: BetaShape, n_age: usize, jumps: Option<Jumps>) -> Option<Cell> {
     let (meta, _npz) = open_case(shape.case())?;
     let run = &meta["runs"][0];
-    let (spec, _) = tsit5_run(run);
+    let (mut spec, _) = tsit5_run(run);
+    if let Some(j) = jumps {
+        spec.jumps = j;
+    }
     let days: Vec<f64> = (0..=210).map(f64::from).collect();
     let plan = SavePlan::everything()
         .with("compartments", comp(None))
         .with("onset", flow_mass("onset"))
         .grid(&days);
     let model = p9(shape, n_age);
-    let fast_cm = model.compile(&opts(TapeOptions::default())).unwrap();
-    let refr_cm = model.compile(&opts(TapeOptions::reference())).unwrap();
-    let step_instrs = (
-        fast_cm.step_tape().instrs.len(),
-        refr_cm.step_tape().instrs.len(),
-    );
-    let fast = fast_cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
-    let refr = refr_cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
-    let p = fast
+    // Flatten params from a throwaway default compile.
+    let p = model
+        .compile(&opts(TapeOptions::default()))
+        .unwrap()
+        .plan_saves(&plan, &PlanOptions::default())
+        .unwrap()
         .params()
         .flatten(&run_params(run), ExtraParams::Ignore)
         .unwrap();
-    let n_states = fast.prepare(&p, None).unwrap().y0().len();
-    Some(Cell {
-        fast,
-        refr,
-        p,
-        spec,
-        n_states,
-        step_instrs,
-    })
+    Some(compile_arms(&model, &plan, p, spec))
 }
 
 fn load_p7() -> Option<Cell> {
-    load_p7_ab(TapeOptions::default())
+    let (meta, _npz) = open_case("P7")?;
+    let run = &meta["runs"][0];
+    let (spec, _) = tsit5_run(run);
+    let plan = SavePlan::everything().with("new_infections", flow_mass("infection"));
+    let model = p7();
+    let p = model
+        .compile(&opts(TapeOptions::default()))
+        .unwrap()
+        .plan_saves(&plan, &PlanOptions::default())
+        .unwrap()
+        .params()
+        .flatten(&run_params(run), ExtraParams::Ignore)
+        .unwrap();
+    Some(compile_arms(&model, &plan, p, spec))
 }
 
 /// P7 with a custom "fast" side against the reference interpreter (for option attribution).
+/// Uses a two-arm cell: reference + variant named "default" for `time_gradient_ab`.
 fn load_p7_ab(fast_opts: TapeOptions) -> Option<Cell> {
     let (meta, _npz) = open_case("P7")?;
     let run = &meta["runs"][0];
     let (spec, _) = tsit5_run(run);
     let plan = SavePlan::everything().with("new_infections", flow_mass("infection"));
     let model = p7();
-    let fast_cm = model.compile(&opts(fast_opts)).unwrap();
     let refr_cm = model.compile(&opts(TapeOptions::reference())).unwrap();
+    let fast_cm = model.compile(&opts(fast_opts)).unwrap();
     let step_instrs = (
+        fast_cm.step_tape().instrs.len(),
         fast_cm.step_tape().instrs.len(),
         refr_cm.step_tape().instrs.len(),
     );
-    let fast = fast_cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
     let refr = refr_cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
+    let fast = fast_cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
     let p = fast
         .params()
         .flatten(&run_params(run), ExtraParams::Ignore)
         .unwrap();
     let n_states = fast.prepare(&p, None).unwrap().y0().len();
     Some(Cell {
-        fast,
-        refr,
+        arms: vec![
+            ("reference".to_string(), refr),
+            ("default".to_string(), fast),
+        ],
         p,
         spec,
         n_states,
@@ -151,20 +235,45 @@ struct GradStats {
     rejected: usize,
     rhs_evals: usize,
     saves: usize,
+    jumps: usize,
 }
 
 impl GradStats {
-    /// Forward tape sweeps: RHS evals + 14 per accepted step (7 stage recomputes in the adjoint
-    /// and 7 more inside `rhs_vjp`) + 2 per save (the save tape runs forward in the solve and
-    /// again in `save_vjp`).
-    fn forward(&self) -> usize {
+    /// Forward sweeps under the reference adjoint (perf-phase-b.md section 1.1).
+    fn forward_reference(&self) -> usize {
         self.rhs_evals + 14 * self.accepted + 2 * self.saves
     }
 
-    /// Reverse sweeps: 7 per accepted step + one per save.
+    /// Forward sweeps with stage reuse: `R + 7A - C + 2S`, `C = A - 1 - jumps` (0 if `A == 0`).
+    fn forward_default(&self) -> usize {
+        let c = if self.accepted == 0 {
+            0
+        } else {
+            self.accepted - 1 - self.jumps
+        };
+        self.rhs_evals + 7 * self.accepted - c + 2 * self.saves
+    }
+
+    /// Reverse sweeps: 7 per accepted step + one per save (unchanged by B1).
     fn reverse(&self) -> usize {
         7 * self.accepted + self.saves
     }
+
+    fn c(&self) -> usize {
+        if self.accepted == 0 {
+            0
+        } else {
+            self.accepted - 1 - self.jumps
+        }
+    }
+}
+
+fn arm<'a>(c: &'a Cell, name: &str) -> &'a SavedModel {
+    c.arms
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, sm)| sm)
+        .unwrap_or_else(|| panic!("arm {name} missing"))
 }
 
 /// One gradient with all-ones save cotangents on `sm`.
@@ -175,10 +284,11 @@ fn gradient(sm: &SavedModel, p: &[f64], spec: &RunSpec, s_bar: &SBar) {
     black_box(sm.vjp(&rt, s_bar, &[]).unwrap());
 }
 
-/// One run for the statistics and the all-ones cotangents (from the fast model).
+/// One run for the statistics and the all-ones cotangents (from the default / last arm).
 fn probe(c: &Cell) -> (SBar, GradStats) {
-    let prep = c.fast.prepare(&c.p, None).unwrap();
-    let (raw, _rt) = c.fast.run_with_tape(prep, &c.spec).unwrap();
+    let sm = &c.arms.last().unwrap().1;
+    let prep = sm.prepare(&c.p, None).unwrap();
+    let (raw, _rt) = sm.run_with_tape(prep, &c.spec).unwrap();
     let s_bar: SBar = raw
         .saves
         .iter()
@@ -189,118 +299,121 @@ fn probe(c: &Cell) -> (SBar, GradStats) {
         rejected: raw.stats.rejected,
         rhs_evals: raw.stats.rhs_evals,
         saves: raw.saves.values().next().map(|s| s.ts.len()).unwrap_or(0),
+        jumps: raw.stats.jumps,
     };
     (s_bar, st)
 }
 
-/// Median and min ms per gradient for reference and default, interleaved.
-fn time_gradient_ab(c: &Cell) -> ((f64, f64), (f64, f64), GradStats) {
+/// Median and min ms per arm, interleaved in `ARM_NAMES` / `c.arms` order.
+fn time_gradient_arms(c: &Cell) -> (Vec<(f64, f64)>, GradStats) {
     let (s_bar, st) = probe(c);
     for _ in 0..WARMUPS {
-        gradient(&c.refr, &c.p, &c.spec, &s_bar);
-        gradient(&c.fast, &c.p, &c.spec, &s_bar);
+        for (_, sm) in &c.arms {
+            gradient(sm, &c.p, &c.spec, &s_bar);
+        }
     }
-    let mut ms_ref = Vec::with_capacity(TIMED);
-    let mut ms_fast = Vec::with_capacity(TIMED);
+    let n_arms = c.arms.len();
+    let mut samples: Vec<Vec<f64>> = (0..n_arms).map(|_| Vec::with_capacity(TIMED)).collect();
     for _ in 0..TIMED {
-        let t0 = Instant::now();
-        gradient(&c.refr, &c.p, &c.spec, &s_bar);
-        ms_ref.push(t0.elapsed().as_secs_f64() * 1e3);
-        let t0 = Instant::now();
-        gradient(&c.fast, &c.p, &c.spec, &s_bar);
-        ms_fast.push(t0.elapsed().as_secs_f64() * 1e3);
+        for (i, (_, sm)) in c.arms.iter().enumerate() {
+            let t0 = Instant::now();
+            gradient(sm, &c.p, &c.spec, &s_bar);
+            samples[i].push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
-    let min_ref = ms_ref.iter().copied().fold(f64::INFINITY, f64::min);
-    let min_fast = ms_fast.iter().copied().fold(f64::INFINITY, f64::min);
-    (
-        (median(&mut ms_ref), min_ref),
-        (median(&mut ms_fast), min_fast),
-        st,
-    )
+    let out = samples
+        .iter_mut()
+        .map(|v| {
+            let min = v.iter().copied().fold(f64::INFINITY, f64::min);
+            (median(v), min)
+        })
+        .collect();
+    (out, st)
 }
 
-/// Interleaved median ns per `rhs` / `rhs_vjp` for reference and default at `t = 50`, `y = y0`.
-fn time_rhs_ab(c: &Cell) -> ((f64, f64), (f64, f64)) {
-    let prep_r = c.refr.prepare(&c.p, None).unwrap();
-    let prep_f = c.fast.prepare(&c.p, None).unwrap();
-    let y_r = prep_r.y0().to_vec();
-    let y_f = prep_f.y0().to_vec();
-    let n = y_r.len();
-    let mut ws_r = prep_r.workspace();
-    let mut ws_f = prep_f.workspace();
-    let mut dy_r = vec![0.0; n];
-    let mut dy_f = vec![0.0; n];
-    // Interleave batches: one reference batch, then one fast batch, per outer loop of time_calls
-    // would lose pairing; instead time each path with alternating warm-up already done above by
-    // calling both. Warm both, then alternate timed batches.
+/// Two-arm helper for `p7_attr` (reference then default/variant).
+fn time_gradient_ab(c: &Cell) -> ((f64, f64), (f64, f64), GradStats) {
+    let (times, st) = time_gradient_arms(c);
+    assert_eq!(times.len(), 2);
+    (times[0], times[1], st)
+}
+
+/// Interleaved median ns per `rhs` / `rhs_vjp` for every full-arm cell's default and reference,
+/// plus reverse-alone on the default arm.
+fn time_rhs_default(c: &Cell) -> (f64, f64, f64) {
+    let sm = arm(c, "default");
+    let prep = sm.prepare(&c.p, None).unwrap();
+    let y = prep.y0().to_vec();
+    let n = y.len();
+    let mut ws = prep.workspace();
+    let mut dy = vec![0.0; n];
     for _ in 0..WARMUPS * RHS_BATCH {
-        prep_r.rhs(&mut ws_r, 50.0, &y_r, &mut dy_r);
-        black_box(&dy_r);
-        prep_f.rhs(&mut ws_f, 50.0, &y_f, &mut dy_f);
-        black_box(&dy_f);
+        prep.rhs(&mut ws, 50.0, &y, &mut dy);
+        black_box(&dy);
     }
-    let mut fwd_r = Vec::with_capacity(RHS_BATCHES);
-    let mut fwd_f = Vec::with_capacity(RHS_BATCHES);
+    let mut fwd = Vec::with_capacity(RHS_BATCHES);
     for _ in 0..RHS_BATCHES {
         let t0 = Instant::now();
         for _ in 0..RHS_BATCH {
-            prep_r.rhs(&mut ws_r, 50.0, &y_r, &mut dy_r);
-            black_box(&dy_r);
+            prep.rhs(&mut ws, 50.0, &y, &mut dy);
+            black_box(&dy);
         }
-        fwd_r.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
-        let t0 = Instant::now();
-        for _ in 0..RHS_BATCH {
-            prep_f.rhs(&mut ws_f, 50.0, &y_f, &mut dy_f);
-            black_box(&dy_f);
-        }
-        fwd_f.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
+        fwd.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
     }
     let v = vec![1.0; n];
-    let mut yb_r = vec![0.0; n];
-    let mut yb_f = vec![0.0; n];
-    let mut pb_r = vec![0.0; prep_r.n_params()];
-    let mut pb_f = vec![0.0; prep_f.n_params()];
+    let mut yb = vec![0.0; n];
+    let mut pb = vec![0.0; prep.n_params()];
     for _ in 0..WARMUPS * RHS_BATCH {
-        prep_r.rhs_vjp(&mut ws_r, 50.0, &y_r, &v, &mut yb_r, &mut pb_r);
-        black_box((&yb_r, &pb_r));
-        prep_f.rhs_vjp(&mut ws_f, 50.0, &y_f, &v, &mut yb_f, &mut pb_f);
-        black_box((&yb_f, &pb_f));
+        prep.rhs_vjp(&mut ws, 50.0, &y, &v, &mut yb, &mut pb);
+        black_box((&yb, &pb));
     }
-    let mut vjp_r = Vec::with_capacity(RHS_BATCHES);
-    let mut vjp_f = Vec::with_capacity(RHS_BATCHES);
+    let mut vjp = Vec::with_capacity(RHS_BATCHES);
     for _ in 0..RHS_BATCHES {
         let t0 = Instant::now();
         for _ in 0..RHS_BATCH {
-            prep_r.rhs_vjp(&mut ws_r, 50.0, &y_r, &v, &mut yb_r, &mut pb_r);
-            black_box((&yb_r, &pb_r));
+            prep.rhs_vjp(&mut ws, 50.0, &y, &v, &mut yb, &mut pb);
+            black_box((&yb, &pb));
         }
-        vjp_r.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
-        let t0 = Instant::now();
-        for _ in 0..RHS_BATCH {
-            prep_f.rhs_vjp(&mut ws_f, 50.0, &y_f, &v, &mut yb_f, &mut pb_f);
-            black_box((&yb_f, &pb_f));
-        }
-        vjp_f.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
+        vjp.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
     }
-    (
-        (median(&mut fwd_r), median(&mut vjp_r)),
-        (median(&mut fwd_f), median(&mut vjp_f)),
-    )
+    // Reverse alone: one rhs, then many rhs_vjp_after_rhs on that workspace.
+    prep.rhs(&mut ws, 50.0, &y, &mut dy);
+    black_box(&dy);
+    for _ in 0..WARMUPS {
+        yb.fill(0.0);
+        pb.fill(0.0);
+        prep.rhs_vjp_after_rhs(&mut ws, 50.0, &y, &v, &mut yb, &mut pb);
+        black_box((&yb, &pb));
+    }
+    let mut rev_samples = Vec::with_capacity(RHS_BATCHES);
+    let chunk = REV_CALLS / RHS_BATCHES;
+    for _ in 0..RHS_BATCHES {
+        let t0 = Instant::now();
+        for _ in 0..chunk {
+            yb.fill(0.0);
+            pb.fill(0.0);
+            prep.rhs_vjp_after_rhs(&mut ws, 50.0, &y, &v, &mut yb, &mut pb);
+            black_box((&yb, &pb));
+        }
+        rev_samples.push(t0.elapsed().as_secs_f64() * 1e9 / chunk as f64);
+    }
+    (median(&mut fwd), median(&mut vjp), median(&mut rev_samples))
 }
 
 /// Per-kind profile of 20 gradients, and the share of wall time inside the instruction timers.
 #[cfg(feature = "tape-profile")]
-fn profile_gradient(c: &Cell, key: &str) {
+fn profile_gradient(c: &Cell, key: &str, st: &GradStats) {
     use summer4_model::tape::profile;
+    let sm = arm(c, "default");
     let (s_bar, _) = probe(c);
     for _ in 0..WARMUPS {
-        gradient(&c.fast, &c.p, &c.spec, &s_bar);
+        gradient(sm, &c.p, &c.spec, &s_bar);
     }
     let reps = 20u64;
     profile::reset();
     let t0 = Instant::now();
     for _ in 0..reps {
-        gradient(&c.fast, &c.p, &c.spec, &s_bar);
+        gradient(sm, &c.p, &c.spec, &s_bar);
     }
     let wall_ns = t0.elapsed().as_secs_f64() * 1e9 / reps as f64;
     let mut rows = profile::snapshot();
@@ -316,6 +429,12 @@ fn profile_gradient(c: &Cell, key: &str) {
     let pair_ns = t.elapsed().as_secs_f64() * 1e9 / n_probe as f64;
     let per = |x: u64| x as f64 / reps as f64;
     let corrected = (instr_ns as f64 - calls as f64 * pair_ns).max(0.0) / reps as f64;
+    let fwd_formula = st.forward_default();
+    let interp_fwd = rows
+        .iter()
+        .find(|r| r.kind == "Interp" || r.kind == "HermiteInterp")
+        .map(|r| r.fwd_calls / reps)
+        .unwrap_or(0);
     println!(
         "PERF profile_summary {key} wall_ms {:.3} instr_calls {} instr_ms_raw {:.3} timer_pair_ns {pair_ns:.1} instr_ms_corrected {:.3} share_raw {:.3} share_corrected {:.3}",
         wall_ns / 1e6,
@@ -324,6 +443,9 @@ fn profile_gradient(c: &Cell, key: &str) {
         corrected / 1e6,
         per(instr_ns) / wall_ns,
         corrected / wall_ns,
+    );
+    println!(
+        "PERF profile_sweeps {key} interp_fwd_calls {interp_fwd} formula_forward {fwd_formula}"
     );
     for r in rows.iter().take(14) {
         println!(
@@ -349,29 +471,64 @@ fn loglog_slope(pts: &[(f64, f64)]) -> f64 {
     num / den
 }
 
-fn print_grad_cell(key: &str, c: &Cell) -> Option<(f64, f64)> {
-    let ((med_r, min_r), (med_f, min_f), st) = time_gradient_ab(c);
-    let ratio = med_r / med_f;
+fn med_of(times: &[(f64, f64)], arms: &[(String, SavedModel)], name: &str) -> f64 {
+    let i = arms.iter().position(|(n, _)| n == name).expect(name);
+    times[i].0
+}
+
+fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
+    let (times, st) = time_gradient_arms(c);
+    assert_eq!(times.len(), c.arms.len());
+
+    let mut line = format!("PERF grad {key} states {}", c.n_states);
+    for (i, (name, _)) in c.arms.iter().enumerate() {
+        let (med, min) = times[i];
+        line.push_str(&format!(
+            " {name}_median_ms {med:.3} {name}_min_ms {min:.3}"
+        ));
+    }
+    println!("{line}");
+
+    if c.arms.len() == ARM_NAMES.len() {
+        let m = |name: &str| med_of(&times, &c.arms, name);
+        let phase_a = m("phase_a");
+        let no_b1 = m("no_b1");
+        let no_b2 = m("no_b2");
+        let no_b4 = m("no_b4");
+        let def = m("default");
+        let refr = m("reference");
+        println!(
+            "PERF gain {key} phase_b {:.3} b1 {:.3} b2 {:.3} b4 {:.3} vs_ref {:.3}",
+            phase_a / def,
+            no_b1 / def,
+            no_b2 / def,
+            no_b4 / def,
+            refr / def
+        );
+    }
+
     println!(
-        "PERF grad {key} states {} ref_median_ms {med_r:.3} ref_min_ms {min_r:.3} \
-         fast_median_ms {med_f:.3} fast_min_ms {min_f:.3} speedup {ratio:.3}",
-        c.n_states
+        "PERF stats {key} rhs_evals {} accepted {} rejected {} saves {} jumps {}",
+        st.rhs_evals, st.accepted, st.rejected, st.saves, st.jumps
     );
     println!(
-        "PERF stats {key} rhs_evals {} accepted {} rejected {} saves {}",
-        st.rhs_evals, st.accepted, st.rejected, st.saves
-    );
-    println!(
-        "PERF sweeps {key} forward {} reverse {}",
-        st.forward(),
+        "PERF sweeps {key} reference forward {} reverse {} default forward {} reverse {}",
+        st.forward_reference(),
+        st.reverse(),
+        st.forward_default(),
         st.reverse()
     );
     println!(
-        "PERF step_instrs {key} fast {} reference {}",
-        c.step_instrs.0, c.step_instrs.1
+        "PERF step_instrs {key} default {} phase_a {} reference {}",
+        c.step_instrs.0, c.step_instrs.1, c.step_instrs.2
     );
     {
-        let t = c.fast.model().step_tape();
+        let name = if c.arms.iter().any(|(n, _)| n == "default") {
+            "default"
+        } else {
+            c.arms.last().unwrap().0.as_str()
+        };
+        let t = arm(c, name).model().step_tape();
         let idx_runs = t.pools.idx_runs.iter().filter(|r| r.is_some()).count();
         let code_runs = t.pools.code_runs.iter().filter(|r| r.is_some()).count();
         let active_elems: usize = t
@@ -391,8 +548,15 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<(f64, f64)> {
         );
     }
     #[cfg(feature = "tape-profile")]
-    profile_gradient(c, key);
-    Some((med_r, med_f))
+    profile_gradient(c, key, &st);
+
+    Some(
+        c.arms
+            .iter()
+            .zip(times.iter())
+            .map(|((n, _), (med, _))| (n.clone(), *med))
+            .collect(),
+    )
 }
 
 /// Card A6: attribute P7 cost by switching individual `TapeOptions` fields off.
@@ -457,7 +621,7 @@ fn p7_attr() {
                      speedup {:.3} step_instrs {}/{}",
                     med_r / med_f,
                     c.step_instrs.0,
-                    c.step_instrs.1
+                    c.step_instrs.2
                 );
             }
             None => {
@@ -468,12 +632,12 @@ fn p7_attr() {
     }
 }
 
-/// Gradient time A/B, solver statistics, sweep counts, and slopes over n_age 4, 8, 16.
+/// Gradient time multi-arm A/B, solver statistics, sweep counts, and slopes over n_age 4, 8, 16.
 #[test]
 #[ignore]
 fn p9_scaling() {
-    let mut linear_ref = Vec::new();
-    let mut linear_fast = Vec::new();
+    let mut linear_default = Vec::new();
+    let mut linear_phase_a = Vec::new();
 
     match load_p7() {
         Some(c) => {
@@ -483,77 +647,86 @@ fn p9_scaling() {
     }
 
     for (shape, n_age) in P9_CELLS {
-        let Some(c) = load_p9(shape, n_age) else {
+        let Some(c) = load_p9(shape, n_age, None) else {
             eprintln!("skipping {}: parity/refs lacks the case", shape.case());
             continue;
         };
-        let key = format!("{} {n_age}", label(shape));
-        if let Some((med_r, med_f)) = print_grad_cell(&key, &c)
+        let key = format!("{}_{n_age}", label(shape));
+        if let Some(meds) = print_grad_cell(&key, &c)
             && shape == BetaShape::Linear
         {
-            linear_ref.push((c.n_states as f64, med_r));
-            linear_fast.push((c.n_states as f64, med_f));
+            let def = meds.iter().find(|(n, _)| n == "default").unwrap().1;
+            let pa = meds.iter().find(|(n, _)| n == "phase_a").unwrap().1;
+            linear_default.push((c.n_states as f64, def));
+            linear_phase_a.push((c.n_states as f64, pa));
         }
     }
-    if linear_ref.len() == 3 {
+
+    // NUTS configuration: jumps on.
+    match load_p9(BetaShape::Linear, 16, Some(Jumps::Auto)) {
+        Some(c) => {
+            print_grad_cell("linear_16_jumps", &c);
+        }
+        None => eprintln!("skipping linear_16_jumps: parity/refs lacks the case"),
+    }
+
+    if linear_default.len() == 3 {
         println!(
-            "PERF slope ref linear n_age 4-8-16 {:.3}",
-            loglog_slope(&linear_ref)
+            "PERF slope default linear n_age 4-8-16 {:.3}",
+            loglog_slope(&linear_default)
         );
         println!(
-            "PERF slope fast linear n_age 4-8-16 {:.3}",
-            loglog_slope(&linear_fast)
+            "PERF slope phase_a linear n_age 4-8-16 {:.3}",
+            loglog_slope(&linear_phase_a)
         );
         println!(
-            "PERF slope ref linear n_age 8-16 {:.3}",
-            loglog_slope(&linear_ref[1..])
+            "PERF slope default linear n_age 8-16 {:.3}",
+            loglog_slope(&linear_default[1..])
         );
         println!(
-            "PERF slope fast linear n_age 8-16 {:.3}",
-            loglog_slope(&linear_fast[1..])
-        );
-        // Track target: slope over 16 → 64 states (n_age 4 → 16).
-        println!(
-            "PERF slope ref linear states 16-64 {:.3}",
-            loglog_slope(&[linear_ref[0], linear_ref[2]])
+            "PERF slope phase_a linear n_age 8-16 {:.3}",
+            loglog_slope(&linear_phase_a[1..])
         );
         println!(
-            "PERF slope fast linear states 16-64 {:.3}",
-            loglog_slope(&[linear_fast[0], linear_fast[2]])
+            "PERF slope default linear states 16-64 {:.3}",
+            loglog_slope(&[linear_default[0], linear_default[2]])
+        );
+        println!(
+            "PERF slope phase_a linear states 16-64 {:.3}",
+            loglog_slope(&[linear_phase_a[0], linear_phase_a[2]])
         );
     }
 }
 
-/// ns per `rhs` and `rhs_vjp` A/B, and the tape-share estimate.
+/// ns per `rhs`, `rhs_vjp` and reverse-alone on the default arm, and the Phase B tape-share estimate.
 #[test]
 #[ignore]
 fn p9_rhs() {
     for (shape, n_age) in P9_CELLS {
-        let Some(c) = load_p9(shape, n_age) else {
+        let Some(c) = load_p9(shape, n_age, None) else {
             eprintln!("skipping {}: parity/refs lacks the case", shape.case());
             continue;
         };
-        let key = format!("{} {n_age}", label(shape));
-        let ((fwd_r, vjp_r), (fwd_f, vjp_f)) = time_rhs_ab(&c);
-        let ((med_r, _), (med_f, _), st) = time_gradient_ab(&c);
+        let key = format!("{}_{n_age}", label(shape));
+        let (fwd_ns, vjp_ns, rev_ns) = time_rhs_default(&c);
+        let (times, st) = time_gradient_arms(&c);
+        let def_i = c.arms.iter().position(|(n, _)| n == "default").unwrap();
+        let grad_ms = times[def_i].0;
+        let c_reuse = st.c();
+        let a = st.accepted;
+        let r = st.rhs_evals;
+        let s = st.saves;
+        // Phase B formula: (fwd × (R + S + 7A − C) + vjp × S + rev × 7A) / grad_ns
+        let grad_ns = grad_ms * 1e6;
+        let share = (fwd_ns * (r + s + 7 * a - c_reuse) as f64
+            + vjp_ns * s as f64
+            + rev_ns * (7 * a) as f64)
+            / grad_ns;
         println!(
-            "PERF rhs {key} ref_fwd_ns {fwd_r:.0} ref_vjp_ns {vjp_r:.0} \
-             fast_fwd_ns {fwd_f:.0} fast_vjp_ns {vjp_f:.0} \
-             fwd_speedup {:.3} vjp_speedup {:.3}",
-            fwd_r / fwd_f,
-            vjp_r / vjp_f
-        );
-        // Corrected formula (perf-baseline.md): drop the forward sweeps already inside each
-        // reverse (`rhs_vjp` / `save_vjp` recompute).
-        let share = |fwd: f64, vjp: f64, grad_ms: f64| {
-            let grad_ns = grad_ms * 1e6;
-            (fwd * (st.forward() - st.reverse()) as f64 + vjp * st.reverse() as f64) / grad_ns
-        };
-        println!(
-            "PERF tape_share {key} ref_no_double {:.3} fast_no_double {:.3} \
-             ref_grad_ms {med_r:.3} fast_grad_ms {med_f:.3}",
-            share(fwd_r, vjp_r, med_r),
-            share(fwd_f, vjp_f, med_f)
+            "PERF rhs {key} fwd_ns {fwd_ns:.0} vjp_ns {vjp_ns:.0} rev_ns {rev_ns:.0} \
+             grad_ms {grad_ms:.3} tape_share {share:.3} \
+             R {r} A {a} S {s} C {c_reuse} jumps {}",
+            st.jumps
         );
     }
 }

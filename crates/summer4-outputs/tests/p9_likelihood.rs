@@ -10,8 +10,8 @@
 //!   asserted; accuracy and the FD check still bind;
 //! * Rust alone: 4-point Richardson finite differences of `log_likelihood` at rtol 1e-12 /
 //!   atol 1e-14, `h = 1e-4 max(1, |theta_i|)`, all 20 components at `truth` and `near`;
-//! * `timing_p9` (ignored): ms per log-likelihood and per gradient, default against
-//!   `TapeOptions::reference()` interleaved (card A5).
+//! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_a`
+//!   and `default` interleaved (card B5, `docs/specs/perf-phase-b.md` section 8.2).
 //!
 //! Run with `-- --nocapture` for the tables.
 
@@ -293,8 +293,20 @@ fn p9_smooth_gradient_matches_finite_differences() {
     fd_check("P9_smooth");
 }
 
-/// Wall-clock A/B of `log_likelihood` and `log_likelihood_and_grad`: default vs
-/// `TapeOptions::reference()`, interleaved (card A5). Meaningful in release:
+/// Phase A only: Phase A switches on, Phase B switches off.
+fn phase_a_compile() -> CompileOptions {
+    let mut tape = TapeOptions::default();
+    tape.fold_constants = false;
+    tape.solver_reuse_stages = false;
+    tape.solver_vector_loops = false;
+    CompileOptions {
+        tape,
+        ..Default::default()
+    }
+}
+
+/// Wall-clock three-arm timing of `log_likelihood` and `log_likelihood_and_grad`: `reference`,
+/// `phase_a`, `default` interleaved (card B5). Meaningful in release:
 /// `--release -- --ignored --nocapture timing_p9`.
 #[test]
 #[ignore]
@@ -303,38 +315,66 @@ fn timing_p9() {
         tape: TapeOptions::reference(),
         ..Default::default()
     };
-    let fast = CompileOptions::default();
+    let phase_a = phase_a_compile();
+    let def = CompileOptions::default();
     const N: usize = 15;
 
     // P7 through Problem (poisson targets, contact_rate free).
-    if let (Some(c_r), Some(c_f)) = (common::load_p7_with(&refr), common::load_p7_with(&fast)) {
-        let targets = c_f.poisson_targets();
-        let p_r = c_r.problem(&targets, c_r.spec.clone());
-        let p_f = c_f.problem(&targets, c_f.spec.clone());
+    if let (Some(c_r), Some(c_a), Some(c_d)) = (
+        common::load_p7_with(&refr),
+        common::load_p7_with(&phase_a),
+        common::load_p7_with(&def),
+    ) {
+        let targets = c_d.poisson_targets();
+        let problems = [
+            c_r.problem(&targets, c_r.spec.clone()),
+            c_a.problem(&targets, c_a.spec.clone()),
+            c_d.problem(&targets, c_d.spec.clone()),
+        ];
         let theta = vec![0.5];
-        let (f_r, f_f, g_r, g_f) = time_ab(&p_r, &p_f, &theta, N);
+        let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
-            "TIMING P7: ref log_likelihood {f_r:.3} ms; fast {f_f:.3} ms; speedup {:.3}; \
-             ref grad {g_r:.3} ms; fast {g_f:.3} ms; speedup {:.3}",
-            f_r / f_f,
-            g_r / g_f
+            "TIMING P7: reference_ll {:.3} ms; phase_a_ll {:.3} ms; default_ll {:.3} ms; \
+             phase_a/default {:.3}; reference_grad {:.3} ms; phase_a_grad {:.3} ms; \
+             default_grad {:.3} ms; phase_a/default {:.3}",
+            f_med[0],
+            f_med[1],
+            f_med[2],
+            f_med[1] / f_med[2],
+            g_med[0],
+            g_med[1],
+            g_med[2],
+            g_med[1] / g_med[2]
         );
     }
 
     for case in ["P9_linear", "P9_smooth"] {
-        let (Some(c_r), Some(mut c_f)) = (p9::load_with(case, &refr), p9::load_with(case, &fast))
-        else {
+        let (Some(c_r), Some(c_a), Some(mut c_d)) = (
+            p9::load_with(case, &refr),
+            p9::load_with(case, &phase_a),
+            p9::load_with(case, &def),
+        ) else {
             continue;
         };
-        let p_r = c_r.problem(c_r.spec.clone());
-        let p_f = c_f.problem(c_f.spec.clone());
-        let theta = c_f.row("L5.theta", 0);
-        let (f_r, f_f, g_r, g_f) = time_ab(&p_r, &p_f, &theta, N);
+        let problems = [
+            c_r.problem(c_r.spec.clone()),
+            c_a.problem(c_a.spec.clone()),
+            c_d.problem(c_d.spec.clone()),
+        ];
+        let theta = c_d.row("L5.theta", 0);
+        let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
-            "TIMING {case}: ref log_likelihood {f_r:.3} ms; fast {f_f:.3} ms; speedup {:.3}; \
-             ref grad {g_r:.3} ms; fast {g_f:.3} ms; speedup {:.3}",
-            f_r / f_f,
-            g_r / g_f
+            "TIMING {case}: reference_ll {:.3} ms; phase_a_ll {:.3} ms; default_ll {:.3} ms; \
+             phase_a/default {:.3}; reference_grad {:.3} ms; phase_a_grad {:.3} ms; \
+             default_grad {:.3} ms; phase_a/default {:.3}",
+            f_med[0],
+            f_med[1],
+            f_med[2],
+            f_med[1] / f_med[2],
+            g_med[0],
+            g_med[1],
+            g_med[2],
+            g_med[1] / g_med[2]
         );
         #[cfg(feature = "tape-profile")]
         {
@@ -342,7 +382,7 @@ fn timing_p9() {
             profile::reset();
             let reps = 20;
             for _ in 0..reps {
-                std::hint::black_box(p_f.log_likelihood_and_grad(&theta).unwrap());
+                std::hint::black_box(problems[2].log_likelihood_and_grad(&theta).unwrap());
             }
             let mut rows = profile::snapshot();
             rows.sort_by_key(|r| std::cmp::Reverse(r.fwd_ns + r.rev_ns));
@@ -364,40 +404,37 @@ fn timing_p9() {
     }
 }
 
-/// Interleaved A/B: warm up, then N pairs of (reference, fast) for value and for gradient.
-fn time_ab(
-    p_r: &summer4_outputs::Problem,
-    p_f: &summer4_outputs::Problem,
+/// Interleaved three-arm timing: warm up, then N rounds of (reference, phase_a, default).
+fn time_arms(
+    problems: &[summer4_outputs::Problem; 3],
     theta: &[f64],
     n: usize,
-) -> (f64, f64, f64, f64) {
+) -> ([f64; 3], [f64; 3]) {
     for _ in 0..3 {
-        std::hint::black_box(p_r.log_likelihood(theta).unwrap());
-        std::hint::black_box(p_f.log_likelihood(theta).unwrap());
+        for p in problems {
+            std::hint::black_box(p.log_likelihood(theta).unwrap());
+        }
     }
-    let mut f_r = Vec::with_capacity(n);
-    let mut f_f = Vec::with_capacity(n);
+    let mut f_samples: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..n {
-        let t0 = std::time::Instant::now();
-        std::hint::black_box(p_r.log_likelihood(theta).unwrap());
-        f_r.push(t0.elapsed().as_secs_f64() * 1e3);
-        let t0 = std::time::Instant::now();
-        std::hint::black_box(p_f.log_likelihood(theta).unwrap());
-        f_f.push(t0.elapsed().as_secs_f64() * 1e3);
+        for (i, p) in problems.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            std::hint::black_box(p.log_likelihood(theta).unwrap());
+            f_samples[i].push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
     for _ in 0..3 {
-        std::hint::black_box(p_r.log_likelihood_and_grad(theta).unwrap());
-        std::hint::black_box(p_f.log_likelihood_and_grad(theta).unwrap());
+        for p in problems {
+            std::hint::black_box(p.log_likelihood_and_grad(theta).unwrap());
+        }
     }
-    let mut g_r = Vec::with_capacity(n);
-    let mut g_f = Vec::with_capacity(n);
+    let mut g_samples: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for _ in 0..n {
-        let t0 = std::time::Instant::now();
-        std::hint::black_box(p_r.log_likelihood_and_grad(theta).unwrap());
-        g_r.push(t0.elapsed().as_secs_f64() * 1e3);
-        let t0 = std::time::Instant::now();
-        std::hint::black_box(p_f.log_likelihood_and_grad(theta).unwrap());
-        g_f.push(t0.elapsed().as_secs_f64() * 1e3);
+        for (i, p) in problems.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            std::hint::black_box(p.log_likelihood_and_grad(theta).unwrap());
+            g_samples[i].push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
     let med = |v: &mut [f64]| {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -408,5 +445,16 @@ fn time_ab(
             0.5 * (v[n / 2 - 1] + v[n / 2])
         }
     };
-    (med(&mut f_r), med(&mut f_f), med(&mut g_r), med(&mut g_f))
+    (
+        [
+            med(&mut f_samples[0]),
+            med(&mut f_samples[1]),
+            med(&mut f_samples[2]),
+        ],
+        [
+            med(&mut g_samples[0]),
+            med(&mut g_samples[1]),
+            med(&mut g_samples[2]),
+        ],
+    )
 }
