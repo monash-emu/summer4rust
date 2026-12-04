@@ -130,6 +130,11 @@ pub fn ladder_cases() -> Vec<LadderCase> {
             plan: p9_plan(BetaShape::Linear),
         },
         LadderCase {
+            case: "P9_linear_jumps",
+            model: p9(BetaShape::Linear, 16),
+            plan: p9_plan(BetaShape::Linear),
+        },
+        LadderCase {
             case: "P9_smooth",
             model: p9(BetaShape::Smooth, 16),
             plan: p9_plan(BetaShape::Smooth),

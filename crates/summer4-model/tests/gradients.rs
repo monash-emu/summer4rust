@@ -34,6 +34,7 @@ use summer4_model::{
 };
 use summer4_parity::equivalence::Envelope;
 use summer4_parity::npz::*;
+use summer4_parity::outputs::run_jumps;
 use summer4_parity::plans::{comp, ladder_cases};
 use summer4_solve::Status;
 use summer4_taxonomy::PropertyMap;
@@ -123,7 +124,7 @@ fn setups(case: &str, npz: &mut Npz, meta: &serde_json::Value) -> Vec<Setup> {
             dt: sv["dt"].as_f64().unwrap(),
             solver,
             max_steps: None,
-            jumps: Jumps::Off,
+            jumps: run_jumps(run),
         };
         let keys: Vec<String> = run["outputs"]
             .as_array()
@@ -477,6 +478,12 @@ fn grad_p7() {
 #[test]
 fn grad_p9_linear() {
     gradient_case("P9_linear");
+}
+
+#[test]
+fn grad_p9_linear_jumps() {
+    // Jump times make the kinks exact, so there is no kink exemption (spec jump-times 6.4).
+    gradient_case("P9_linear_jumps");
 }
 
 #[test]

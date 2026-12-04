@@ -20,14 +20,16 @@ fn draws(key: &str, npz: &mut NpzReader<File>) -> Vec<f64> {
     a.iter().copied().collect()
 }
 
-fn check(case: &str) {
+/// `case` is the Rust case; `post_case` names the summer4 posterior files (`P9_linear_jumps`
+/// is judged against summer4's jumps-off `P9_linear` posterior: inference must not change).
+fn check(case: &str, post_case: &str) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/refs/posterior");
-    let Ok(f) = File::open(dir.join(format!("{case}_draws.npz"))) else {
-        eprintln!("skipping: parity/refs/posterior/{case}_draws.npz is absent");
+    let Ok(f) = File::open(dir.join(format!("{post_case}_draws.npz"))) else {
+        eprintln!("skipping: parity/refs/posterior/{post_case}_draws.npz is absent");
         return;
     };
-    let Ok(json) = std::fs::read_to_string(dir.join(format!("{case}.json"))) else {
-        eprintln!("skipping: parity/refs/posterior/{case}.json is absent");
+    let Ok(json) = std::fs::read_to_string(dir.join(format!("{post_case}.json"))) else {
+        eprintln!("skipping: parity/refs/posterior/{post_case}.json is absent");
         return;
     };
     let Some(c) = p9::load(case) else { return };
@@ -83,10 +85,17 @@ fn check(case: &str) {
 
 #[test]
 fn p9_linear_inference_is_unchanged() {
-    check("P9_linear");
+    check("P9_linear", "P9_linear");
 }
 
 #[test]
 fn p9_smooth_inference_is_unchanged() {
-    check("P9_smooth");
+    check("P9_smooth", "P9_smooth");
+}
+
+/// Rust with jump times (the default, `Auto`) against summer4's `P9_linear` posterior draws:
+/// `delta = logp_rust(jumps) - logp_jax`.
+#[test]
+fn p9_linear_jumps_inference_is_unchanged() {
+    check("P9_linear_jumps", "P9_linear");
 }
