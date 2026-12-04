@@ -10,13 +10,16 @@
 //!   asserted; accuracy and the FD check still bind;
 //! * Rust alone: 4-point Richardson finite differences of `log_likelihood` at rtol 1e-12 /
 //!   atol 1e-14, `h = 1e-4 max(1, |theta_i|)`, all 20 components at `truth` and `near`;
-//! * `timing_p9` (ignored): ms per log-likelihood and per gradient.
+//! * `timing_p9` (ignored): ms per log-likelihood and per gradient, default against
+//!   `TapeOptions::reference()` interleaved (card A5).
 //!
 //! Run with `-- --nocapture` for the tables.
 
+mod common;
 #[path = "common/p9.rs"]
 mod p9;
 
+use summer4_model::{CompileOptions, TapeOptions};
 use summer4_outputs::likelihood::LogLikStatus;
 
 const FD_RTOL: f64 = 1e-6;
@@ -214,36 +217,48 @@ fn p9_smooth_gradient_matches_finite_differences() {
     fd_check("P9_smooth");
 }
 
-/// Wall-clock of `log_likelihood` and `log_likelihood_and_grad` on both variants (meaningful in
-/// release: `--release -- --ignored --nocapture timing_p9`).
+/// Wall-clock A/B of `log_likelihood` and `log_likelihood_and_grad`: default vs
+/// `TapeOptions::reference()`, interleaved (card A5). Meaningful in release:
+/// `--release -- --ignored --nocapture timing_p9`.
 #[test]
 #[ignore]
 fn timing_p9() {
+    let refr = CompileOptions {
+        tape: TapeOptions::reference(),
+        ..Default::default()
+    };
+    let fast = CompileOptions::default();
+    const N: usize = 15;
+
+    // P7 through Problem (poisson targets, contact_rate free).
+    if let (Some(c_r), Some(c_f)) = (common::load_p7_with(&refr), common::load_p7_with(&fast)) {
+        let targets = c_f.poisson_targets();
+        let p_r = c_r.problem(&targets, c_r.spec.clone());
+        let p_f = c_f.problem(&targets, c_f.spec.clone());
+        let theta = vec![0.5];
+        let (f_r, f_f, g_r, g_f) = time_ab(&p_r, &p_f, &theta, N);
+        println!(
+            "TIMING P7: ref log_likelihood {f_r:.3} ms; fast {f_f:.3} ms; speedup {:.3}; \
+             ref grad {g_r:.3} ms; fast {g_f:.3} ms; speedup {:.3}",
+            f_r / f_f,
+            g_r / g_f
+        );
+    }
+
     for case in ["P9_linear", "P9_smooth"] {
-        let Some(mut c) = p9::load(case) else {
+        let (Some(c_r), Some(mut c_f)) = (p9::load_with(case, &refr), p9::load_with(case, &fast))
+        else {
             continue;
         };
-        let p = c.problem(c.spec.clone());
-        let theta = c.row("L5.theta", 0);
-        let n = 20;
-        let time = |f: &dyn Fn()| {
-            for _ in 0..3 {
-                f();
-            }
-            let t0 = std::time::Instant::now();
-            for _ in 0..n {
-                f();
-            }
-            t0.elapsed().as_secs_f64() * 1e3 / n as f64
-        };
-        let f_ms = time(&|| {
-            std::hint::black_box(p.log_likelihood(&theta).unwrap());
-        });
-        let g_ms = time(&|| {
-            std::hint::black_box(p.log_likelihood_and_grad(&theta).unwrap());
-        });
+        let p_r = c_r.problem(c_r.spec.clone());
+        let p_f = c_f.problem(c_f.spec.clone());
+        let theta = c_f.row("L5.theta", 0);
+        let (f_r, f_f, g_r, g_f) = time_ab(&p_r, &p_f, &theta, N);
         println!(
-            "TIMING {case}: log_likelihood {f_ms:.3} ms; log_likelihood_and_grad {g_ms:.3} ms"
+            "TIMING {case}: ref log_likelihood {f_r:.3} ms; fast {f_f:.3} ms; speedup {:.3}; \
+             ref grad {g_r:.3} ms; fast {g_f:.3} ms; speedup {:.3}",
+            f_r / f_f,
+            g_r / g_f
         );
         #[cfg(feature = "tape-profile")]
         {
@@ -251,7 +266,7 @@ fn timing_p9() {
             profile::reset();
             let reps = 20;
             for _ in 0..reps {
-                std::hint::black_box(p.log_likelihood_and_grad(&theta).unwrap());
+                std::hint::black_box(p_f.log_likelihood_and_grad(&theta).unwrap());
             }
             let mut rows = profile::snapshot();
             rows.sort_by_key(|r| std::cmp::Reverse(r.fwd_ns + r.rev_ns));
@@ -271,4 +286,51 @@ fn timing_p9() {
             }
         }
     }
+}
+
+/// Interleaved A/B: warm up, then N pairs of (reference, fast) for value and for gradient.
+fn time_ab(
+    p_r: &summer4_outputs::Problem,
+    p_f: &summer4_outputs::Problem,
+    theta: &[f64],
+    n: usize,
+) -> (f64, f64, f64, f64) {
+    for _ in 0..3 {
+        std::hint::black_box(p_r.log_likelihood(theta).unwrap());
+        std::hint::black_box(p_f.log_likelihood(theta).unwrap());
+    }
+    let mut f_r = Vec::with_capacity(n);
+    let mut f_f = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(p_r.log_likelihood(theta).unwrap());
+        f_r.push(t0.elapsed().as_secs_f64() * 1e3);
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(p_f.log_likelihood(theta).unwrap());
+        f_f.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    for _ in 0..3 {
+        std::hint::black_box(p_r.log_likelihood_and_grad(theta).unwrap());
+        std::hint::black_box(p_f.log_likelihood_and_grad(theta).unwrap());
+    }
+    let mut g_r = Vec::with_capacity(n);
+    let mut g_f = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(p_r.log_likelihood_and_grad(theta).unwrap());
+        g_r.push(t0.elapsed().as_secs_f64() * 1e3);
+        let t0 = std::time::Instant::now();
+        std::hint::black_box(p_f.log_likelihood_and_grad(theta).unwrap());
+        g_f.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let med = |v: &mut [f64]| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            0.5 * (v[n / 2 - 1] + v[n / 2])
+        }
+    };
+    (med(&mut f_r), med(&mut f_f), med(&mut g_r), med(&mut g_f))
 }

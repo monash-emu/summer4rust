@@ -7,7 +7,8 @@ median/min/max over repeats (after warm-up calls) of
                summer4 ``jax.jit(value_and_grad)``
   vmap of 4    ``jax.jit(jax.vmap(value_and_grad))``, bridge and summer4 (as vectorized NUTS calls)
 Fits the log-log slope of ms per gradient against state count (P7 and P9-linear points), writes
-``results-p9.json`` (no machine name) and an SVG plot. Run with
+``results-p9.json`` (no machine name) and an SVG plot. ``--out PATH`` writes the JSON somewhere
+other than the committed results file (card A5; default unchanged). Run with
 ``LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p9`` after ``develop``; ``... bench-p9 --smoke`` (or
 ``P9_BENCH_SMOKE=1`` where the environment reaches the process) is a quick non-bench check that writes ``results-p9-smoke.json``.
 """
