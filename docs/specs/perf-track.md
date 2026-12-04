@@ -1,0 +1,222 @@
+# Plan: the performance track (tape vectorisation, hoisting, XLA-style rewrites)
+
+Status: plan, 2026-12-04. Phase A has a full implementation spec in
+[perf-phase-a.md](perf-phase-a.md). Phases B and C are card outlines; their full specs follow
+Phase A's measurements. Numerics are judged by decision
+[0005](../decisions/0005-equivalence-not-exact-parity.md); this track adds a stricter internal bar
+(section 4).
+
+## 1. Baseline, as measured
+
+Sources: [p9-tape-profile.md](../results/p9-tape-profile.md) (card P9P),
+[p9-age16.md](../results/p9-age16.md) section "Benchmarks" and
+`crates/summer4-py/bench/results-p9.json` (card B9). B9's strict run exited 76 (scanners busy), so
+absolute times are indicative and the ratios are the result.
+
+| Quantity (P9-linear unless noted) | summer4rust native | summer4 (JAX) |
+|---|---:|---:|
+| one gradient, 64 states (n_age 16), median ms | 3.101 | 2.018 |
+| one gradient, P9-smooth 64 states | 2.657 | 1.713 |
+| one gradient, 16 / 32 states | 0.826 / 1.576 | 0.833 / 1.186 |
+| vmap-4 gradient, 64 states (bridge vs summer4) | 3.450 | 7.277 |
+| log-log slope of gradient time, 16 to 64 states | 0.96 | 0.64 |
+| P7 gradient (3 states) | 0.050 | 0.066 |
+
+What the code says about where the time goes (read from `lower.rs`, `lower_epi.rs`,
+`tape/forward.rs`, `tape/reverse.rs`, `prepared.rs`, `summer4-solve/src/adjoint.rs`):
+
+- **The P9 step tape is 27 instructions per right-hand-side (RHS) evaluation**, and the count does
+  not depend on `n_age`: `Interp` (or `HermiteInterp`), `Unary(exp)`, `Binary(Mul)` (beta), two
+  `SegmentSum` (I, N), `Binary(Div)`, `MatVec` (16x16), `Binary(Mul)` (times beta), `Gather`,
+  two `Binary(Mul)` + two `MaskSelect` (the susceptibility adjustments), `Binary(Mul)` (ageing
+  rate times scale), four `FlowMass`, `Zero`, eight `ScatterAdd`. This matches the profile's
+  per-RHS call ratios exactly (5 `Mul`, 1 `Div`, 8 `ScatterAdd`, 4 `FlowMass`, 2 `SegmentSum`,
+  2 `MaskSelect`, 1 each of the rest).
+- **Only 3 of the 27 are scalar** (`Interp`, `exp`, the beta `Mul`). The others run over 16 to
+  108 elements. The P9P write-up called the instructions "almost all one-element scalar ops"; the
+  accurate statement is that each instruction's *inner loop* is element-at-a-time scalar code:
+  every element goes through `ws[slot.at(i)]` with a bounds check, a per-element broadcast branch
+  (`Slot::bi`), and index-array indirection for gathers and scatters. None of it vectorises.
+- **Per-element work dominates at 64 states.** The instruction count is constant across n_age 4,
+  8, 16, yet the native gradient grows 3.8x from 16 to 64 states (slope 0.96). If dispatch
+  dominated, the slope would be near 0. The profile's "per-instruction overhead dominates" was
+  inflated by its own timers (about 25 ns per call, on calls that each do 16 to 108 elements of
+  work).
+- **Sweep counts per gradient** (truth point, 121 accepted steps): the profile's 1058 reverse
+  sweeps are exactly 7 x 121 adjoint stages (847) plus 211 save VJPs. Its 3025 forward sweeps are
+  about 907 forward-solve stages, 847 stage recomputes in the adjoint (`adjoint.rs` recomputes
+  all 7 stages of each step), 847 recomputes inside `rhs_vjp` (`prepared.rs` re-runs the step
+  tape before each reverse sweep), and 422 save-tape evaluations. The table's call counts sum to
+  about 110 000 instruction executions per gradient (81 700 forward, 28 600 reverse); the
+  write-up's "about 50 000" undercounts.
+- **Tape share.** After subtracting the timer cost, instruction time is roughly 60 to 80% of the
+  gradient (inferred, not measured cleanly). The rest is the solver's stage combinations, error
+  norm and dense output, the post tape, and per-sweep adjoint zeroing (`ws.adj.fill(0.0)` over the
+  whole workspace, constants included). Card A0 measures the share properly.
+
+## 2. The phases
+
+| Phase | What | Expected effect on one P9 64-state gradient | Numerics |
+|---|---|---|---|
+| **A. SIMD and vectorisation** ([spec](perf-phase-a.md)) | slice kernels the compiler vectorises; contiguous-run forms of gathers, scatters and segment sums; one fused instruction per flow (mass and `dy` updates); `MatVec` as column sweeps over a transposed copy; activity-pruned reverse; adjoint zeroing of active slots only | tape time about halved; gradient 3.1 to about 1.8-2.2 ms; slope 0.96 to about 0.75-0.8 | exact (same operations in the same order) |
+| **B. Hoisting** (section 6) | adjoint stops recomputing stage forwards (847 of 3025 forward sweeps); run-stage flow chains and mixing normalisation move to the run tape; constant folding; adjustment factors hoisted; solver loops interchanged so they vectorise | a further 15-25%; about 1.5 ms | exact, except one gated rewrite |
+| **C. XLA ideas that fit a tape** (section 7) | superinstructions for elementwise chains; multi-output fused reductions; slot reuse and assign-not-accumulate adjoints; compartment layout permutation; reassociated reductions | a further 10-20% at P9 size; more on large models | exact by default; order-changing rewrites opt-in |
+
+Each phase ends with the same measurement (section 3), and its results go to
+`docs/results/perf-phase-<x>.md` with the before/after tables.
+
+Why this order works: Phase A cuts the per-element cost, which section 1 shows is what grows with
+the model. Phase B removes whole sweeps, which helps every model size equally. Phase C trims
+dispatch and memory traffic, which matters once A and B have made each instruction cheap.
+
+### Choice of SIMD mechanism (Phase A)
+
+**Auto-vectorised loops over plain slices, with no new dependency.** From the code:
+
+1. The work is short elementwise maps (16 to 108 `f64`: `Mul`, `Div`, select, the flow product),
+   index operations, and order-sensitive reductions. LLVM vectorises a `zip` loop over
+   `&[f64]`/`&mut [f64]` on both supported targets (osx-arm64 NEON and linux-64 SSE2, the
+   baselines in `pixi.toml`'s platforms) once bounds checks and broadcast branches leave the loop.
+   Today's loops index one shared `ws` slice, so they can't vectorise.
+2. The index operations matter more than lane width. P9's compartments are state-major (`stratify`
+   appends strata in order), so every flow's source and destination lists, and both FoI segment-id
+   arrays, are unions of 1 to 4 contiguous runs. Turned into runs, a gather or scatter is a slice
+   copy or add. No SIMD crate helps a true gather: NEON has no gather instruction and AVX2 gathers
+   are slow.
+3. Reductions must keep their order (section 4), so they are vectorised across outputs (segment
+   sums by runs, `MatVec` as column sweeps), never by splitting accumulators. Explicit SIMD types
+   don't help here.
+4. The kernels stay generic over `Scalar`, so the same code runs for `f64` and `Dual64`, and the
+   existing dual-number tests cover the new kernels. `wide` or `pulp` would need a separate `f64`
+   path. `pulp` would add runtime dispatch to AVX2 or AVX-512 on x86-64, but at 16 to 108 lanes
+   the remainder and dispatch costs are comparable to the extra width. `std::simd` is nightly-only.
+5. Rust never contracts `a * b + c` into an FMA and never reassociates floats, so a vectorised map
+   gives the same bits as the scalar loop.
+
+Revisit `pulp` only if linux-64 measurements after Phase A show AVX2 would pay (D-perf-3).
+
+## 3. Benchmark protocol
+
+Every phase measures the same things the same way. Benchmarks are built first under devq, then
+timed with `devq bench --strict` through `scripts/laptop.sh` (AGENTS.md). Runs are dev-sized; ETAs
+below.
+
+### 3.1 Instruments
+
+| Instrument | What it gives | Command |
+|---|---|---|
+| `crates/summer4-model/tests/perf_p9.rs` (new, card A0; ignored tests) | Rust-only: ms per gradient (run with tape plus VJP of unit save cotangents) for P9-linear n_age 4, 8, 16 and P9-smooth 16; ns per `rhs` and per `rhs_vjp`; sweep counts; tape-share estimate; slope over 16 to 64 states. From A5, default against `TapeOptions::reference()` in the same process | build: `scripts/laptop.sh test --release -p summer4-model --test perf_p9 --no-run`; bench: `LAPTOP_BENCH=1 scripts/laptop.sh test --release -p summer4-model --test perf_p9 -- --ignored --nocapture --test-threads=1` (about 2 min) |
+| `timing_p9` in `crates/summer4-outputs/tests/p9_likelihood.rs` | ms per log-likelihood and per gradient through `Problem` (the L5 path); from A5, default against reference | build: `scripts/laptop.sh test --release -p summer4-outputs --test p9_likelihood --no-run`; bench: `LAPTOP_BENCH=1 scripts/laptop.sh test --release -p summer4-outputs --test p9_likelihood timing_p9 -- --ignored --nocapture` (about 1 min) |
+| `tape-profile` feature | per-instruction-kind call counts and time. Shares only: the timers inflate small instructions. Not a bench | `scripts/laptop.sh test --release -p summer4-outputs --features tape-profile --test p9_likelihood timing_p9 -- --ignored --nocapture` (about 5 min with build) |
+| `bench-p9` (`crates/summer4-py/bench/bench_p9.py`) | the comparison with summer4/JAX: native, bridge and vmap-4, P7 and P9 at 16, 32 and 64 states; slope fit | build: `scripts/laptop.sh -e pyparity develop`; bench: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p9 --out crates/summer4-py/bench/results-p9-<phase>.json` (10-15 min; `--out` added by card A5) |
+
+### 3.2 Procedure
+
+1. Narrow correctness checks pass (the card's own).
+2. Build the bench binaries with the build commands above (devq build, 5-10 min).
+3. Warm: run each binary once without `LAPTOP_BENCH` (the same command minus the variable). This
+   takes macOS's first-run scan outside the timing and confirms the output parses.
+4. Bench with `LAPTOP_BENCH=1` (devq bench `--strict --opportunistic`). Exit 76, or the warning
+   "macOS scanners were busy", means the timings are suspect: rerun. Exit 75 means no quiet
+   window: retry later, never bypass the queue.
+5. Record median and min over the repeats (perf_p9: 3 warm-up and 30 timed calls per cell).
+   Results docs report medians; ratios come from the same bench run.
+6. At phase end only: run `bench-p9` for the comparison with JAX.
+
+The in-process A/B (default against `TapeOptions::reference()`, same binary, same bench window) is
+the primary per-card measure: it cancels machine drift, which B9 showed is large on the shared
+build machine.
+
+### 3.3 What each results doc reports
+
+- Gradient ms (median, min) for P7, P9-linear at 16, 32 and 64 states, P9-smooth at 64; native
+  and, at phase end, summer4 and bridge.
+- Speed-up against summer4 at 64 states (same run); slope over 16 to 64 states.
+- Per-RHS forward and reverse ns, sweep counts, estimated tape share (perf_p9).
+- The profile's shares, before and after.
+- The equivalence result (section 4): exact, or the named exceptions.
+
+## 4. Numerics policy for the track
+
+- **Default-on rewrites are exact.** Every rewrite that is on by default keeps each value's
+  operations and summation order, so results equal the reference interpreter's. "Equal" means
+  IEEE equality, with NaN equal to NaN: `a == b || (a.is_nan() && b.is_nan())`. That treats `+0`
+  and `-0` as equal. Phase A meets this everywhere: the tests assert it on every parity case at
+  L3 to L5, which also means identical step sequences and identical inference.
+- **Order-changing rewrites are opt-in.** A rewrite that changes a summation order (reassociated
+  reductions, compartment permutation) or a product order (overlapping adjustment factors) is
+  judged by 0005 (agreement within `10 (atol + rtol |y|)`, finite-difference gradients, the
+  inference checks `inference_p7.rs` and `inference_p9.rs`). It ships behind a `TapeOptions`
+  flag, default off, until the maintainers accept it with measured gains (D-perf-2).
+- Bitwise agreement with JAX is never a goal (0005).
+
+## 5. Success targets
+
+| Target | Phase A exit | Track end |
+|---|---|---|
+| Single gradient, P9-linear 64 states, against summer4 in the same `bench-p9` run | speed-up at least 1.0 (parity; about 2.0 ms or less) | at least 1.3 |
+| P9-smooth 64 states | at least 1.0 | at least 1.3 |
+| Native log-log slope, 16 to 64 states (P9-linear) | 0.80 or less | 0.70 or less (summer4: 0.64) |
+| P7 gradient (guardrail) | no slower than baseline + 5% | same |
+| vmap-4 bridge speed-up at 64 states (guardrail) | at least 1.8x | at least 2x |
+| Numerics | exact against the reference interpreter on every parity case | exact by default; opt-in rewrites within 0005 |
+
+If Phase A misses the first row, it still merges when exact and faster. Phase B1 alone (section 6)
+removes 28% of the forward sweeps and is expected to close the gap.
+
+## 6. Phase B outline: hoisting
+
+Card-level only; the full spec follows Phase A's measurements.
+
+| Card | Scope (files) | What | Expected | Numerics |
+|---|---|---|---|---|
+| **B1 adjoint reuses the forward stages** | `summer4-solve/src/solve.rs` (record each accepted step's stage increments `k`, `7 x n` values, in `Tape`), `adjoint.rs` (use them; drop the 7 `rhs` recomputes per step) | Today the adjoint recomputes every stage forward, then `rhs_vjp` recomputes it again. With stored `k`, each accepted step costs 7 forward and 7 reverse sweeps instead of 14 and 7 | 847 of 3025 forward sweeps gone at P9 (28%); about 10-15% of the gradient. Memory: 121 x 7 x 64 values (434 KB) at P9 | exact (the forward solve's stages are the same arithmetic as the recompute) |
+| **B2 stage-aware flow lowering, constant folding** | `lower.rs`, `lower_epi.rs` | (i) Fold `Unary` and `Binary` on literal operands at lowering (P9: the ageing `rate x scale` `Mul`). (ii) Emit a flow's rate chain (align gather, scale `Mul`, adjustment ops, `PairGather`, `DynSplit`) on the run tape when all its operands are run-stage or constant, and hoist only the final per-edge rate. (iii) Move `RowNormalize` of a run-stage mixing matrix to the run tape; Phase A's `MatVecT` then applies to it | 1-3 instructions per RHS at P9; more on models with parameter rates or parameter mixing | exact (same operations, other tape) |
+| **B3 hoisted adjustment factors** | `lower.rs` (`apply_adjustments`) | Consecutive `Multiply` adjustments with run-stage values become one hoisted per-edge factor and one step-tape `Mul`. Exact when each edge gets at most one non-unit factor (P9: the young and old masks are disjoint), so that case is on by default. The overlapping case changes the product order and is behind a flag (D-perf-2) | P9: 4 instructions become 1 | exact when disjoint; else 0005, opt-in |
+| **B4 solver loops vectorise** | `summer4-solve/src/solve.rs`, `adjoint.rs` | Interchange the stage-combination loops (`for m { for j }` to `for j { for m }` axpys) in the Tsit5 step, dense output and adjoint, keeping each component's summation order | 5-10% of the gradient (solver share) | exact |
+| **B5 per-step versus per-stage** | (analysis, maybe `interp.rs`) | Within a Tsit5 step every stage has its own `t`, so few RHS values are constant per step. The real per-step redundancy is B1's. Candidate: cache the knot segment of `Interp`/`HermiteInterp` between calls. Measure first; drop if under 2% | small | exact |
+
+B1 and B4 touch `summer4-solve`, which card S-J (jump times) also changes (`controller.rs`,
+breakpoints, run options): B1 and B4 start after S-J merges, or coordinate file by file.
+
+## 7. Phase C outline: what to borrow from XLA
+
+What fits an interpreted tape without JIT, and what does not.
+
+| Card | XLA idea | Tape form | Expected | Numerics |
+|---|---|---|---|---|
+| **C1 superinstructions** | operator fusion of elementwise chains | A chain of same-length elementwise instructions (`Binary`, `Unary`, `MaskSelect`, `MaskedScale`, `Where`) whose intermediates have one consumer becomes one `Fused { prog, inputs, out }`. The micro-program runs over chunks of 8 or 16 lanes in a stack buffer; the reverse recomputes intermediates per chunk (rematerialisation, as XLA does in backward passes). Intermediates leave the workspace | fewer dispatches; at P9 about 6 instructions fewer per RHS | exact (same ops per element) |
+| **C2 CSE and algebraic simplification** | CSE, algebraic simplifier | Instruction CSE exists (spec section 4.5). Add exact identities only: multiplying by a literal 1 (scalar or all-ones array), `MaskSelect` with an all-true or all-false mask, double negation. Never `x + 0` (it changes `-0`) | small | exact |
+| **C3 multi-output fused reductions** | multi-output fusion, fused reductions | Two `SegmentSum`s over the same operand (FoI `I` and `N`) in one pass; the weighted segment sum (`y * cw`, then `SegmentSum`) fused; `Sum` pairs fused | small at P9, larger with infectiousness weights | exact |
+| **C4 buffer assignment** | buffer assignment, in-place reuse | Liveness-based slot reuse for values no VJP reads (operands of `Add`, gathered copies, scatter values); "first adjoint write assigns" analysis so the reverse needs no zeroing | memory and cache; matters for large models (tb_scale), little at P9 | exact |
+| **C5 layout** | layout assignment (structure of arrays) | An internal compartment permutation that makes every flow's source and destination lists contiguous runs (states x strata in the best order for the flows), applied at the boundaries (`y0`, saves, outputs, reciprocity check). The public compartment order is unchanged. Only if Phase A's run statistics show fragmented index lists on target models | depends on model | changes the solver norm's summation order: 0005, opt-in |
+| **C6 reassociated reductions** | XLA reassociates reductions freely | Multi-accumulator sums and dot products for long reductions (k of 32 or more) | small at P9 | 0005, opt-in |
+
+Doesn't fit without JIT: code generation per model, register allocation across instructions,
+shape-specialised kernels beyond a small set of enum variants, autotuning. Lane-batching the 4
+`vmap` rows into SIMD lanes doesn't fit either: adaptive step sizes diverge per row, so the rows
+can't run in lockstep. Rows already run in parallel (B9: 2x faster than JAX).
+
+## 8. Decisions for the maintainers
+
+Provisional ids; numbers are taken on `main` when the decisions land.
+
+- **D-perf-1: a `TapeOptions` field on `CompileOptions`** (public Rust API; Python unchanged).
+  `TapeOptions` is `#[non_exhaustive]` with public boolean fields (`fast_kernels`, `fuse_flows`,
+  `matvec_transpose`, `elide_identity_gather`), `Default` (all on) and `TapeOptions::reference()`
+  (all off: today's lowering and interpreter). It exists for the equivalence tests, for A/B
+  timing, and as a fallback. The same change:
+  - adds instruction variants (`FlowAccum`, `MatVecT`, `Transpose`) to the public
+    `summer4_model::tape::Instr`, and fields to `Tape` and `Pools`;
+  - adds the methods `Tape::forward_reference`, `Tape::reverse_reference`, `Tape::prefix`,
+    `Tape::slot_active` and `Tape::zero_active_adj`.
+
+  *Recommendation:* adopt, and mark `Instr` `#[non_exhaustive]` at the same time, so later phases
+  can add instructions without breaking downstream matches.
+- **D-perf-2: order-changing rewrites stay opt-in.** The default tape stays exactly equal to the
+  reference interpreter. Rewrites that change a summation or product order (B3's overlapping case,
+  C5, C6) ship behind `TapeOptions` flags, default off, and are switched on only after the
+  maintainers accept them under 0005 with measured gains. *Recommendation:* adopt.
+- **D-perf-3: SIMD baseline.** Rely on the compiler's baseline targets (NEON on aarch64, SSE2 on
+  x86-64) with no runtime dispatch and no SIMD crate. Revisit `pulp` (or `multiversion`) if
+  linux-64 measurements after Phase A show AVX2 would pay. *Recommendation:* adopt for Phase A.
