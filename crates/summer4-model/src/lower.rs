@@ -387,6 +387,33 @@ impl Em {
         out
     }
 
+    /// `FlowAccum` (never interned: each flow updates `dy` once).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flow_accum(
+        &mut self,
+        rate: Slot,
+        gather: Option<IdxId>,
+        y: Slot,
+        weight: Option<Slot>,
+        minus: Option<IdxId>,
+        plus: Option<IdxId>,
+        dy: Slot,
+        n: usize,
+    ) -> Slot {
+        let mass = self.tb.alloc(n);
+        self.tb.push(Instr::FlowAccum {
+            rate,
+            gather,
+            y,
+            weight,
+            minus,
+            plus,
+            dy,
+            mass,
+        });
+        mass
+    }
+
     /// `dy[idx] (+|-)= vals` (not interned).
     pub(crate) fn scatter_add(&mut self, dy: Slot, vals: Slot, idx: IdxId, neg: bool) {
         self.tb.push(Instr::ScatterAdd { dy, vals, idx, neg });
@@ -586,6 +613,11 @@ impl<'a> Walked<'a> {
             save,
         }
     }
+}
+
+/// Whether `ids` is `0..n` (a gather by it is a copy).
+fn is_identity(ids: &[u32], n: usize) -> bool {
+    ids.len() == n && ids.iter().enumerate().all(|(i, &g)| g as usize == i)
 }
 
 fn gather_of(fe: &FlowEdges) -> &[u32] {
@@ -1037,6 +1069,9 @@ impl<'a> Lowerer<'a> {
                     ids.push(c as u32);
                 }
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(&ids, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(&ids);
                 Ok(self.step.gather(x, idx, ids.len()))
             }
@@ -1056,11 +1091,17 @@ impl<'a> Lowerer<'a> {
             Kind::Scalar => Ok(self.step_slot(v)),
             Kind::PerCompartment => {
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(gather, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(gather);
                 Ok(self.step.gather(x, idx, gather.len()))
             }
             Kind::Array(s) if s.len() == 1 && s[0] == n => {
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(gather, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(gather);
                 Ok(self.step.gather(x, idx, gather.len()))
             }
@@ -1174,6 +1215,9 @@ impl<'a> Lowerer<'a> {
 
     fn walk(mut self) -> Result<Walked<'a>> {
         let am = self.am;
+        let fuse = self.opts.fuse_flows;
+        // Fused flows: `dy` is zeroed first and each flow's `FlowAccum` updates it.
+        let fused_dy = fuse.then(|| self.step.zero(am.pmap.size()));
         // Per flow: rate, scale, adjustments, weight, mass.
         for fe in &am.flows {
             let e = fe.n_edges();
@@ -1184,6 +1228,41 @@ impl<'a> Lowerer<'a> {
                 rate = self.step.binary(BinaryOp::Mul, rate, sc);
             }
             rate = self.apply_adjustments(rate, fe)?;
+            if let Some(dy) = fused_dy {
+                let weight = match &fe.dynamic_split {
+                    Some(d) => {
+                        let static_w = self.step.tb.constant(&fe.weight);
+                        Some(self.dyn_weight(fe, d, static_w)?)
+                    }
+                    None if fe.weight.iter().all(|w| *w == 1.0) => None,
+                    None => Some(self.step.tb.constant(&fe.weight)),
+                };
+                let gather = if fe.kind == FlowKind::Entry || fe.absolute {
+                    None
+                } else {
+                    let rows = fe.src_idx.as_deref().expect("source rows");
+                    Some(self.step.idx_pool(rows))
+                };
+                let (src, dest) = (fe.src_idx.as_deref(), fe.dest_idx.as_deref());
+                let minus = match (fe.kind, src) {
+                    (FlowKind::Transition | FlowKind::Exit, Some(rows)) => {
+                        Some(self.step.idx_pool(rows))
+                    }
+                    _ => None,
+                };
+                let plus = match (fe.kind, dest) {
+                    (FlowKind::Transition | FlowKind::Entry, Some(rows)) => {
+                        Some(self.step.idx_pool(rows))
+                    }
+                    _ => None,
+                };
+                let y = self.y_slot;
+                let mass = self
+                    .step
+                    .flow_accum(rate, gather, y, weight, minus, plus, dy, e);
+                self.mass.push(mass);
+                continue;
+            }
             let static_w = self.step.tb.constant(&fe.weight);
             let weight = match &fe.dynamic_split {
                 Some(d) => self.dyn_weight(fe, d, static_w)?,
@@ -1205,8 +1284,11 @@ impl<'a> Lowerer<'a> {
         }
 
         // dy: zero, then every flow's scatter-adds in topological order.
-        let dy = self.step.zero(am.pmap.size());
+        let dy = fused_dy.unwrap_or_else(|| self.step.zero(am.pmap.size()));
         for (fe, &mass) in am.flows.iter().zip(&self.mass) {
+            if fuse {
+                break;
+            }
             let (src, dest) = (fe.src_idx.as_deref(), fe.dest_idx.as_deref());
             if let (FlowKind::Transition | FlowKind::Exit, Some(rows)) = (fe.kind, src) {
                 let idx = self.step.idx_pool(rows);
