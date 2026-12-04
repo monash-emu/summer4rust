@@ -21,7 +21,8 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyNotImplemented, PyTu
 use summer4_expr::post::Quantity;
 use summer4_expr::{BinaryOp, Expr, ExtraParams, Node, Op, ParamValues, Post, UnaryOp};
 use summer4_model::{
-    CompiledModel, End, PlanOptions, RunSpec, SavePlan, SaveSchedule, SavedModel, SolverChoice,
+    CompiledModel, End, Jumps, PlanOptions, RunSpec, SavePlan, SaveSchedule, SavedModel,
+    SolverChoice,
 };
 use summer4_outputs::axes::{AxisName, Labels, Strata};
 use summer4_outputs::repr::{dims_repr, shape_repr};
@@ -1889,6 +1890,24 @@ pub(crate) fn solver_of(
     }
 }
 
+/// Convert the `jumps=` argument: `None` or `"auto"` is `Jumps::Auto`, `"off"` is `Jumps::Off`.
+pub(crate) fn jumps_of(j: Option<&Bound<'_, PyAny>>) -> PyResult<Jumps> {
+    let Some(j) = j else { return Ok(Jumps::Auto) };
+    match j.extract::<String>() {
+        Ok(s) => match s.as_str() {
+            "auto" => Ok(Jumps::Auto),
+            "off" => Ok(Jumps::Off),
+            other => Err(PyValueError::new_err(format!(
+                "jumps must be 'auto' or 'off', got '{other}'."
+            ))),
+        },
+        Err(_) => Err(PyTypeError::new_err(format!(
+            "jumps must be 'auto' or 'off', got {}.",
+            type_name(j)
+        ))),
+    }
+}
+
 /// `CompiledModel.run`: plan the saves, solve with the GIL released and wrap the result.
 #[allow(clippy::too_many_arguments)]
 pub fn run_py(
@@ -1908,6 +1927,7 @@ pub fn run_py(
     max_steps: Option<usize>,
     throw: Option<bool>,
     outputs: Option<&Bound<'_, PyAny>>,
+    jumps: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyRunResult> {
     if epoch.is_some_and(|e| !e.is_none()) {
         return Err(PyNotImplementedError::new_err(
@@ -1958,6 +1978,7 @@ pub fn run_py(
         dt,
         solver: solver_of(solver, rtol, atol)?,
         max_steps,
+        jumps: jumps_of(jumps)?,
     };
     let values = param_values(params)?;
     let y0: Option<Vec<f64>> = match y0 {

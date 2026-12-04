@@ -9,6 +9,7 @@ Run through pixi on the build laptop:  ``pixi run -e parity parity-ref``.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -46,7 +47,32 @@ def _lotka(t, y, p):
     return jnp.stack([p["a"] * x - p["b"] * x * z, p["c"] * x * z - p["d"] * z])
 
 
-RHS = {"exp_decay": _exp_decay, "logistic": _logistic, "sir": _sir, "lotka": _lotka}
+# Forced linear system dy/dt = -k y + u(t), u piecewise linear (forced_linear) or right-continuous
+# piecewise constant (forced_step) through the knots 0, 2, ..., 20 (docs/specs/jump-times.md 6.1).
+FORCED_KNOTS = [2.0 * j for j in range(11)]
+FORCED_VALUES = [0.0, 1.0, 0.2, 1.5, 0.3, 1.2, 0.0, 0.8, 0.1, 1.0, 0.5]
+FORCED_STEP_VALUES = FORCED_VALUES + [0.5]
+FORCED_JUMPS = FORCED_KNOTS[1:-1]
+
+
+def _forced_linear(t, y, p):
+    u = jnp.interp(t, jnp.asarray(FORCED_KNOTS), jnp.asarray(FORCED_VALUES))
+    return -p["k"] * y + u
+
+
+def _forced_step(t, y, p):
+    idx = jnp.searchsorted(jnp.asarray(FORCED_KNOTS), t, side="right")
+    return -p["k"] * y + jnp.asarray(FORCED_STEP_VALUES)[idx]
+
+
+RHS = {
+    "exp_decay": _exp_decay,
+    "logistic": _logistic,
+    "sir": _sir,
+    "lotka": _lotka,
+    "forced_linear": _forced_linear,
+    "forced_step": _forced_step,
+}
 
 SYSTEMS = {
     "exp_decay": dict(params={"k": 0.7}, y0=[1.0], t0=0.0, t1=10.0),
@@ -57,6 +83,8 @@ SYSTEMS = {
     "lotka": dict(
         params={"a": 1.1, "b": 0.4, "c": 0.1, "d": 0.4}, y0=[10.0, 10.0], t0=0.0, t1=50.0
     ),
+    "forced_linear": dict(params={"k": 0.5}, y0=[0.0], t0=0.0, t1=20.0),
+    "forced_step": dict(params={"k": 0.5}, y0=[0.0], t0=0.0, t1=20.0),
 }
 
 # summer4 defaults: Tsit5 + PIDController(rtol=1e-6, atol=1e-9)
@@ -70,6 +98,16 @@ CASES = [
     dict(
         case="lotka_tsit5_tight", system="lotka", method="tsit5", rtol=1e-8, atol=1e-10, dt0=0.1
     ),
+    # Forced systems: the forcing has kinks (linear) or jumps (step) at the knots; the "jumps"
+    # cases pass them to the controller (PIDController(jump_ts=...), a ClipStepSizeController).
+    dict(case="forced_linear_tsit5", system="forced_linear", method="tsit5", rtol=1e-6,
+         atol=1e-9, dt0=0.1),
+    dict(case="forced_linear_tsit5_jumps", system="forced_linear", method="tsit5", rtol=1e-6,
+         atol=1e-9, dt0=0.1, jump_ts=FORCED_JUMPS),
+    dict(case="forced_step_tsit5", system="forced_step", method="tsit5", rtol=1e-6, atol=1e-9,
+         dt0=0.1),
+    dict(case="forced_step_tsit5_jumps", system="forced_step", method="tsit5", rtol=1e-6,
+         atol=1e-9, dt0=0.1, jump_ts=FORCED_JUMPS),
 ]
 
 N_SAVES = 101
@@ -90,7 +128,9 @@ def max_steps_for(cfg, t0, t1):
 def _solver_and_controller(cfg, tight=False):
     if cfg["method"] == "tsit5":
         rtol, atol = (1e-12, 1e-14) if tight else (cfg["rtol"], cfg["atol"])
-        return diffrax.Tsit5(), diffrax.PIDController(rtol=rtol, atol=atol)
+        jumps = cfg.get("jump_ts")
+        kw = {} if not jumps else {"jump_ts": jnp.asarray(jumps, dtype=jnp.float64)}
+        return diffrax.Tsit5(), diffrax.PIDController(rtol=rtol, atol=atol, **kw)
     return diffrax.Euler(), diffrax.ConstantStepSize()
 
 
@@ -165,12 +205,50 @@ def closed_form(kind, params, y0, ts):
     if kind == "logistic":
         r, k_cap = params["r"], params["K"]
         return (k_cap / (1.0 + (k_cap / y0[0] - 1.0) * np.exp(-r * ts)))[:, None]
+    if kind in ("forced_linear", "forced_step"):
+        return _forced_closed_form(kind, params["k"], y0[0], ts)
     return None
+
+
+def _forced_closed_form(kind, k, y0, ts):
+    """Exact solution of ``dy = -k y + u(t)``, chained over the segments ``[2j, 2j + 2)``.
+
+    On a segment with ``u = alpha + beta (t - a)``:
+    ``y(t) = (y(a) - c0) exp(-k (t - a)) + c0 + (beta / k) (t - a)``, ``c0 = (alpha - beta / k) / k``
+    (``beta = 0`` for the step forcing, whose value on ``[2j, 2j + 2)`` is ``W[j + 1]``: the
+    number of knots ``<= t`` is ``j + 1``).
+    """
+    knots, n_seg = FORCED_KNOTS, len(FORCED_KNOTS) - 1
+
+    def advance(y_a, j, dt):
+        if kind == "forced_linear":
+            alpha = FORCED_VALUES[j]
+            beta = (FORCED_VALUES[j + 1] - FORCED_VALUES[j]) / (knots[j + 1] - knots[j])
+        else:
+            alpha, beta = FORCED_STEP_VALUES[j + 1], 0.0  # searchsorted(side=right) counts knot j
+        c0 = (alpha - beta / k) / k
+        return (y_a - c0) * math.exp(-k * dt) + c0 + (beta / k) * dt
+
+    starts = [y0]
+    for j in range(n_seg):
+        starts.append(advance(starts[j], j, knots[j + 1] - knots[j]))
+    out = []
+    for t in np.asarray(ts, dtype=np.float64):
+        j = min(int(math.floor(t / 2.0)), n_seg - 1)
+        out.append(advance(starts[j], j, float(t) - knots[j]))
+    return np.asarray(out, dtype=np.float64)[:, None]
 
 
 def diffrax_truth(cfg, y0, params, ts):
     """Dopri8 + PID(1e-12, 1e-14) stepping exactly onto the case's save times (x64)."""
     rhs, sysd = _system(cfg)
+    jumps = np.asarray(cfg.get("jump_ts") or [], dtype=np.float64)
+    step_ts = ts[1:-1]
+    ctrl_kw = {}
+    if len(jumps):
+        # Jump times are passed as jump_ts; only the remaining save times need step_ts.
+        step_ts = step_ts[~np.isin(step_ts, jumps)]
+        ctrl_kw["jump_ts"] = jnp.asarray(jumps)
     sol = diffrax.diffeqsolve(
         diffrax.ODETerm(rhs),
         diffrax.Dopri8(),
@@ -183,7 +261,7 @@ def diffrax_truth(cfg, y0, params, ts):
         # diffrax's Dopri8 saves between steps with a cubic Hermite interpolant (~1e-10 error), so
         # the controller is made to step exactly onto every save time instead.
         stepsize_controller=diffrax.PIDController(
-            rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(ts[1:-1])
+            rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(step_ts), **ctrl_kw
         ),
         max_steps=TRUTH_MAX_STEPS,
         throw=True,
@@ -260,7 +338,7 @@ def generate_case(cfg):
         raise RuntimeError(f"{cfg['case']}: loss mismatch")
 
     is_pid = cfg["method"] == "tsit5"
-    return {
+    ref = {
         "case": cfg["case"],
         "system": {"kind": cfg["system"], "params": dict(sysd["params"])},
         "y0": list(sysd["y0"]),
@@ -283,11 +361,24 @@ def generate_case(cfg):
         "grad_params": {k: float(v) for k, v in g_p.items()},
         "truth": make_truth(cfg, y0, params, ts, ys),
     }
+    if cfg.get("jump_ts"):
+        # Absent = none. accepted_ts keeps SaveAt(steps=True)'s values, which hold
+        # nextafter(J) after a jump.
+        ref["jump_ts"] = [float(j) for j in cfg["jump_ts"]]
+    return ref
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Write the diffrax solver references")
+    ap.add_argument("--case", action="append", default=[], help="case name (repeatable); default all")
+    args = ap.parse_args()
+    unknown = set(args.case) - {c["case"] for c in CASES}
+    if unknown:
+        ap.error(f"unknown case(s): {sorted(unknown)}")
     REFS_DIR.mkdir(parents=True, exist_ok=True)
     for cfg in CASES:
+        if args.case and cfg["case"] not in args.case:
+            continue
         ref = generate_case(cfg)
         path = REFS_DIR / f"{cfg['case']}.json"
         with open(path, "w", encoding="utf-8") as fh:

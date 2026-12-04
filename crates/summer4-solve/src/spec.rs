@@ -95,6 +95,11 @@ pub struct SolveSpec {
     pub control: StepControl,
     /// Maximum number of loop iterations (accepted plus rejected attempts).
     pub max_steps: usize,
+    /// Times at which the vector field is not smooth (diffrax `PIDController(..., jump_ts=...)`, i.e.
+    /// `ClipStepSizeController`). A step never crosses one: it ends at `prev_float(J)` and the next
+    /// starts at `next_float(J)` with a fresh first stage. Finite and non-decreasing; values outside
+    /// `(t0, t1)` have no effect. Only with [`StepControl::Pid`]. Empty: none (the default).
+    pub jump_ts: Vec<f64>,
 }
 
 impl SolveSpec {
@@ -109,6 +114,7 @@ impl SolveSpec {
             method: Method::Tsit5,
             control: StepControl::Pid(PidController::default()),
             max_steps: Self::default_max_steps(t0, t1, dt0),
+            jump_ts: Vec::new(),
         }
     }
 
@@ -145,6 +151,8 @@ pub struct Stats {
     pub rejected: usize,
     /// Calls to [`crate::OdeSystem::rhs`].
     pub rhs_evals: usize,
+    /// Accepted steps that ended at `prev_float` of a jump time (the next step restarted after it).
+    pub jumps: usize,
 }
 
 /// Result of a solve.

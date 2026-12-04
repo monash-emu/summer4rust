@@ -21,6 +21,9 @@ import p9_model  # noqa: E402
 
 POINTS = ("truth", "near", "prior_median")
 VARIANTS = ("linear", "smooth")
+#: Variants with their jumps setting (the parity rule): the last is the linear model against the
+#: reference summer4 ran with jump times.
+JUMP_VARIANTS = (("linear", "off"), ("smooth", "auto"), ("linear_jumps", "auto"))
 GROUP_NAMES = p9_model.GROUP_NAMES
 SITES = tuple(p9_model.site_names())
 #: Sites whose truth is checked against the posterior (the scalar, well-identified ones).
@@ -33,8 +36,16 @@ def observations(arrays) -> dict[str, np.ndarray]:
 
 
 def build(s4, arrays, variant: str, *, n_age: int = 16, likelihood=None, smooth_mod=None, **run_kwargs):
-    """The P9 ``BayesianModel`` of package ``s4`` (``likelihood=`` only for summer4rust)."""
-    cm = p9_model.build_model(s4, variant, n_age, smooth_mod).compile()
+    """The P9 ``BayesianModel`` of package ``s4`` (``likelihood=`` only for summer4rust).
+
+    ``variant`` is ``"linear"``, ``"smooth"`` or ``"linear_jumps"`` (the linear model against the
+    reference summer4 ran with jump times). For summer4rust ``jumps=`` follows the parity rule
+    (``docs/specs/jump-times.md`` 4.4): ``"off"`` for a reference summer4 ran without jump times
+    (``linear``), ``"auto"`` for the others; pass ``jumps=`` to override.
+    """
+    if s4.__name__ == "summer4rust":
+        run_kwargs.setdefault("jumps", "off" if variant == "linear" else "auto")
+    cm = p9_model.build_model(s4, variant.removesuffix("_jumps"), n_age, smooth_mod).compile()
     assert np.array_equal(np.asarray(arrays["L5.obs_times"]), np.asarray(p9_model.OBS_TIMES))
     kw = {} if likelihood is None else {"likelihood": likelihood}
     return p9_model.bayesian_model(

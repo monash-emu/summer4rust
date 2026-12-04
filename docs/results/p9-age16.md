@@ -99,12 +99,12 @@ diverges about 2.3 times as often as summer4 at identical settings. The test bou
 make the log-density non-smooth at the 1e-5 level. The 2% bound is a tolerance for the kinks, not
 evidence that the two libraries behave alike.
 
-Hypothesis, not a finding: summer4rust's discrete adjoint treats the accepted step times as fixed,
-while JAX also differentiates through the step-size controller. At the linear kinks summer4rust's
-gradient is then slightly inconsistent with its own log-density, which costs energy conservation
-in HMC and shows up as extra divergences. P9_smooth has no kinks and no excess. The planned
-remedy is jump times at the knots (D14, card S-J); the P9_linear divergence rate should be
-re-measured after it.
+The earlier hypothesis here, that JAX also differentiates through the step-size controller and
+summer4rust does not, does not hold (card SJ6, decision D-sj-1): diffrax stops gradients through
+the step-size controller and summer4 passes constant `t0`/`dt0`, so both libraries compute
+frozen-step gradients. The step-controller explanation of the divergence gap is withdrawn. Jump
+times at the knots were implemented (D14, cards SJ1 to SJ5); the P9-linear divergence rate with
+them is in the section "Jump times" below.
 
 ## Smooth versus linear (decision 0004's claim)
 
@@ -132,6 +132,75 @@ The `beta(t)` posterior (200 draws) is nearly identical for the two variants: me
 56, 84, 112, 140, 168, 196, 210 are, for linear, 0.450, 0.484, 0.338, 0.248, 0.247, 0.329, 0.315,
 0.320, 0.292 and, for smooth, 0.457, 0.468, 0.346, 0.252, 0.247, 0.330, 0.319, 0.320, 0.289 (5 to
 95% width 0.04 to 0.14, widest at the ends). No figure was produced.
+
+## Jump times (card SJ6)
+
+summer4rust now passes the breakpoints of `linear` interpolation to the solver as jump times
+(`jumps="auto"`, the default). The P9-linear NUTS run was repeated at the same settings (600 + 800,
+4 vectorized chains, dense mass, target_accept 0.95, max tree depth 8, `PRNGKey(0)`,
+`likelihood="rust"`), against summer4's jumps-off posterior (summer4 never had jump times on this
+model). The posterior is unchanged: every site passes the same mean, sd, r-hat and ESS assertions
+as before.
+
+### Accuracy (card SJ5)
+
+| | summer4rust, jumps auto | jumps off / summer4 default |
+|---|---|---|
+| L3 envelope ratio against truth | 1.65 | 60.5 |
+| L5 gradient error against truth | 1.4e-6 to 3.1e-5 | 1.6e-3 to 5.7e-3 |
+| Gradient against finite differences | 8.6e-10 | |
+| Solver steps at the true parameters (accepted / rejected) | 124 / 17 | 121 / 30 |
+
+The step counts with jump times (124 / 17) are identical to summer4's when it is given the same
+`jump_ts`.
+
+### NUTS
+
+| | linear rs + jumps | linear rs, jumps off | linear s4 |
+|---|---|---|---|
+| run (warmup + draws) | 600 + 800 | 600 + 800 | 600 + 800 |
+| NUTS wall time (s) | 849 | 924 | 2355 |
+| min / median ESS over sites | 486 / 2637 | 479 / 2681 | 504 / n.a. |
+| min ESS per second | 0.57 | 0.52 | 0.21 |
+| max r-hat | 1.0032 | 1.0054 | 1.0026 |
+| divergences | **48 of 3200 (1.50%)** | 39 of 3200 (1.22%) | 17 of 3200 (0.53%) |
+| divergences per chain | 21, 1, 17, 9 | 21, 5, 9, 4 | |
+| max-depth (8) hits | 27 | 11 | 93 |
+| mean leapfrog steps per draw | 101.4 | 95.7 | 120.7 |
+| final step size per chain | 0.030, 0.039, 0.053, 0.049 | 0.044, 0.052, 0.048, 0.038 | |
+| wall per iteration, 4 chains (ms) | 606 | 660 | |
+| solver steps (acc, rej) at own posterior mean | 120, 20 | 121, 40 | |
+| solver steps, mean over 50 draws | 132.1, 18.4 | 134.9, 51.0 | |
+
+The jumps-off column's 50-draw step counts are those of the earlier run (`PRNGKey(0)`, jumps off).
+Wall times come from a shared build machine and vary with load (the same jumps-auto run repeated
+took 1068 s, the jumps-off rerun 924 s). The jumps-off column is a rerun with the new test; its
+39 divergences and the other counts match the earlier table.
+
+### Divergences: target not met
+
+The target was at most 1% (32 of 3200). Seed 0 gives 48 (1.50%), so the test bound stays at 2%.
+Diagnostics:
+- **One more seed.** `PRNGKey(1)` with jumps gives 27 of 3200 (0.84%; per chain 0, 7, 9, 11;
+  max-depth hits 36, 0, 0, 0; final step sizes 0.031, 0.042, 0.045, 0.050; min ESS 510; max r-hat
+  1.0056; 823 s). So the count varies between 27 and 48 across two seeds, about the same spread as
+  between chains of one run, and the two seeds together (37.5 on average) do not differ from the
+  jumps-off 39. Two seeds cannot show a difference in either direction.
+- **Concentration.** In seed 0 one chain has 21 of the 48 divergences, with the smallest step size
+  (0.030) and 19 max-depth hits; the jumps-off run also has 21 in one chain. Chains differ in
+  final step size by up to 1.8x, with or without jumps.
+- **Solver steps.** Rejected steps fall from 40 to 20 at the posterior mean and from 51.0 to 18.4
+  on average over 50 draws; at the jumps-on posterior mean a jumps-off solve takes 121 / 52. The
+  jumps do what they should for the solver; the NUTS cost per draw is about the same (606 against
+  660 ms per iteration, 101 against 96 leapfrog steps).
+- **Roughness scan.** The log-density roughness scan of the spec (section 6.6) was not
+  implemented in SJ1 to SJ5 and was not run here.
+
+The divergence excess over summer4 (0.53%) is therefore still open. It is not the frozen step
+times (D-sj-1), and with jump times the gradient is accurate to 1e-5 or better against the truth;
+the remaining suspects are the non-smooth log-density at the kinks (a calibrated kink crossing an
+observation time) and the chain-to-chain variation of the adapted step size. A longer
+multi-seed study is needed to separate them.
 
 ## Not asserted / informational
 

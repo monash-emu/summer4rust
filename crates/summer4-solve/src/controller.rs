@@ -156,7 +156,7 @@ pub(crate) struct ConstantState {
 }
 
 /// `nextafter(x, +inf)` with diffrax's flush of zero to the smallest normal.
-fn next_up(x: f64) -> f64 {
+pub(crate) fn next_up(x: f64) -> f64 {
     if x == 0.0 {
         f64::MIN_POSITIVE
     } else {
@@ -165,7 +165,7 @@ fn next_up(x: f64) -> f64 {
 }
 
 /// `nextafter(x, -inf)` with diffrax's flush of zero to minus the smallest normal.
-fn next_down(x: f64) -> f64 {
+pub(crate) fn next_down(x: f64) -> f64 {
     if x == 0.0 {
         -f64::MIN_POSITIVE
     } else {
@@ -216,5 +216,55 @@ pub(crate) fn clip_to_end(tprev: f64, tnext: f64, t1: f64, floor: f64, keep: boo
         if keep { t1 } else { tprev + 0.5 * (t1 - tprev) }
     } else {
         tnext
+    }
+}
+
+/// diffrax `ClipStepSizeController`'s jump handling over a sorted `jump_ts` (`clip.py`).
+pub(crate) struct JumpClip<'a> {
+    ts: &'a [f64],
+}
+
+impl<'a> JumpClip<'a> {
+    /// Wrap a sorted (non-decreasing) list of jump times.
+    pub(crate) fn new(ts: &'a [f64]) -> Self {
+        Self { ts }
+    }
+
+    /// `ts` contains `x` (`==`, as `jnp.any(x == ts)`).
+    fn contains(&self, x: f64) -> bool {
+        let i = self.ts.partition_point(|&j| j < x);
+        i < self.ts.len() && self.ts[i] == x
+    }
+
+    /// `prev_float` of the first jump strictly after `t`, or `+inf` if none.
+    fn clip_before_next(&self, t: f64) -> f64 {
+        let i = self.ts.partition_point(|&j| j <= t);
+        match self.ts.get(i) {
+            Some(&j) => next_down(j),
+            None => f64::INFINITY,
+        }
+    }
+
+    /// `init`: the first proposed step end, clipped before the first jump after `t0`.
+    pub(crate) fn init(&self, t0: f64, proposed: f64) -> f64 {
+        proposed.min(self.clip_before_next(t0))
+    }
+
+    /// `adapt_step_size`, jump branch: returns `(next_t0, next_t1, made_jump)`.
+    pub(crate) fn adapt(&self, next_t0: f64, next_t1: f64) -> (f64, f64, bool) {
+        let na = next_up(next_t0);
+        let mj1 = self.contains(na);
+        let mj2 = self.contains(next_t0);
+        let mut t0n = next_t0;
+        if mj1 {
+            t0n = next_up(na);
+        }
+        // diffrax applies the `mj2` bump after the `mj1` one.
+        if mj2 {
+            t0n = na;
+        }
+        let t1n = next_t1.max(next_up(t0n));
+        let t1n = t1n.min(self.clip_before_next(t0n));
+        (t0n, t1n, mj1 || mj2)
     }
 }

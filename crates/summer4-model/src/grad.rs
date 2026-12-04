@@ -80,7 +80,8 @@ impl SavedModel {
     ) -> Result<(RawResult, RunTape<'m>)> {
         self.model.check_calibratable()?;
         debug_assert!(std::ptr::eq(prepared.model(), &self.model));
-        let schedule = SaveSchedule::new(&self.plan, spec)?;
+        let mut schedule = SaveSchedule::new(&self.plan, spec)?;
+        schedule.set_jumps(&self.model, &prepared, spec.jumps);
         let mut ws = prepared.workspace();
         let (sol, solve) = solve_with_tape(&prepared, &mut ws, prepared.y0(), &schedule.solve);
         let raw = self.assemble(&prepared, &mut ws, &schedule, sol.clone());

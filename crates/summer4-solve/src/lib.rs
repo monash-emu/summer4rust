@@ -12,6 +12,10 @@
 //! * A kept step whose proposed end exceeds `t1 - 100 ulp` ends exactly at `t1`.
 //! * Saves are made after each *accepted* step for every pending `ts[i] <= t1_step` by
 //!   evaluating the step's interpolant (Tsit5: its 5th-order dense output; Euler: linear).
+//! * `jump_ts` (diffrax's `ClipStepSizeController`): a step never crosses a jump `J`; it ends at
+//!   `prev_float(J)`, the next starts at `next_float(J)` and re-evaluates its first stage (no FSAL
+//!   reuse). [`Tape::step_times`] then holds `next_float(J)` and [`Tape::step_ends`] the end of
+//!   each accepted step.
 //! * `max_steps` counts accepted and rejected attempts; on exhaustion the solve returns
 //!   [`Status::MaxStepsReached`] and saves not reached hold `inf` (diffrax `throw=False`).
 //!

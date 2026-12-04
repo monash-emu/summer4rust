@@ -24,12 +24,25 @@ use summer4_outputs::likelihood::LogLikStatus;
 
 const FD_RTOL: f64 = 1e-6;
 
-/// P9-linear only: `beta(t)` has 14 interior kinks, so the Rust adjoint and finite differences
+/// P9-linear only (jumps off): `beta(t)` has 14 interior kinks, so the Rust adjoint and finite differences
 /// differ by up to ~8e-6 (relative). For that variant the FD bound is 1e-5, the gradient accuracy
 /// floor gets a factor 2 over the envelope, and gradient agreement with summer4 is reported but not
 /// asserted. P9-smooth keeps the spec's bounds.
 fn kinked(case: &str) -> bool {
     case == "P9_linear"
+}
+
+/// Effective-scale error of `g` against `truth` per component: `|g - truth| / max(|truth|,
+/// 1e-3 ||truth||_inf)`; returns (max, median).
+fn eff_errors(g: &[f64], truth: &[f64]) -> (f64, f64) {
+    let gmax = truth.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let mut e: Vec<f64> = g
+        .iter()
+        .zip(truth)
+        .map(|(a, t)| (a - t).abs() / eff(*t, gmax))
+        .collect();
+    e.sort_by(f64::total_cmp);
+    (e[e.len() - 1], e[e.len() / 2])
 }
 
 fn eff(x: f64, gmax: f64) -> f64 {
@@ -90,6 +103,7 @@ fn gradient_check(case: &str) {
             "{label} gradient: site, rust, summer4, truth, err vs truth rust / summer4, agree ratio eff (plain)"
         );
         let (mut worst_agree, mut worst_plain, mut notes) = (0.0_f64, 0.0_f64, 0usize);
+        let mut worst_eff = 0.0_f64;
         for i in 0..theta.len() {
             let plain = (g[i] - jax[i]).abs() / (env.atol + env.rtol * jax[i].abs());
             let envelope = env.k * (env.atol + env.rtol * eff(jax[i], gmax));
@@ -139,9 +153,19 @@ fn gradient_check(case: &str) {
                 "{label}: d/d {}: rust error {e_r:e} vs truth exceeds {allowed:e} (summer4 {e_j:e})",
                 c.sites[i]
             );
+            if case == "P9_linear_jumps" {
+                // Spec jump-times 6.4: with jumps the error is <= 1e-4 on the effective scale.
+                let eff_err = e_r / eff(truth[i], gmax);
+                worst_eff = worst_eff.max(eff_err);
+                assert!(
+                    eff_err <= 1e-4,
+                    "{label}: d/d {}: effective-scale error {eff_err:e} vs truth exceeds 1e-4",
+                    c.sites[i]
+                );
+            }
         }
         println!(
-            "  {label}: NOTE count {notes}/{}; worst asserted ratio {worst_agree:.3}, worst plain {worst_plain:.3}",
+            "  {label}: NOTE count {notes}/{}; worst asserted ratio {worst_agree:.3}, worst plain {worst_plain:.3}; worst effective-scale error vs truth {worst_eff:.2e}",
             theta.len()
         );
     }
@@ -184,6 +208,58 @@ fn fd_check(case: &str) {
             );
         }
         println!("{label}: FD worst relative error {worst:.2e}");
+    }
+}
+
+#[test]
+fn p9_linear_jumps_value() {
+    value_check("P9_linear_jumps");
+}
+
+#[test]
+fn p9_linear_jumps_gradient() {
+    gradient_check("P9_linear_jumps");
+}
+
+#[test]
+fn p9_linear_jumps_gradient_matches_finite_differences() {
+    fd_check("P9_linear_jumps");
+}
+
+/// Spec jump-times 6.6: the effective-scale gradient error against `TRUTH.L5.grad`, Rust with
+/// jumps off (on `P9_linear`) and on (`P9_linear_jumps`), next to summer4's two. Asserted: with
+/// jumps on, the max error is at most 0.1 x the jumps-off max, at every point.
+#[test]
+fn p9_linear_jumps_improve_the_gradient() {
+    let (Some(mut off), Some(mut on)) = (p9::load("P9_linear"), p9::load("P9_linear_jumps")) else {
+        return;
+    };
+    let p_off = off.problem(off.spec.clone());
+    let p_on = on.problem(on.spec.clone());
+    println!(
+        "gradient error vs truth (effective scale), max / median: rust off, rust on, summer4 off, summer4 on"
+    );
+    for pt in 0..off.points.len() {
+        let theta = off.row("L5.theta", pt);
+        let truth = off.row("TRUTH.L5.grad", pt);
+        let (_, g_off, _) = p_off.log_likelihood_and_grad(&theta).unwrap();
+        let (_, g_on, _) = p_on.log_likelihood_and_grad(&theta).unwrap();
+        let j_off = off.row("L5.grad", pt);
+        let j_on = on.row("L5.grad", pt);
+        let (m_off, d_off) = eff_errors(&g_off, &truth);
+        let (m_on, d_on) = eff_errors(&g_on, &truth);
+        let (jm_off, jd_off) = eff_errors(&j_off, &truth);
+        let (jm_on, jd_on) = eff_errors(&j_on, &truth);
+        println!(
+            "  {:<13} rust off {m_off:.2e} / {d_off:.2e}  rust on {m_on:.2e} / {d_on:.2e}  summer4 off {jm_off:.2e} / {jd_off:.2e}  summer4 on {jm_on:.2e} / {jd_on:.2e}  ratio {:.0}x",
+            off.points[pt],
+            m_off / m_on
+        );
+        assert!(
+            m_on <= 0.1 * m_off,
+            "{}: jumps-on max error {m_on:e} is not <= 0.1 x jumps-off {m_off:e}",
+            off.points[pt]
+        );
     }
 }
 

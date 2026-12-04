@@ -15,14 +15,6 @@ use summer4_model::{
 };
 use summer4_taxonomy::PropertyMap;
 
-fn model_of(rate: Expr<Step>) -> CompiledModel {
-    let state = prop("state", &["Y"]);
-    let mut m = FlowModel::new(PropertyMap::from_property(&state));
-    m.add_flow(EntryFlow::new("in", sel(&state, "Y"), rate))
-        .unwrap();
-    m.compile(&CompileOptions::default()).unwrap()
-}
-
 fn thresholds(cm: &CompiledModel) -> Vec<(HardSource, Severity)> {
     cm.diagnostics()
         .iter()

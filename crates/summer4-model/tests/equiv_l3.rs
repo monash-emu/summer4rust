@@ -13,13 +13,13 @@ use std::sync::Arc;
 use summer4_expr::post::Quantity;
 use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
 use summer4_model::{
-    CompileOptions, End, ModelError, PlanOptions, RunSpec, SavePlan, SaveSchedule, SolverChoice,
-    expand,
+    CompileOptions, End, Jumps, ModelError, PlanOptions, RunSpec, SavePlan, SaveSchedule,
+    SolverChoice, expand,
 };
 use summer4_parity::equivalence::{Envelope, JaxError, assert_equivalent};
 use summer4_parity::models::p2;
 use summer4_parity::npz::*;
-use summer4_parity::outputs::tsit5_run;
+use summer4_parity::outputs::{run_jump_ts, run_jumps, tsit5_run};
 use summer4_parity::p9::{BetaShape, beta, p9};
 use summer4_parity::plans::{comp, ladder_cases};
 use summer4_solve::{Method, Status, StepControl};
@@ -92,6 +92,7 @@ fn check_case(case: &str) {
             dt: sv["dt"].as_f64().unwrap(),
             solver,
             max_steps: None,
+            jumps: run_jumps(run),
         };
         let keys: Vec<String> = run["outputs"]
             .as_array()
@@ -127,6 +128,17 @@ fn check_case(case: &str) {
         let res = sm.run(&prep, &spec).unwrap();
         assert_eq!(res.status, Status::Success, "{case}/{name}");
         assert_eq!(res.saves.len(), keys.len());
+        // Spec jump-times 4.4 / 6.4: a run with jumps uses exactly the times summer4 used.
+        let jump_ts = run_jump_ts(run);
+        if let Some(want) = &jump_ts {
+            let got = cm
+                .jump_plan(&prep, spec.t0, sv["t1"].as_f64().unwrap())
+                .times;
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(want), "{case}/{name}: jump plan");
+            assert_eq!(want.len(), 14, "{case}/{name}: summer4's jump count");
+            assert_eq!(res.stats.jumps, 14, "{case}/{name}: jumps crossed");
+        }
         let jax_steps = format!(
             "{}/{}",
             run["stats"]["accepted"]
@@ -172,6 +184,30 @@ fn check_case(case: &str) {
             let (jax, truth) = (flat(&mut npz, &jk), flat(&mut npz, &tk));
             let label = format!("{case}/{name}/{key}");
             let r = assert_equivalent(&label, &rust, &jax, &truth, width, jax_err.as_ref(), &env);
+            if jump_ts.is_some() && (key == "compartments" || key == "onset") {
+                // Spec 6.4: with jumps Rust is as accurate as the smooth case (about 2 envelopes).
+                assert!(
+                    r.rust_env_ratio <= 10.0,
+                    "{label}: error vs truth is {:.2} envelopes",
+                    r.rust_env_ratio
+                );
+            }
+            if jump_ts.is_some() {
+                // Spec 6.4 (D-sj-1 c): Rust with jumps against summer4's jumps-off run of
+                // `P9_linear`; reported only.
+                if let Some((_, mut off)) = open_case("P9_linear")
+                    && let Some(off_vals) = get1::<f64>(&mut off, &jk)
+                {
+                    let agree_off = rust
+                        .iter()
+                        .zip(&off_vals)
+                        .map(|(a, b)| (a - b).abs() / (env.atol + env.rtol * b.abs()))
+                        .fold(0.0_f64, f64::max);
+                    println!(
+                        "  REPORT {label}: agreement with summer4 jumps-off (P9_linear): {agree_off:.1} envelopes"
+                    );
+                }
+            }
             rows.push(format!(
                 "{label:<46} abs {:9.2e} / {:9.2e}  rel {:9.2e} / {:9.2e}  env {:6.2} / agree {:8.2e}  steps {rust_steps} vs {jax_steps}",
                 r.rust_max_abs, r.jax_max_abs, r.rust_max_rel, r.jax_max_rel, r.rust_env_ratio, r.agree_ratio
@@ -226,6 +262,7 @@ fn l3_p7() {
 #[test]
 fn l3_p9() {
     check_case("P9_linear");
+    check_case("P9_linear_jumps");
     check_case("P9_smooth");
 }
 
@@ -305,6 +342,7 @@ fn spec(end: End, dt: f64) -> RunSpec {
             atol: None,
         },
         max_steps: None,
+        jumps: Jumps::Off,
     }
 }
 
@@ -548,6 +586,7 @@ fn assert_failed_run(solver: SolverChoice, end: End, dt: f64, max_steps: usize) 
         dt,
         solver,
         max_steps: Some(max_steps),
+        jumps: Jumps::Off,
     };
     let r = p2_run(&plan, &run).unwrap();
     assert_eq!(r.status, Status::MaxStepsReached);
@@ -603,6 +642,7 @@ fn constant_step_tsit5_by_name_runs() {
             atol: None,
         },
         max_steps: None,
+        jumps: Jumps::Off,
     };
     let plan = SavePlan::everything().with(
         "c",

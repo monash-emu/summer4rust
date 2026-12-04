@@ -50,7 +50,7 @@ special-ref = { cmd = "python tools/export_special.py", description = "Regenerat
 posterior-ref = { cmd = "python tools/export_posterior.py", description = "Regenerate parity/refs/posterior/P7.json (summer4 numpyro NUTS on P7, about 2 minutes)" }
 posterior-p9-smoke = { cmd = "python tools/export_posterior.py --case P9_linear --smoke", description = "Smoke run of the P9 posterior exporter (1 chain, 20 warmup, 20 draws; prints ms per gradient and an extrapolated full-run time; writes nothing)" }
 smooth-ref = { cmd = "python tools/export_smooth.py", description = "Regenerate parity/refs/smooth from summer4 smooth.py at the pinned commit (set SUMMER4_REPO or SMOOTH_PY, else it downloads it)" }
-parity-ref-p9 = { cmd = "python tools/export_summer4.py --case P9_linear --case P9_smooth", description = "Regenerate the P9 model references (linear and smooth; set SMOOTH_PY or SUMMER4_REPO for smooth.py, else it downloads it), 4-8 minutes" }
+parity-ref-p9 = { cmd = "python tools/export_summer4.py --case P9_linear --case P9_smooth --case P9_linear_jumps", description = "Regenerate the P9 model references (linear, smooth and linear with jump times; set SMOOTH_PY or SUMMER4_REPO for smooth.py, else it downloads it), 4-8 minutes" }
 parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
 
 # --- Enzyme probe (lane F) ---------------------------------------------------------------------

@@ -112,6 +112,11 @@ class BayesianModel:
       predictions (and the resolved scales) and numpyro's ``Normal``, ``Poisson`` and
       ``NegativeBinomial2`` score them, with summer4's aggregation. Gradients flow through numpyro
       into Rust's VJP over the exported vector. Use it when a likelihood must stay in JAX.
+
+    ``run_kwargs`` are passed to ``build_problem`` (as ``CompiledModel.run``'s keywords). That
+    includes summer4rust's ``jumps="auto"`` (the default) or ``"off"``: with ``"auto"`` the
+    adaptive solver is told where time interpolators and hard time switches have kinks (decision
+    D14); ``run_kwargs={"jumps": "off"}`` takes the step sequence summer4 takes.
     """
 
     def __init__(

@@ -95,6 +95,19 @@ impl SolverChoice {
     }
 }
 
+/// Whether the solver is told where the vector field has kinks and jumps (decision D14,
+/// `docs/specs/jump-times.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Jumps {
+    /// Pass the breakpoints of time interpolators and hard time switches to an adaptive
+    /// controller as jump times (density guard applied, [`CompiledModel::jump_plan`]). No effect
+    /// with a constant step.
+    #[default]
+    Auto,
+    /// No jump times: the step sequence of summer4 (diffrax without `jump_ts`).
+    Off,
+}
+
 /// Everything about a run that is not the model, the parameters or the save plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
@@ -110,6 +123,8 @@ pub struct RunSpec {
     /// Maximum number of solver iterations; `None` takes summer4's rule
     /// (`SolveSpec::default_max_steps`).
     pub max_steps: Option<usize>,
+    /// Jump times; [`Jumps::Auto`] unless comparing with a run that had none.
+    pub jumps: Jumps,
 }
 
 /// The requests that share one save-time array.
@@ -217,6 +232,7 @@ impl SaveSchedule {
             method,
             control,
             max_steps,
+            jump_ts: Vec::new(),
         };
         Ok(SaveSchedule {
             steps,
@@ -227,6 +243,21 @@ impl SaveSchedule {
             t_end,
             solve,
         })
+    }
+}
+
+impl SaveSchedule {
+    /// Set `solve.jump_ts` for `jumps` at `prepared`'s parameters: `Auto` with a PID controller
+    /// takes `model.jump_plan(prepared, solve.t0, solve.t1).times`; otherwise it is emptied.
+    pub fn set_jumps(&mut self, model: &CompiledModel, prepared: &Prepared<'_>, jumps: Jumps) {
+        self.solve.jump_ts = match (jumps, &self.solve.control) {
+            (Jumps::Auto, StepControl::Pid(_)) => {
+                model
+                    .jump_plan(prepared, self.solve.t0, self.solve.t1)
+                    .times
+            }
+            _ => Vec::new(),
+        };
     }
 }
 
@@ -296,7 +327,8 @@ impl SavedModel {
     /// `Ok` with `status != Success` and `+inf` in the rows it did not reach.
     pub fn run(&self, prepared: &Prepared<'_>, spec: &RunSpec) -> Result<RawResult> {
         debug_assert!(std::ptr::eq(prepared.model(), &self.model));
-        let sched = SaveSchedule::new(&self.plan, spec)?;
+        let mut sched = SaveSchedule::new(&self.plan, spec)?;
+        sched.set_jumps(&self.model, prepared, spec.jumps);
         let mut ws = prepared.workspace();
         let sol = solve(prepared, &mut ws, prepared.y0(), &sched.solve);
         Ok(self.assemble(prepared, &mut ws, &sched, sol))

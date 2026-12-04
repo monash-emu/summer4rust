@@ -32,6 +32,10 @@ pytestmark = [pytest.mark.jax, pytest.mark.e2e]
 
 POSTERIOR = Path(__file__).resolve().parents[3] / "parity" / "refs" / "posterior"
 SMOKE = bool(os.environ.get("P9_SMOKE"))
+#: Diagnostic overrides (card SJ6): ``P9_SEED`` picks the PRNG key, ``P9_JUMPS=off`` runs summer4rust
+#: without jump times. The defaults are the reference settings.
+SEED = int(os.environ.get("P9_SEED", "0"))
+JUMPS = os.environ.get("P9_JUMPS", "auto")
 
 #: The final settings of summer4's reference run (card X3b rerun), as in the JSON's ``settings``.
 SETTINGS = {
@@ -65,7 +69,7 @@ def run_nuts(bm, st):
         progress_bar=False,
     )
     t0 = time.perf_counter()
-    mcmc.run(jax.random.PRNGKey(0), extra_fields=("diverging", "num_steps"))
+    mcmc.run(jax.random.PRNGKey(SEED), extra_fields=("diverging", "num_steps"))
     return mcmc, time.perf_counter() - t0
 
 
@@ -96,12 +100,16 @@ def solver_and_beta(bm, variant, by_chain):
         s4.SavedExpr(p9_model.beta_expr(s4, variant)), ts=grid)})
     kw = dict(p9_model.RUN_KWARGS)
 
-    def run(i=None):
+    def run(i=None, **extra):
         params = {k: (float(v.mean()) if i is None else float(v[i])) for k, v in flat.items()}
-        return cm.run(params, save=plan, **kw)
+        return cm.run(params, save=plan, **kw, **extra)
 
+    print("jumps: auto")
     res = run()
     mean_steps = (res.solver.num_accepted_steps, res.solver.num_rejected_steps)
+    off = run(jumps="off")
+    print(f"solver steps with jumps off at the posterior mean: "
+          f"({off.solver.num_accepted_steps}, {off.solver.num_rejected_steps})")
     idx50 = np.linspace(0, n - 1, 50).astype(int)
     st = np.array([[r.solver.num_accepted_steps, r.solver.num_rejected_steps]
                    for r in (run(i) for i in idx50)])
@@ -119,7 +127,9 @@ def test_numpyro_p9(refs, variant):
         pytest.skip(f"no {ref_path.name}")
     ref = json.loads(ref_path.read_text())
     _, arrays = refs(case)
-    bm = build(s4, arrays, variant)
+    # Card SJ6: summer4rust runs with its default jump times (``jumps="auto"``) for both variants;
+    # the reference posterior is summer4's jumps-off run (inference must not change).
+    bm = build(s4, arrays, variant, jumps=JUMPS)
     st = dict(SETTINGS)
     if SMOKE:
         st.update(num_chains=1, num_warmup=20, num_samples=20)
@@ -170,6 +180,15 @@ def test_numpyro_p9(refs, variant):
     # P9-linear: 2% (maintainer decision). summer4 itself misses 1% on this model (1.25%): the 14
     # interior kinks make the log-density non-smooth at the 1e-5 level, which triggers divergences.
     div_bound = 0.02 if variant == "linear" else 0.01
+    print(f"seed {SEED}, jumps {JUMPS}")
+    print("divergences per chain:", np.asarray(extra["diverging"]).sum(axis=1).tolist())
+    print("max-depth hits per chain:",
+          (steps >= 2 ** st["max_tree_depth"] - 1).sum(axis=1).tolist())
+    try:
+        print("final step size per chain:",
+              np.asarray(mcmc.last_state.adapt_state.step_size).reshape(-1).tolist())
+    except Exception as e:  # informational only
+        print("step sizes unavailable:", e)
     print(f"divergence rate: summer4rust {div}/{n_draws} = {div / n_draws:.2%}, summer4 "
           f"{ref['divergences']}/{ref['num_draws']} = {ref['divergences'] / ref['num_draws']:.2%}")
     check(div <= div_bound * n_draws, f"{div} divergences of {n_draws} (bound {div_bound:.0%})")

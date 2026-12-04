@@ -38,7 +38,9 @@ def _load(case):
 @pytest.mark.parametrize("case", SOLVER_CASES)
 def test_solver_schema(case):
     ref = _load(case)
-    assert set(ref) == SCHEMA_KEYS
+    assert set(ref) - {"jump_ts"} == SCHEMA_KEYS
+    if "jump_ts" in ref:
+        assert ref["controller"] == "pid" and len(ref["jump_ts"]) > 0
     n = len(ref["y0"])
     assert ref["method"] in ("tsit5", "euler")
     assert ref["controller"] in ("pid", "constant")
@@ -318,7 +320,7 @@ def test_solver_truth(case):
     assert (t["rtol"], t["atol"]) == (1e-12, 1e-14)
     kind, p = ref["system"]["kind"], ref["system"]["params"]
     ts = np.asarray(ref["save_ts"])
-    if kind in ("exp_decay", "logistic"):
+    if kind in ("exp_decay", "logistic", "forced_linear", "forced_step"):
         assert t["source"] == "closed_form"
         cf = sr.closed_form(kind, p, ref["y0"], ts)
         np.testing.assert_allclose(truth, cf, rtol=1e-15, atol=0)

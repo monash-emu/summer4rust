@@ -25,7 +25,7 @@ use crate::convert::{array1, array2, f64_vec};
 use crate::errors::AsPyErr;
 use crate::expr::{PyExpr, node_of};
 use crate::model::{PyCompiledModel, param_values};
-use crate::outputs::{PyOutputSet, PySavePlan, quantity_of, solver_of, type_name};
+use crate::outputs::{PyOutputSet, PySavePlan, jumps_of, quantity_of, solver_of, type_name};
 
 fn pe<E: AsPyErr>(e: E) -> PyErr {
     e.into_pyerr()
@@ -580,7 +580,7 @@ fn free_paths(free: &Bound<'_, PyAny>) -> PyResult<Vec<ParamPath>> {
 #[pyfunction]
 #[pyo3(signature = (compiled, targets, *, t0, dt, t1=None, steps=None, solver=None, rtol=None,
                     atol=None, max_steps=None, outputs=None, save=None, fixed=None, y0=None,
-                    free=None, export="loglik", export_names=None, drop_unused_free=false))]
+                    free=None, export="loglik", export_names=None, drop_unused_free=false, jumps=None))]
 #[allow(clippy::too_many_arguments)]
 fn build_problem(
     py: Python<'_>,
@@ -602,6 +602,7 @@ fn build_problem(
     export: &str,
     export_names: Option<Vec<String>>,
     drop_unused_free: bool,
+    jumps: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyProblem> {
     if t1.is_some() == steps.is_some() {
         return Err(PyValueError::new_err("Provide exactly one of t1 or steps."));
@@ -616,6 +617,7 @@ fn build_problem(
         dt,
         solver: solver_of(solver, rtol, atol)?,
         max_steps,
+        jumps: jumps_of(jumps)?,
     };
     let set: Option<OutputSet> = match outputs.filter(|o| !o.is_none()) {
         Some(o) => Some(
