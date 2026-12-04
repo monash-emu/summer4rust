@@ -117,6 +117,10 @@ summer4rust, a solver option `jumps: Auto | Off` (default `Auto`) feeds the brea
   cost more steps than adaptive stepping over gentle kinks. The likelihood is still kinked when
   a calibrated breakpoint crosses a save or observation time, and Hessians are still
   discontinuous. Calibrated breakpoints must stay ordered.
+- *Status (card SJ6, 2026-12-04):* implemented as `jumps="auto"` (default) or `"off"`, see D-sj-1
+  and `docs/results/p9-age16.md`. P9-linear NUTS with jump times: 48 of 3200 divergences with
+  `PRNGKey(0)` (1.50%) and 27 with `PRNGKey(1)` (0.84%), against 39 without jump times and 17 for
+  summer4. The excess over summer4 is **open**; it is not the frozen step times.
 - *Recommendation:* `Auto` with a density guard: pin only breakpoints sparser than a threshold,
   or those that are parameters. Steer calibrated changes to smooth Hermite interpolation and ramps
   (0004), which need no jump times and also give smooth Hessians.
