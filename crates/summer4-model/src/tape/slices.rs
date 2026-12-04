@@ -105,6 +105,8 @@ pub(crate) fn arg_ro<'a, S: Copy>(src: &Ro<'a, S>, s: Slot, n: usize) -> Arg<'a,
     }
 }
 
+// Used by the fast reverse (card A3).
+#[allow(dead_code)]
 /// Whether two slots overlap without being equal (the fast reverse falls back then).
 pub(crate) fn partial_overlap(a: Slot, b: Slot) -> bool {
     a != b && a.len > 0 && b.len > 0 && a.off < b.off + b.len && b.off < a.off + a.len

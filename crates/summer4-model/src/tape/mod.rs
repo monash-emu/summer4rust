@@ -23,8 +23,6 @@ mod plan;
 pub mod profile;
 mod reference;
 mod reverse;
-// Used by the fast kernels of cards A2 and A3; only its tests use it until then.
-#[allow(dead_code)]
 mod slices;
 #[cfg(test)]
 mod testkit;
