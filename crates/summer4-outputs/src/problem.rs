@@ -65,6 +65,7 @@ pub struct ProblemBuilder<'a> {
     fixed: ParamValues,
     y0: Option<Vec<f64>>,
     export: Export,
+    drop_unused: bool,
 }
 
 impl<'a> ProblemBuilder<'a> {
@@ -81,6 +82,7 @@ impl<'a> ProblemBuilder<'a> {
             fixed: ParamValues::new(),
             y0: None,
             export: Export::LogLik,
+            drop_unused: false,
         }
     }
 
@@ -105,6 +107,14 @@ impl<'a> ProblemBuilder<'a> {
     /// The free parameters, in the order `theta` lists them.
     pub fn free(mut self, free: Vec<ParamPath>) -> Self {
         self.free = free;
+        self
+    }
+
+    /// When `true`, `free` entries that the model, outputs and targets never read are removed
+    /// instead of raising `unknown parameter names`; the problem's free list
+    /// ([`Problem::free_names`]) then holds only the read ones. Default `false`.
+    pub fn drop_unused(mut self, on: bool) -> Self {
+        self.drop_unused = on;
         self
     }
 
@@ -183,8 +193,16 @@ impl<'a> ProblemBuilder<'a> {
             None => None,
         };
         let layout = saved.params();
-        let unknown: Vec<String> = self
-            .free
+        let wanted: Vec<ParamPath> = if self.drop_unused {
+            self.free
+                .iter()
+                .filter(|p| layout.get(p).is_ok())
+                .cloned()
+                .collect()
+        } else {
+            self.free.clone()
+        };
+        let unknown: Vec<String> = wanted
             .iter()
             .filter(|p| layout.get(p).is_err())
             .map(|p| format!("'{p}'"))
@@ -196,9 +214,9 @@ impl<'a> ProblemBuilder<'a> {
             )));
         }
         let mut values = self.fixed.clone();
-        let mut free = Vec::with_capacity(self.free.len());
+        let mut free = Vec::with_capacity(wanted.len());
         let mut at = 0;
-        for p in &self.free {
+        for p in &wanted {
             let e = layout.get(p).expect("checked above");
             values.insert(
                 p.clone(),

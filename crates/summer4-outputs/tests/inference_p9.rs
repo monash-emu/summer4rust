@@ -1,0 +1,92 @@
+//! Card R9b, decision 0005 item 5, spec p9 section 3.2: importance-weight the summer4 posterior
+//! draws of `P9_linear` / `P9_smooth` by `delta = logp_rust - logp_jax`, with
+//! `logp_rust = logp_prior + ll_rust`. The IS efficiency must be at least 0.99 and every site's
+//! weighted posterior mean may shift by at most 0.05 posterior sd.
+//!
+//! Reads `parity/refs/posterior/<case>.json` and `<case>_draws.npz` (card X3b) and skips with a
+//! message when they are absent. 1,000 solves per case: run with `--release` (about 10-30 s; a
+//! debug build takes several minutes). Run with `-- --nocapture` for the numbers.
+
+#[path = "common/p9.rs"]
+mod p9;
+
+use std::fs::File;
+
+use ndarray_npy::NpzReader;
+use summer4_outputs::likelihood::LogLikStatus;
+
+fn draws(key: &str, npz: &mut NpzReader<File>) -> Vec<f64> {
+    let a: ndarray::ArrayD<f64> = npz.by_name(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+    a.iter().copied().collect()
+}
+
+fn check(case: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/refs/posterior");
+    let Ok(f) = File::open(dir.join(format!("{case}_draws.npz"))) else {
+        eprintln!("skipping: parity/refs/posterior/{case}_draws.npz is absent");
+        return;
+    };
+    let Ok(json) = std::fs::read_to_string(dir.join(format!("{case}.json"))) else {
+        eprintln!("skipping: parity/refs/posterior/{case}.json is absent");
+        return;
+    };
+    let Some(c) = p9::load(case) else { return };
+    let mut npz = NpzReader::new(f).unwrap();
+    let post: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let cols: Vec<Vec<f64>> = c.sites.iter().map(|s| draws(s, &mut npz)).collect();
+    let prior = draws("logp_prior", &mut npz);
+    let lik_jax = draws("logp_lik", &mut npz);
+    let jax = draws("logp_jax", &mut npz);
+    let truth = draws("logp_lik_truth", &mut npz);
+    let n = prior.len();
+    assert!(n >= 500, "{case}: only {n} draws");
+    assert!(cols.iter().all(|v| v.len() == n) && [jax.len(), lik_jax.len(), truth.len()] == [n; 3]);
+
+    let p = c.problem(c.spec.clone());
+    let mut delta = Vec::with_capacity(n);
+    let (mut max_lik_diff, mut e_rust, mut e_jax) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let theta: Vec<f64> = cols.iter().map(|v| v[i]).collect();
+        let ll = p.log_likelihood(&theta).unwrap();
+        assert_eq!(ll.status, LogLikStatus::Ok, "{case}: draw {i}");
+        delta.push(prior[i] + ll.value - jax[i]);
+        max_lik_diff = max_lik_diff.max((ll.value - lik_jax[i]).abs());
+        e_rust = e_rust.max((ll.value - truth[i]).abs());
+        e_jax = e_jax.max((lik_jax[i] - truth[i]).abs());
+    }
+    let m = delta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let w: Vec<f64> = delta.iter().map(|d| (d - m).exp()).collect();
+    let sw: f64 = w.iter().sum();
+    let sw2: f64 = w.iter().map(|x| x * x).sum();
+    let eff = sw * sw / (n as f64 * sw2);
+    let dmax = delta.iter().fold(0.0f64, |a, d| a.max(d.abs()));
+    println!(
+        "{case} inference check over {n} draws: IS efficiency {eff:.8}, max |delta| {dmax:.3e}, \
+         max |ll_rust - ll_jax| {max_lik_diff:.3e}, max error vs truth: rust {e_rust:.3e}, summer4 {e_jax:.3e}"
+    );
+    let mut worst = 0.0f64;
+    for (s, x) in c.sites.iter().zip(&cols) {
+        let sd = post["sites"][s.as_str()]["sd"].as_f64().unwrap();
+        let mean = x.iter().sum::<f64>() / n as f64;
+        let wmean = w.iter().zip(x).map(|(a, b)| a * b).sum::<f64>() / sw;
+        let shift = (wmean - mean) / sd;
+        println!("  {s:<11} mean shift {shift:+.3e} sd (posterior sd {sd:.4e})");
+        worst = worst.max(shift.abs());
+        assert!(
+            shift.abs() <= 0.05,
+            "{case}/{s}: mean shift {shift} sd > 0.05"
+        );
+    }
+    println!("  worst |shift| {worst:.3e} sd");
+    assert!(eff >= 0.99, "{case}: IS efficiency {eff} < 0.99");
+}
+
+#[test]
+fn p9_linear_inference_is_unchanged() {
+    check("P9_linear");
+}
+
+#[test]
+fn p9_smooth_inference_is_unchanged() {
+    check("P9_smooth");
+}

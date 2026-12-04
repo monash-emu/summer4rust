@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Flow declarations, builder, actualization (L0-exact), lowering and tapes (forward and reverse) for summer4rust."
 
+[features]
+# Per-Instr-kind call counts and timers (tape::profile). Off by default; compiled out.
+tape-profile = []
+
 [dependencies]
 summer4-taxonomy = { path = "../summer4-taxonomy" }
 summer4-expr = { path = "../summer4-expr" }

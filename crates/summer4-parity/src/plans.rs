@@ -9,6 +9,7 @@ use summer4_model::{FlowModel, SavePlan};
 use summer4_taxonomy::Selector;
 
 use crate::models::*;
+use crate::p9::{BetaShape, beta, p9};
 use crate::{prop, sel};
 
 /// One ladder case: its name under `parity/refs/models`, the model and the full plan.
@@ -55,6 +56,18 @@ pub fn ladder_cases() -> Vec<LadderCase> {
             .with("compartments", comp(None))
             .with("progression_by_focus", flow_mass("progression"))
             .with("active_by_focus", comp(Some(sel(&stage, "active"))))
+    };
+    let p9_plan = |shape: BetaShape| {
+        SavePlan::everything()
+            .with("compartments", comp(None))
+            .with(
+                "beta_t",
+                Quantity::SavedExpr {
+                    expr: beta(shape).node().clone(),
+                    over: None,
+                },
+            )
+            .with("onset", flow_mass("onset"))
     };
     vec![
         LadderCase {
@@ -110,6 +123,16 @@ pub fn ladder_cases() -> Vec<LadderCase> {
             case: "P7",
             model: p7(),
             plan: SavePlan::everything().with("new_infections", flow_mass("infection")),
+        },
+        LadderCase {
+            case: "P9_linear",
+            model: p9(BetaShape::Linear, 16),
+            plan: p9_plan(BetaShape::Linear),
+        },
+        LadderCase {
+            case: "P9_smooth",
+            model: p9(BetaShape::Smooth, 16),
+            plan: p9_plan(BetaShape::Smooth),
         },
     ]
 }

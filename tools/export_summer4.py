@@ -33,6 +33,8 @@ import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import p9_model as p9m  # noqa: E402
 import summer4  # noqa: E402
 from summer4 import (  # noqa: E402
     Compartments,
@@ -469,16 +471,24 @@ TRUTH_ATOL = 1e-14
 REL_FLOOR = 1e-6
 
 
-def truth_backend(save_times: np.ndarray, t0: float, t1: float) -> Any:
+def truth_backend(save_times: np.ndarray, t0: float, t1: float, *, for_grad: bool = False) -> Any:
     """Dopri8 + PID(1e-12, 1e-14) that steps exactly onto every save time. (diffrax's Dopri8
     saves between steps with a cubic Hermite interpolant, about 1e-10 accurate, which would
-    otherwise be the limit of the truth.)"""
+    otherwise be the limit of the truth.)
+
+    ``for_grad=True`` differentiates with ``DirectAdjoint`` (backprop through the accepted
+    steps) instead of diffrax's default ``RecursiveCheckpointAdjoint``. Under the default, the
+    gradient through this PID solve is wrong by about 1% (P9_smooth d/d beta0 -736.26 against
+    -729.25 from central differences; the same model without ``step_ts`` gives -767.8), while
+    DirectAdjoint agrees with central differences to 1e-9 (card X3c). The values are unchanged.
+    """
     ts = np.unique(np.asarray(save_times, dtype=np.float64))
     ts = ts[(ts > t0) & (ts < t1)]
     ctrl = diffrax.PIDController(
         rtol=TRUTH_RTOL, atol=TRUTH_ATOL, step_ts=jnp.asarray(ts) if len(ts) else None
     )
-    return Diffrax(diffrax.Dopri8(), stepsize_controller=ctrl)
+    adjoint = diffrax.DirectAdjoint() if for_grad else None
+    return Diffrax(diffrax.Dopri8(), stepsize_controller=ctrl, adjoint=adjoint)
 
 
 def _cols(a: np.ndarray, timed: bool) -> np.ndarray:
@@ -493,14 +503,17 @@ def err_stats(
 ) -> dict[str, np.ndarray]:
     """Per flattened column (trailing axes row-major): max abs error, max relative error
     ``|err| / max(|truth|, REL_FLOOR * max_t |truth|)`` and, when ``rtol`` is given, the max of
-    ``|err| / (atol + rtol * |truth|)``."""
+    ``|err| / (atol + rtol * |truth|)``. Rows that are NaN in both (rolling warm-up) are skipped."""
     v, t = _cols(val, timed), _cols(truth, timed)
+    # NaN rows (the warm-up of a `rolling` output) must coincide and are left out.
+    if not np.array_equal(np.isnan(v), np.isnan(t)):
+        raise ValueError("value and truth have NaN in different places")
     err = np.abs(v - t)
-    scale = np.max(np.abs(t), axis=0)
+    scale = np.nanmax(np.abs(t), axis=0)
     rel = err / np.maximum(np.abs(t), REL_FLOOR * scale[None, :] + 1e-300)
-    out = {"max_abs": err.max(axis=0), "max_rel": rel.max(axis=0)}
+    out = {"max_abs": np.nanmax(err, axis=0), "max_rel": np.nanmax(rel, axis=0)}
     if rtol is not None:
-        out["env_ratio"] = (err / (atol + rtol * np.abs(t))).max(axis=0)
+        out["env_ratio"] = np.nanmax(err / (atol + rtol * np.abs(t)), axis=0)
     return out
 
 
@@ -1105,7 +1118,7 @@ def build_p7() -> Case:
 
     bm = make_bm()
     # Same model with a tight Dopri8 solve: the truth for the likelihood and its gradient.
-    bm_truth = make_bm(solver=truth_backend(np.arange(1.0, 60.0), 0.0, 60.0))
+    bm_truth = make_bm(solver=truth_backend(np.arange(1.0, 60.0), 0.0, 60.0, for_grad=True))
 
     def extra(case: Case, arrays: dict, meta: dict) -> None:
         names = list(bm.prior_names())
@@ -1151,8 +1164,8 @@ def build_p7() -> Case:
                 "grad": "L5.grad (points x sites): jax.grad of BayesianModel.log_likelihood "
                 "w.r.t. the draws",
                 "truth": "TRUTH.L5.{log_likelihood,grad}: the same at the same points with "
-                "run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14; TRUTH.L5.err_* are the "
-                "absolute differences from the default-tolerance values",
+                "run_kwargs solver=Dopri8, rtol 1e-12, atol 1e-14, adjoint=DirectAdjoint; "
+                "TRUTH.L5.err_* are the absolute differences from the default-tolerance values",
             },
         }
 
@@ -1172,6 +1185,232 @@ def build_p7() -> Case:
     return case
 
 
+# --------------------------------------------------------------------------------------------
+# P9: SEIR x age(16), heterogeneous mixing, random-walk beta(t) (docs/specs/p9-age16-random-walk.md)
+# --------------------------------------------------------------------------------------------
+
+_P9_CACHE: dict[str, Any] = {}
+
+
+def _p9_smooth_module() -> Any:
+    """ref `smooth.py` at the pinned commit (not vendored): $SMOOTH_PY, else $SUMMER4_REPO, else
+    downloaded."""
+    if "smooth" not in _P9_CACHE:
+        import os
+        import tempfile
+
+        import export_smooth
+
+        tmp = Path(tempfile.mkdtemp(prefix="p9smooth"))
+        path = export_smooth.fetch_smooth(
+            tmp, os.environ.get("SMOOTH_PY"), os.environ.get("SUMMER4_REPO")
+        )
+        _P9_CACHE["smooth"] = export_smooth.load_module(path)
+    return _P9_CACHE["smooth"]
+
+
+def _p9_attack(cm: Any, res: Any) -> float:
+    """Final R_total / N from the saved compartments."""
+    y = _arr(res["compartments"].values)[-1]
+    names = [p.name for p in cm.pmap.properties]
+    state = cm.pmap.properties[names.index("state")]
+    r_code = list(state.traits).index("R")
+    mask = np.asarray(cm.pmap.codes)[:, names.index("state")] == r_code
+    return float(y[mask].sum() / y.sum())
+
+
+def _p9_data() -> dict[str, Any]:
+    """Synthetic data from summer4 P9-linear at true_params() with the default solver."""
+    if "data" in _P9_CACHE:
+        return _P9_CACHE["data"]
+    cm = p9m.build_model(summer4, "linear").compile()
+    outputs = p9m.output_set(summer4)
+    plan = p9m.save_plan(summer4, outputs, "linear")
+    tp = p9m.true_params()
+    res = cm.run(tp, save=plan, **p9m.RUN_KWARGS)
+    ev = outputs.evaluate(res, tp)
+    obs_t = np.asarray(p9m.OBS_TIMES)
+    expected = {
+        g: np.asarray(ev[f"cases_{g}"].at_times(obs_t).values, dtype=np.float64).reshape(-1)
+        for g in p9m.GROUP_NAMES
+    }
+    obs = p9m.synth_data(expected)
+    attack = _p9_attack(cm, res)
+    mx = {g: float(expected[g].max()) for g in expected}
+    print(f"P9 data: attack fraction {attack:.4f}, max weekly cases {mx}")
+    if not (0.2 <= attack <= 0.9) or min(mx.values()) < 200.0:
+        raise RuntimeError(f"P9 data implausible: attack {attack}, max weekly cases {mx}")
+    _P9_CACHE["data"] = {"expected": expected, "obs": obs, "attack": attack, "max_weekly": mx}
+    return _P9_CACHE["data"]
+
+
+def _p9_beta_reference(variant: str, theta: dict[str, float]) -> tuple[np.ndarray, np.ndarray]:
+    """Plain-JAX beta(t) on t = 0, 0.25, ..., 210; no summer4 involved."""
+    t = np.arange(841) * 0.25
+    zs = [theta[f"rw_z_{k:02d}"] for k in range(1, p9m.N_KNOTS)]
+    xs = np.concatenate([[0.0], theta["rw_sigma"] * np.cumsum(zs)])
+    kt = jnp.asarray(p9m.KNOT_TIMES)
+    if variant == "linear":
+        x = jnp.interp(jnp.asarray(t), kt, jnp.asarray(xs))
+    else:
+        sm = _p9_smooth_module()
+        H = sm.Hermite(order=2, derivs=sm.centred)
+        ys = jnp.asarray(xs)
+        D = H.knot_derivatives(kt, ys)
+        x = jax.vmap(lambda tt: H(tt, kt, ys, D))(jnp.asarray(t))
+    return t, np.asarray(theta["beta0"] * jnp.exp(x), dtype=np.float64)
+
+
+def _l5_extra(points: dict[str, dict[str, float]], bm: Any, bm_truth: Any,
+              arrays: dict) -> list[str]:
+    """L5 log-likelihood and gradient at ``points`` (all sites scalar), default and truth solve."""
+    names = list(bm.prior_names())
+    lls, grads, t_lls, t_grads = [], [], [], []
+    for p in points.values():
+        draws = {n: jnp.asarray(p[n], dtype=jnp.float64) for n in names}
+        for model, ll_list, g_list in ((bm, lls, grads), (bm_truth, t_lls, t_grads)):
+            ll_list.append(float(model.log_likelihood(draws, strict=True)))
+            g = jax.grad(lambda d: model.log_likelihood(d, strict=True))(draws)
+            g_list.append([float(g[n]) for n in names])
+    arrays["L5.theta"] = np.asarray([[p[n] for n in names] for p in points.values()])
+    arrays["L5.log_likelihood"] = np.asarray(lls)
+    arrays["L5.grad"] = np.asarray(grads)
+    arrays["TRUTH.L5.log_likelihood"] = np.asarray(t_lls)
+    arrays["TRUTH.L5.grad"] = np.asarray(t_grads)
+    arrays["TRUTH.L5.err_log_likelihood"] = np.abs(np.asarray(lls) - np.asarray(t_lls))
+    arrays["TRUTH.L5.err_grad"] = np.abs(np.asarray(grads) - np.asarray(t_grads))
+    return names
+
+
+def _p9_array_spelling_check(points: dict, data: dict, lls: np.ndarray, grads: np.ndarray,
+                             names: list[str]) -> dict[str, Any]:
+    """Self-check 4: one array site `rw_z` (Item spelling) equals the 15 scalar sites."""
+    cm = p9m.build_model(summer4, "linear", array=True).compile()
+    bm = p9m.bayesian_model(summer4, cm, data["obs"], array=True)
+    zn = [f"rw_z_{k:02d}" for k in range(1, p9m.N_KNOTS)]
+    zi = [names.index(n) for n in zn]
+    rep: dict[str, Any] = {"points": []}
+    other = 0.0
+    for i, p in enumerate(points.values()):
+        draws = {n: jnp.asarray(p[n], dtype=jnp.float64) for n in bm.prior_names() if n != "rw_z"}
+        draws["rw_z"] = jnp.asarray([p[n] for n in zn], dtype=jnp.float64)
+        ll = float(bm.log_likelihood(draws, strict=True))
+        g = jax.grad(lambda d: bm.log_likelihood(d, strict=True))(draws)
+        ref_g = grads[i]
+        gz = np.asarray(g["rw_z"]).reshape(-1)
+        scale = float(np.max(np.abs(ref_g)))
+        if not np.isclose(ll, lls[i], rtol=1e-12, atol=0.0):
+            raise RuntimeError(f"array spelling: ll {ll} != {lls[i]}")
+        if not np.allclose(gz, ref_g[zi], rtol=1e-10, atol=1e-12 * scale):
+            raise RuntimeError(f"array spelling: grad rw_z differs: {gz} vs {ref_g[zi]}")
+        for n in names:
+            if n in zn:
+                continue
+            a, b = float(g[n]), ref_g[names.index(n)]
+            other = max(other, abs(a - b) / max(abs(b), 1e-12 * scale))
+            if not np.isclose(a, b, rtol=1e-10, atol=1e-12 * scale):
+                raise RuntimeError(f"array spelling: grad {n} differs: {a!r} vs {b!r} (point {i})")
+        rel = np.abs(gz - ref_g[zi]) / np.maximum(np.abs(ref_g[zi]), 1e-12 * scale)
+        rep["points"].append(
+            {"ll_rel_diff": abs(ll - lls[i]) / abs(lls[i]), "grad_rw_z_max_rel": float(rel.max()),
+             "grad_other_max_rel_so_far": other}
+        )
+    rep["passed"] = True
+    return rep
+
+
+_P9_CONSTANTS = (
+    "T0", "T1", "DT", "N_AGE", "SEED_TOTAL", "INCUBATION_RATE", "RECOVERY_RATE", "AGEING_RATE",
+    "SUSC_OLD", "N_KNOTS", "KNOT_TIMES", "OBS_TIMES", "R0_TRUE", "SIGMA_TRUE", "Z_TRUE",
+    "RHO_TRUE", "PHI_TRUE", "SUSC_YOUNG_TRUE", "DATA_SEED", "C_BG", "C_DIAG", "C_PC", "C_SCHOOL",
+    "INFECTIOUS_PERIOD",
+)
+
+
+def _p9_case(variant: str) -> Case:
+    name = f"P9_{variant}"
+    smooth_mod = _p9_smooth_module() if variant == "smooth" else None
+    data = _p9_data()
+    cm = p9m.build_model(summer4, variant, smooth_mod=smooth_mod).compile()
+    outputs = p9m.output_set(summer4)
+    plan = p9m.save_plan(summer4, outputs, variant, smooth_mod)
+    tp = p9m.true_params()
+    bm = p9m.bayesian_model(summer4, cm, data["obs"], outputs=outputs)
+    bm_truth = p9m.bayesian_model(
+        summer4, cm, data["obs"], outputs=outputs,
+        run_extra={"solver": truth_backend(np.arange(1.0, 210.0), 0.0, 210.0, for_grad=True)},
+    )
+
+    def extra(case: Case, arrays: dict, meta: dict) -> None:
+        points = p9m.L5_POINTS()
+        n = p9m.population(16)
+        C = p9m.contact_matrix(16)
+        MixingMatrix.validate(C, n)  # self-check 2
+        if not np.all(C.sum(axis=1) > 0):
+            raise RuntimeError("P9: non-positive contact row sum")
+        arrays["P9.mixing"] = C
+        arrays["P9.population"] = n
+        arrays["P9.knot_times"] = np.asarray(p9m.KNOT_TIMES)
+        names = _l5_extra(points, bm, bm_truth, arrays)
+        for g in p9m.GROUP_NAMES:
+            arrays[f"L5.obs.{g}.values"] = data["obs"][g]
+            arrays[f"L5.expected_at_true.{g}"] = data["expected"][g]
+        arrays["L5.obs_times"] = np.asarray(p9m.OBS_TIMES)
+        for pn, p in points.items():
+            t, v = _p9_beta_reference(variant, p)
+            arrays[f"BETA.{pn}.t"] = t
+            arrays[f"BETA.{pn}.values"] = v
+        # self-check 1
+        saved = arrays["L3.main.beta_t"].reshape(-1)
+        ref = arrays["BETA.truth.values"][::4]
+        beta_rel = float(np.max(np.abs(saved - ref) / np.abs(ref))) if saved.shape == ref.shape else np.inf
+        if beta_rel > 1e-13:
+            raise RuntimeError(f"{name}: beta_t saves differ from BETA reference (max rel {beta_rel})")
+        # self-check 3 ran while building the data (_p9_data)
+        spelling = None
+        if variant == "linear":  # self-check 4
+            spelling = _p9_array_spelling_check(
+                points, data, arrays["L5.log_likelihood"], arrays["L5.grad"], names
+            )
+        meta["p9"] = {
+            "variant": variant,
+            "constants": {k: _json(getattr(p9m, k)) for k in _P9_CONSTANTS},
+            "BETA0_TRUE": p9m.beta0_for_r0(p9m.R0_TRUE),
+            "R0_TRUE": p9m.R0_TRUE,
+            "attack_fraction": data["attack"],
+            "max_weekly_cases": data["max_weekly"],
+            "beta_t_vs_BETA_max_rel": beta_rel,
+            "generator": "tools/p9_model.py: contact_matrix (spec 1.3), population, beta0_for_r0",
+            "sites": names,
+            "L5_points": list(points),
+            "array_spelling_check": spelling,
+            "smooth_reference": None if variant == "linear" else
+            "summer4 + defer around smooth.py Hermite(order=2, derivs=centred) at fab4fa8",
+            "data": "np.random.default_rng(9): gamma(20, mu/20) -> poisson, per group in order; "
+            "expected = P9_linear cases_<g> at true_params, default solver",
+        }
+
+    return Case(
+        name,
+        "docs/specs/p9-age16-random-walk.md",
+        f"SEIR x age(16), 16x16 mixing (normalize none), random-walk beta(t), {variant} "
+        "interpolation of the log-rate between 16 knots; 3 NB2 targets by broad age group.",
+        cm,
+        [RunSpec("main", tp, 0.0, 1.0, t1=210.0, plan=plan, outputs=outputs, grads=True)],
+        extra,
+        bm=bm,
+        bm_truth=bm_truth,
+    )
+
+
+def build_p9_linear() -> Case:
+    return _p9_case("linear")
+
+
+def build_p9_smooth() -> Case:
+    return _p9_case("smooth")
+
+
 BUILDERS: dict[str, Callable[[], Case]] = {
     "P1": build_p1,
     "P2": build_p2,
@@ -1182,6 +1421,8 @@ BUILDERS: dict[str, Callable[[], Case]] = {
     "P6_proportionate": build_p6_proportionate,
     "P6_assortative": build_p6_assortative,
     "P7": build_p7,
+    "P9_linear": build_p9_linear,
+    "P9_smooth": build_p9_smooth,
 }
 
 
@@ -1225,12 +1466,66 @@ def export_case(name: str, out_root: Path) -> Path:
     return out
 
 
+TRUTH_L5_NOTE = (
+    "TRUTH.L5.{log_likelihood,grad}: the same model at the same points with run_kwargs "
+    "solver=Dopri8 (PID rtol 1e-12, atol 1e-14, step_ts at the save times) and "
+    "adjoint=DirectAdjoint. diffrax's default RecursiveCheckpointAdjoint gives a gradient wrong by "
+    "about 1% through this solve (card X3c); DirectAdjoint matches central differences of the "
+    "same log-likelihood to 1e-9. TRUTH.L5.err_* are the absolute differences from the "
+    "default-tolerance values."
+)
+
+
+def _l5_draws(name: str, bm: Any) -> list[dict[str, Any]]:
+    names = list(bm.prior_names())
+    if name == "P7":
+        return [{n: jnp.asarray(x, dtype=jnp.float64) for n in names} for x in (0.3, 0.5, 0.9)]
+    return [
+        {n: jnp.asarray(p[n], dtype=jnp.float64) for n in names}
+        for p in p9m.L5_POINTS().values()
+    ]
+
+
+def refresh_truth_l5(name: str, out_root: Path) -> None:
+    """Recompute only the ``TRUTH.L5.*`` arrays (and the meta notes that describe them) of an
+    existing export, leaving every other array and meta field as it is."""
+    case = BUILDERS[name]()
+    out = out_root / name
+    with np.load(out / "arrays.npz") as z:
+        arrays = {k: z[k] for k in z.files}
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    t_lls, t_grads = [], []
+    names = list(case.bm.prior_names())
+    for d in _l5_draws(name, case.bm):
+        t_lls.append(float(case.bm_truth.log_likelihood(d, strict=True)))
+        g = jax.grad(lambda x: case.bm_truth.log_likelihood(x, strict=True))(d)
+        t_grads.append([float(g[n]) for n in names])
+    old = arrays["TRUTH.L5.grad"]
+    arrays["TRUTH.L5.log_likelihood"] = np.asarray(t_lls, dtype=np.float64)
+    arrays["TRUTH.L5.grad"] = np.asarray(t_grads, dtype=np.float64)
+    arrays["TRUTH.L5.err_log_likelihood"] = np.abs(arrays["L5.log_likelihood"] - np.asarray(t_lls))
+    arrays["TRUTH.L5.err_grad"] = np.abs(arrays["L5.grad"] - np.asarray(t_grads))
+    if name == "P7":
+        meta["l5"]["keys"]["truth"] = TRUTH_L5_NOTE
+    else:
+        meta["p9"]["truth_l5"] = TRUTH_L5_NOTE
+    np.savez(out / "arrays.npz", **arrays)
+    with open(out / "meta.json", "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1)
+        fh.write("\n")
+    print(f"{name}: TRUTH.L5 refreshed; max |new - old| grad "
+          f"{np.abs(arrays['TRUTH.L5.grad'] - old).max():.4g}")
+    print(f"{name}: old grad {old.tolist()}\n{name}: new grad {arrays['TRUTH.L5.grad'].tolist()}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--all", action="store_true", help="export every case")
     ap.add_argument("--case", action="append", default=[], help="case name (repeatable)")
     ap.add_argument("--out", type=Path, default=OUT_ROOT, help="output root")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--truth-l5", action="store_true",
+                    help="only recompute TRUTH.L5.* of the --case cases (P7, P9_*) in place")
     args = ap.parse_args()
     if args.list:
         print("\n".join(BUILDERS))
@@ -1239,7 +1534,10 @@ def main() -> int:
     if not names:
         ap.error("give --all or --case NAME")
     for n in names:
-        export_case(n, args.out)
+        if args.truth_l5:
+            refresh_truth_l5(n, args.out)
+        else:
+            export_case(n, args.out)
     return 0
 
 

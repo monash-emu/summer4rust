@@ -169,9 +169,10 @@ class BayesianModel:
         self.likelihood = likelihood
         self.run_kwargs = run_kwargs
         paths: list[tuple[str, ...]] = [tuple(p) for p in compiled.param_names()]
-        # Only prior-valued likelihood scales add parameters (`Param(name)` in a closed root);
-        # a prior the model never reads is an unused sample site, as in summer4.
-        for s in sites[len(priors) :]:
+        # Every prior site is a candidate free parameter: the model reads some, the outputs
+        # (`Param("rho")` in an `OutputSet`) and prior-valued likelihood scales read others. A
+        # prior nothing reads is an unused sample site, as in summer4: the builder drops it.
+        for s in sites:
             if (s.name,) not in paths:
                 paths.append((s.name,))
         from ._native import build_problem
@@ -183,6 +184,7 @@ class BayesianModel:
             fixed=self.fixed_params,
             y0=y0,
             free=paths,
+            drop_unused_free=True,
             export="loglik" if likelihood == "rust" else "targets",
             **run_kwargs,
         )

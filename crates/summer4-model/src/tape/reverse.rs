@@ -18,6 +18,9 @@ impl Tape {
     /// Run the reverse sweep. `ws` holds the forward values; `adj` is seeded at the outputs.
     pub fn reverse(&self, ws: &[f64], adj: &mut [f64]) {
         for ins in self.instrs.iter().rev() {
+            #[cfg(feature = "tape-profile")]
+            super::profile::timed(ins, true, || self.reverse_one(ins, ws, adj));
+            #[cfg(not(feature = "tape-profile"))]
             self.reverse_one(ins, ws, adj);
         }
     }

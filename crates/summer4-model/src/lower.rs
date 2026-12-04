@@ -907,6 +907,21 @@ impl<'a> Lowerer<'a> {
                         name: name.to_string(),
                     })?
             }
+            Node::Item { arg, index } => {
+                let a = self.lower(arg)?;
+                let chunk = self.kind_len(&kind);
+                match &a.konst {
+                    Some(k) => Val::lit(&k[index * chunk..(index + 1) * chunk], kind),
+                    None => {
+                        let src = Slot {
+                            off: a.slot.off + (index * chunk) as u32,
+                            len: chunk as u32,
+                        };
+                        let out = self.em(a.stage).copy(src);
+                        Val::at(a.stage, out, kind)
+                    }
+                }
+            }
             Node::Where { cond, then, else_ } => {
                 let c = self.lower_cond(cond)?;
                 let a = self.lower(then)?;

@@ -22,7 +22,7 @@ MODES = ("foreground", "background", "worktree")
 # Fields refreshed from transcripts on every extract; everything else is hand-set and preserved.
 AUTO_FIELDS = ("parent", "parallel_group", "agent_type", "model", "mode",
                "started", "ended", "status", "tool_calls", "tokens", "outputs")
-FIELD_ORDER = ("id", "kind", "parent", "parallel_group", "title", "agent_type", "model", "mode",
+FIELD_ORDER = ("id", "kind", "parent", "parallel_group", "phase", "title", "agent_type", "model", "mode",
                "started", "ended", "status", "tool_calls", "tokens", "outputs", "commits", "summary")
 WRITE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
                "NotebookEdit": "notebook_path"}
@@ -321,6 +321,23 @@ def children_map(nodes: dict[str, dict]) -> dict[str | None, list[str]]:
     return kids
 
 
+def phase_groups(ids: list[str], nodes: dict[str, dict]) -> list[tuple[str | None, list[str]]]:
+    """Split sibling ids by their hand-set `phase`, phases ordered by first start."""
+    groups: dict[str | None, list[str]] = {}
+    for i in ids:
+        groups.setdefault(nodes[i].get("phase"), []).append(i)
+    return list(groups.items())
+
+
+def parallel_groups(ids: list[str], nodes: dict[str, dict]) -> tuple[list[str], dict[str, list[str]]]:
+    groups: dict[str, list[str]] = {}
+    singles = []
+    for c in ids:
+        g = nodes[c].get("parallel_group")
+        (groups.setdefault(g, []) if g else singles).append(c)
+    return singles, groups
+
+
 def safe(i: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", i)
 
@@ -347,12 +364,8 @@ def render_mermaid(nodes: dict[str, dict], subjects: dict[str, str]) -> str:
         shape = ('[["{}"]]' if n["kind"] == "session" else '["{}"]' if n["kind"] == "subagent" else '("{}")')
         out.append(f'{indent}{safe(nid)}{shape.format(mlabel(n))}')
 
-    def walk(parent: str | None, indent: str):
-        groups: dict[str, list[str]] = collections.defaultdict(list)
-        singles = []
-        for c in kids.get(parent, []):
-            g = nodes[c].get("parallel_group")
-            (groups[g] if g else singles).append(c)
+    def emit_group(ids: list[str], indent: str):
+        singles, groups = parallel_groups(ids, nodes)
         for c in singles:
             emit(c, indent)
         for g, members in groups.items():
@@ -360,7 +373,16 @@ def render_mermaid(nodes: dict[str, dict], subjects: dict[str, str]) -> str:
             for c in members:
                 emit(c, indent + "  ")
             out.append(f"{indent}end")
-        for c in singles + [m for ms in groups.values() for m in ms]:
+
+    def walk(parent: str | None, indent: str):
+        for ph, ids in phase_groups(kids.get(parent, []), nodes):
+            if ph:
+                out.append(f'{indent}subgraph PH_{safe(ph)}["{ph.replace(chr(34), chr(39))}"]')
+                emit_group(ids, indent + "  ")
+                out.append(f"{indent}end")
+            else:
+                emit_group(ids, indent)
+        for c in kids.get(parent, []):
             if parent is not None:
                 edges.append(f"{safe(parent)} --> {safe(c)}")
             walk(c, indent)
@@ -388,12 +410,8 @@ def render_dot(nodes: dict[str, dict], subjects: dict[str, str]) -> str:
         shape = {"session": "box3d", "subagent": "box", "workflow": "hexagon"}.get(n["kind"], "ellipse")
         out.append(f'{indent}{safe(nid)} [shape={shape}, label="{label(n)}"];')
 
-    def walk(parent, indent):
-        groups: dict[str, list[str]] = collections.defaultdict(list)
-        singles = []
-        for c in kids.get(parent, []):
-            g = nodes[c].get("parallel_group")
-            (groups[g] if g else singles).append(c)
+    def emit_group(ids, indent):
+        singles, groups = parallel_groups(ids, nodes)
         for c in singles:
             emit(c, indent)
         for g, members in groups.items():
@@ -401,7 +419,17 @@ def render_dot(nodes: dict[str, dict], subjects: dict[str, str]) -> str:
             for c in members:
                 emit(c, indent + "  ")
             out.append(f"{indent}}}")
-        for c in singles + [m for ms in groups.values() for m in ms]:
+
+    def walk(parent, indent):
+        for ph, ids in phase_groups(kids.get(parent, []), nodes):
+            if ph:
+                ph_label = ph.replace('"', "'")
+                out.append(f'{indent}subgraph cluster_PH_{safe(ph)} {{ label="{ph_label}"; style=rounded;')
+                emit_group(ids, indent + "  ")
+                out.append(f"{indent}}}")
+            else:
+                emit_group(ids, indent)
+        for c in kids.get(parent, []):
             if parent is not None:
                 edges.append(f"{safe(parent)} -> {safe(c)};")
             walk(c, indent)
@@ -574,10 +602,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status")
     p.add_argument("--summary")
 
+    p = sub.add_parser("annotate", help="set hand-kept fields (phase, title, summary) on existing nodes")
+    p.add_argument("--ids", nargs="+", required=True)
+    p.add_argument("--phase", help="phase label; an empty string clears it")
+    p.add_argument("--title")
+    p.add_argument("--summary", nargs="+", help="repo-relative session summary path(s)")
+
     sub.add_parser("link", help="fill commits from `Provenance:` git trailers")
 
     p = sub.add_parser("render", help="render graph")
-    p.add_argument("--format", choices=("mermaid", "dot", "html"), default="mermaid")
+    p.add_argument("--format", choices=("mermaid", "dot", "html", "report"), default="mermaid")
     p.add_argument("--out")
 
     sub.add_parser("check", help="validate graph.jsonl")
@@ -618,6 +652,23 @@ def main(argv: list[str] | None = None) -> int:
         old = nodes.get(a.id, {})
         nodes[a.id] = {**old, **{k: v for k, v in fresh.items() if v not in (None, {}, []) or k not in old}}
         save_graph(graph, nodes)
+    elif a.cmd == "annotate":
+        nodes = load_graph(graph)
+        missing = [i for i in a.ids if i not in nodes]
+        if missing:
+            raise SystemExit(f"not in graph: {', '.join(missing)}")
+        for i in a.ids:
+            n = nodes[i]
+            if a.phase is not None:
+                if a.phase:
+                    n["phase"] = scrub(a.phase, repo)
+                else:
+                    n.pop("phase", None)
+            if a.title:
+                n["title"] = scrub(a.title, repo)
+            if a.summary:
+                n["summary"] = a.summary[0] if len(a.summary) == 1 else list(a.summary)
+        save_graph(graph, nodes)
     elif a.cmd == "link":
         nodes = load_graph(graph)
         n = link_commits(nodes, repo)
@@ -627,7 +678,16 @@ def main(argv: list[str] | None = None) -> int:
         nodes = load_graph(graph)
         link_commits(nodes, repo)  # in-memory only, so output is current
         subjects = commit_subjects(repo, nodes)
-        text = {"mermaid": render_mermaid, "dot": render_dot, "html": render_html}[a.format](nodes, subjects)
+        if a.format == "report":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from report import render_report
+            text = render_report(nodes, subjects, repo)
+        else:
+            text = {"mermaid": render_mermaid, "dot": render_dot, "html": render_html}[a.format](nodes, subjects)
+        if a.out and a.format == "mermaid" and a.out.endswith(".md"):
+            text = ("# Provenance graph\n\nGenerated by `tools/provenance/provenance.py render --format mermaid "
+                    "--out provenance/graph.md`. Sessions and agents are grouped by phase, then by parallel "
+                    "launch; dotted edges lead to commits.\n\n```mermaid\n" + text + "```\n")
         if a.out:
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             Path(a.out).write_text(text, encoding="utf-8")

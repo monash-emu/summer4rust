@@ -391,6 +391,20 @@ fn infer_uncached(node: &Node, cx: &KindCtx, memo: &mut KindMemo) -> Result<Kind
                 });
             }
         },
+        Item { arg, index } => match infer(arg, cx, memo)? {
+            Kind::Array(shape) if *index < shape[0] => Kind::array(&shape[1..]),
+            Kind::Array(shape) => {
+                return Err(ExprError::ItemIndex {
+                    index: *index,
+                    len: shape[0],
+                });
+            }
+            other => {
+                return Err(ExprError::ItemOnNonArray {
+                    kind: other.to_string(),
+                });
+            }
+        },
         Saved(_) => return Err(ExprError::PostKind { node: "Saved" }),
         OutputRef(_) => return Err(ExprError::PostKind { node: "OutputRef" }),
         PostOp { .. } => return Err(ExprError::PostKind { node: "PostOp" }),

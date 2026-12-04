@@ -48,7 +48,9 @@ JAX_PLATFORMS = "cpu"
 parity-ref = { cmd = "python parity/solver_refs.py && python tools/export_summer4.py --all && python tools/export_special.py && python tools/export_posterior.py", description = "Regenerate every parity reference (solver, summer4 model exports, special functions, P7 posterior)" }
 special-ref = { cmd = "python tools/export_special.py", description = "Regenerate parity/refs/special.npz (JAX/numpyro special functions and likelihood kernels)" }
 posterior-ref = { cmd = "python tools/export_posterior.py", description = "Regenerate parity/refs/posterior/P7.json (summer4 numpyro NUTS on P7, about 2 minutes)" }
+posterior-p9-smoke = { cmd = "python tools/export_posterior.py --case P9_linear --smoke", description = "Smoke run of the P9 posterior exporter (1 chain, 20 warmup, 20 draws; prints ms per gradient and an extrapolated full-run time; writes nothing)" }
 smooth-ref = { cmd = "python tools/export_smooth.py", description = "Regenerate parity/refs/smooth from summer4 smooth.py at the pinned commit (set SUMMER4_REPO or SMOOTH_PY, else it downloads it)" }
+parity-ref-p9 = { cmd = "python tools/export_summer4.py --case P9_linear --case P9_smooth", description = "Regenerate the P9 model references (linear and smooth; set SMOOTH_PY or SUMMER4_REPO for smooth.py, else it downloads it), 4-8 minutes" }
 parity-check = { cmd = "pytest parity/tests -q", description = "Sanity tests over the parity references and exporter" }
 
 # --- Enzyme probe (lane F) ---------------------------------------------------------------------
@@ -90,7 +92,11 @@ stubtest = { cmd = "python -m mypy.stubtest summer4rust --allowlist crates/summe
 [feature.pyparity.tasks]
 test-py-parity = { cmd = "pytest crates/summer4-py/tests -q -m 'jax or summer4'", depends-on = ["develop"], description = "Live comparison with summer4 and the JAX bridge" }
 calibrate-p7 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p7.py -q -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P7 through Rust; about 2 minutes" }
+test-p9-l5 = { cmd = "pytest crates/summer4-py/tests/test_p9_l5.py -q -s -m jax", depends-on = ["develop"], description = "P9 L5 value and gradient through the Python layer and the JAX bridge, both variants" }
+calibrate-p9 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p9.py -q -s -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P9 (linear, smooth) through Rust, 600+800 draws; 30-70 min per variant (-k smooth or -k linear selects one; P9_SMOKE=1 for a 20+20 smoke run)" }
 bench-p7 = { cmd = "python crates/summer4-py/bench/bench_p7.py", description = "P7 timing, Rust vs summer4 (run with LAPTOP_BENCH=1)" }
+
+bench-p9 = { cmd = "python crates/summer4-py/bench/bench_p9.py", description = "P9 timing and scaling, Rust vs summer4 (run with LAPTOP_BENCH=1 after develop; pass --smoke for a quick non-bench check; 10-15 min)" }
 
 [environments]
 parity = { features = ["parity"], no-default-feature = true }

@@ -85,6 +85,15 @@ impl<S: Stage> Expr<S> {
         })
     }
 
+    /// Element `index` of this array along its first axis (summer4's `Item(expr, index)`).
+    /// An out-of-range index or a non-array value is reported when the kind is inferred.
+    pub fn item(&self, index: usize) -> Expr<S> {
+        Expr::from_parts(Node::Item {
+            arg: self.node.clone(),
+            index,
+        })
+    }
+
     /// `exp(x)`.
     pub fn exp(&self) -> Expr<S> {
         self.unary(UnaryOp::Exp)

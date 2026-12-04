@@ -196,6 +196,49 @@ Written by `tools/export_posterior.py`: summer4's own numpyro NUTS on P7 (4 chai
 500 warmup, 1000 draws, `PRNGKey(0)`, default tree depth). Per site: `mean`, `sd`, `q05`, `q50`,
 `q95`, `ess`, `mcse_mean`, `r_hat`; plus divergences and wall time.
 
+## P9 model references: `refs/models/P9_linear/`, `refs/models/P9_smooth/`
+
+SEIR x age(16), 16x16 heterogeneous mixing (`normalize="none"`), a random-walk transmission rate
+`beta(t) = beta0 exp(x(t))` at 16 knots (every 14 days, `x_0 = 0`, 15 non-centred innovations
+`rw_z_01 ... rw_z_15`, scale `rw_sigma`); `P9_linear` interpolates `x` linearly, `P9_smooth` with
+Hermite order 2, rule `centred`. Spec: `docs/specs/p9-age16-random-walk.md`. The model is defined once
+in `tools/p9_model.py` (constants, contact-matrix generator, model builders, priors, targets), written
+for summer4 and reusable by summer4rust's Python. summer4 v0.3.0a6 has no Hermite, so the smooth
+reference defers to smooth.py's `Hermite` (pinned commit `fab4fa8`, loaded from `$SMOOTH_PY`, a clone
+named by `$SUMMER4_REPO`, or downloaded; not vendored). Python inside the *reference* model is allowed;
+decision 0003 binds summer4rust only.
+
+Run: `scripts/laptop.sh -e parity parity-ref-p9` (also part of `parity-ref`). One run `main` at
+`true_params()` (20 sites, 0..210 days, 211 daily saves: `compartments`, `beta_t` = `beta(t)`
+itself, `onset` flow mass), with every key of the ladder above (L0-L4, truth solves with Dopri8 that
+step onto every knot, `L5.main.saves_grad.*` and `outputs_grad.*` for all 20 parameters), plus:
+
+| Key / meta | Content |
+|---|---|
+| `P9.mixing` (16 x 16), `P9.population` (16), `P9.knot_times` (16) | generator outputs, to check the Rust generator (<= 4 ulp) |
+| `L5.theta` (3 x 20), `meta.p9.sites`, `meta.p9.L5_points` | the points `truth`, `near`, `prior_median`; site order = `BayesianModel.prior_names()` |
+| `L5.log_likelihood` (3), `L5.grad` (3 x 20) | `bm.log_likelihood(draws, strict=True)` and its `jax.grad`, default solver |
+| `TRUTH.L5.log_likelihood`, `.grad`, `.err_log_likelihood`, `.err_grad` | the same with `solver=truth_backend(arange(1, 210), 0, 210)` |
+| `L5.obs.<g>.values`, `L5.obs_times`, `L5.expected_at_true.<g>` | data, `<g>` in `0_19`, `20_59`, `60p`; `L5.obs_times` = weeks 7, 14, ..., 210 |
+| `BETA.<point>.t` (841), `BETA.<point>.values` | plain-JAX `beta(t)` on `t = 0, 0.25, ..., 210` at each L5 point (no summer4): `beta0 exp(jnp.interp(...))`, or smooth.py's `Hermite(2, centred)`. `beta_t` saves match it at integer `t` (rtol 1e-13, checked) |
+| `meta.p9` | constants, `BETA0_TRUE`, `R0_TRUE`, attack fraction, maximum weekly cases per group, the array-spelling check result |
+
+**Data rule.** `expected[g]` = `cases_<g>` of summer4 P9-linear at `true_params()` (default solver)
+at the observation weeks; then `rng = default_rng(9)` and, per group in order,
+`obs[g] = rng.poisson(rng.gamma(20, expected[g] / 20))`. Both cases carry the same data (generated
+once from P9-linear). `cases_<g>` = `rho` x the 7-day rolling sum of the trapezoid integral of the
+`onset` edges into age group `<g>`. `rho` multiplies the integrated onsets *before* the rolling sum
+(`(integrate_intervals() * rho).rolling(7, "sum")`, the same values as the spec's `rolling(...) * rho`):
+summer4 v0.3.0a6 returns a NaN gradient for a `Param` multiplied after `rolling` (NaN warm-up rows times a
+zero cotangent), and the `L5` gradient of `rho` must be finite. The Rust output pipeline should
+multiply by `rho` at the same place. Reference sizes: about 0.45 MB `arrays.npz` per case.
+
+**Self-checks** (the exporter raises on failure): (1) `beta_t` saves equal `BETA.truth.values` at
+integer `t` to rtol 1e-13; (2) `MixingMatrix.validate(C, N)` passes, row sums positive; (3) the data are
+plausible (final `R/N` in [0.2, 0.9], max weekly cases >= 200 per group); (4) P9-linear only: the array
+spelling (one site `rw_z`, `Item(Param("rw_z"), j)`) gives the same log-likelihood (rtol 1e-12) and
+gradient (rtol 1e-10) as the 15 scalar sites at the 3 points.
+
 ## Reproducibility
 
 Two runs of the same exporter agree to rounding, not bitwise: XLA's CPU reductions are not

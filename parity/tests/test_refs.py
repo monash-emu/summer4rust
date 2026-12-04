@@ -150,7 +150,7 @@ def test_model_export_wellformed(path):
         for o in run["outputs"]:
             a = arrays[f"{o['level']}.{pre}{o['key']}"]
             assert list(a.shape) == o["shape"]
-            assert np.all(np.isfinite(a))
+            assert _finite_after_warmup(a)
         if run["accepted_ts"].get("key"):
             assert run["accepted_ts"]["verified_same_step_sequence"] is True
             bounds = arrays[run["accepted_ts"]["key"]]
@@ -293,6 +293,16 @@ def test_posterior_p7():
         assert bad not in text
 
 
+
+def _finite_after_warmup(a) -> bool:
+    """All finite, except a leading block of all-NaN rows (the warm-up of a `rolling` output)."""
+    a = np.asarray(a)
+    if a.ndim == 0:
+        return bool(np.isfinite(a))
+    rows = np.isnan(a).reshape(a.shape[0], -1).all(axis=1)
+    k = int(np.argmin(rows)) if not rows.all() else a.shape[0]
+    return k < a.shape[0] and not rows[k:].any() and bool(np.all(np.isfinite(a[k:])))
+
 # ---- card X2: high-accuracy truth, arbitrary-precision special functions, P7 draws -------------
 # Decision 0005: both implementations are scored against these, not against each other.
 
@@ -355,7 +365,7 @@ def test_model_truth(path):
             for key, stats in tr[kind].items():
                 truth = a[f"TRUTH.{name}.{kind}.{key}"]
                 val = a[f"{level}.{name}.{key}"]
-                assert truth.shape == val.shape and np.all(np.isfinite(truth))
+                assert truth.shape == val.shape and _finite_after_warmup(truth)
                 timed = f"{level}.{name}.{key}.times" in a.files
                 st = es.err_stats(
                     val, truth, timed,
@@ -445,3 +455,67 @@ def test_p7_draws():
     assert np.abs(a["logp_lik"] - a["logp_lik_truth"]).max() < 1e-3
     ref = json.loads((REFS / "posterior" / "P7.json").read_text())["sites"]["contact_rate"]
     assert abs(a["contact_rate"].mean() - ref["mean"]) < 0.2 * ref["sd"]
+
+
+# ---- card X3b: P9 posteriors (summer4 NUTS) -------------------------------------------------
+
+P9_CASES = ("P9_linear", "P9_smooth")
+P9_SITES = ["beta0", "rw_sigma"] + [f"rw_z_{k:02d}" for k in range(1, 16)] + [
+    "rho", "susc_young", "nb_phi"
+]
+
+
+@pytest.mark.parametrize("case", P9_CASES)
+def test_posterior_p9(case):
+    path = REFS / "posterior" / f"{case}.json"
+    if not path.exists():
+        pytest.skip(f"posterior/{case}.json not generated")
+    text = path.read_text()
+    ref = json.loads(text)
+    assert ref["case"] == case
+    st = ref["settings"]
+    assert st["dense_mass"] is True and st["rng_key"] == "PRNGKey(0)"
+    assert st["num_chains"] == 4 and st["max_tree_depth"] == 8
+    assert ref["num_draws"] == st["num_chains"] * st["num_samples"]
+    assert list(ref["sites"]) == P9_SITES and list(ref["true_params"]) == P9_SITES
+    for name, s in ref["sites"].items():
+        assert set(s) == {"mean", "sd", "q05", "q50", "q95", "ess", "mcse_mean", "r_hat"}, name
+        assert s["q05"] < s["q50"] < s["q95"] and s["sd"] > 0 and s["mcse_mean"] > 0, name
+        assert s["ess"] > 0 and np.isfinite(s["r_hat"]), name
+    # the global parameters sit inside the posterior
+    for name in ("beta0", "rho", "susc_young"):
+        s = ref["sites"][name]
+        assert s["q05"] - 3 * s["sd"] < ref["true_params"][name] < s["q95"] + 3 * s["sd"], name
+    assert ref["divergences"] == sum(ref["divergences_per_chain"])
+    assert 1 <= ref["mean_num_steps"] <= 2 ** st["max_tree_depth"] - 1
+    assert 0 <= ref["max_tree_depth_hits"] <= ref["num_draws"]
+    assert ref["wall_time_s"] > 0 and ref["ms_per_gradient"] > 0 and ref["ms_per_gradient_sampling"] > 0
+    m = ref["mixing"]
+    assert m["worst_r_hat"] == max(s["r_hat"] for s in ref["sites"].values())
+    assert m["worst_ess"] == min(s["ess"] for s in ref["sites"].values())
+    assert m["ok"] == (
+        m["worst_r_hat"] < 1.02 and m["worst_ess"] > 200 and ref["divergences"] <= 0.01 * ref["num_draws"]
+    )
+    for bad in ("/Users/", "/home/", "/private/", ".pixi", "C:\\"):
+        assert bad not in text
+
+
+@pytest.mark.parametrize("case", P9_CASES)
+def test_p9_draws(case):
+    path = REFS / "posterior" / f"{case}_draws.npz"
+    if not path.exists():
+        pytest.skip(f"posterior/{case}_draws.npz not generated")
+    a = np.load(path)
+    n = len(a["chain"])
+    assert 0 < n <= 1000
+    for k in (*P9_SITES, "draw", "logp_prior", "logp_lik", "logp_jax", "logp_lik_truth"):
+        assert a[k].shape == (n,) and np.all(np.isfinite(a[k])), k
+    np.testing.assert_allclose(a["logp_jax"], a["logp_prior"] + a["logp_lik"], rtol=0, atol=1e-9)
+    assert "Jacobian" in str(a["definition"])
+    assert np.all(a["rw_sigma"] > 0) and np.all((a["rho"] > 0) & (a["rho"] < 1))
+    assert np.all(a["beta0"] > 0) and np.all(a["susc_young"] > 0) and np.all(a["nb_phi"] > 0)
+    # the tight-solver likelihood differs from the default by far less than a nat
+    assert np.abs(a["logp_lik"] - a["logp_lik_truth"]).max() < 0.5
+    ref = json.loads((REFS / "posterior" / f"{case}.json").read_text())["sites"]
+    for name in ("beta0", "rho", "susc_young"):
+        assert abs(a[name].mean() - ref[name]["mean"]) < 0.3 * ref[name]["sd"], name

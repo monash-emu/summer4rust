@@ -19,6 +19,8 @@ use summer4_model::{
 use summer4_parity::equivalence::{Envelope, JaxError, assert_equivalent};
 use summer4_parity::models::p2;
 use summer4_parity::npz::*;
+use summer4_parity::outputs::tsit5_run;
+use summer4_parity::p9::{BetaShape, beta, p9};
 use summer4_parity::plans::{comp, ladder_cases};
 use summer4_solve::{Method, Status, StepControl};
 
@@ -219,6 +221,76 @@ fn l3_p6() {
 #[test]
 fn l3_p7() {
     check_case("P7");
+}
+
+#[test]
+fn l3_p9() {
+    check_case("P9_linear");
+    check_case("P9_smooth");
+}
+
+/// `BETA.<point>.{t,values}`: the transmission rate against plain JAX on `t = 0, 0.25, ..., 210`
+/// at each L5 point, rtol 1e-13. Only `beta_t` is saved, so the check depends on time and the
+/// parameters alone and no solver error enters.
+#[test]
+fn p9_beta_matches_plain_jax() {
+    for shape in [BetaShape::Linear, BetaShape::Smooth] {
+        let case = shape.case();
+        let Some((meta, mut npz)) = open_case(case) else {
+            continue;
+        };
+        let sites: Vec<String> = meta["p9"]["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let points: Vec<String> = meta["p9"]["L5_points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let theta = flat(&mut npz, "L5.theta");
+        assert_eq!(theta.len(), points.len() * sites.len());
+        let cm = p9(shape, 16).compile(&CompileOptions::default()).unwrap();
+        let (spec, _) = tsit5_run(&meta["runs"][0]);
+        let quantity = Quantity::SavedExpr {
+            expr: beta(shape).node().clone(),
+            over: None,
+        };
+        for (i, point) in points.iter().enumerate() {
+            let ts = flat(&mut npz, &format!("BETA.{point}.t"));
+            let want = flat(&mut npz, &format!("BETA.{point}.values"));
+            let vals: ParamValues = sites
+                .iter()
+                .zip(&theta[i * sites.len()..(i + 1) * sites.len()])
+                .map(|(k, v)| (ParamPath::from_name(k), NdArray::scalar(*v)))
+                .collect();
+            let plan = SavePlan::everything().with_ts("beta_t", quantity.clone(), &ts);
+            let sm = cm.plan_saves(&plan, &PlanOptions::default()).unwrap();
+            let p = sm.params().flatten(&vals, ExtraParams::Ignore).unwrap();
+            let prep = sm.prepare(&p, None).unwrap();
+            let res = sm.run(&prep, &spec).unwrap();
+            assert_eq!(res.status, Status::Success, "{case}/{point}");
+            let got = &res.saves["beta_t"];
+            assert_eq!(got.values.len(), want.len());
+            let mut worst = 0.0_f64;
+            for (k, (g, w)) in got.values.iter().zip(&want).enumerate() {
+                let rel = (g - w).abs() / w.abs();
+                assert!(
+                    rel <= 1e-13,
+                    "{case}/{point}: beta(t = {}) = {g:e} vs {w:e} (rel {rel:e})",
+                    ts[k]
+                );
+                worst = worst.max(rel);
+            }
+            println!(
+                "BETA {case}/{point}: {} points, max rel {worst:.2e}",
+                want.len()
+            );
+        }
+    }
 }
 
 // ---- the save schedule -----------------------------------------------------------------------

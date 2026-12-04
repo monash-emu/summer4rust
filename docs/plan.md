@@ -103,6 +103,10 @@ numpyro through the Rust model, with a measured speed-up over JAX reported.
 ### Phase 4: scale and performance
 
 - P8 (`benchmarks/tb_scale.py`, 160 compartments, about 790 edges, time-varying mixing).
+- **P9, done (branch `phase2/p9-age16`).** SEIR x age(16), 16x16 mixing, a random walk on beta (linear
+  and smooth Hermite). It is equivalent under 0005 and calibrates with numpyro through summer4rust, 2.1x
+  to 2.7x faster than summer4's NUTS. Results are in `docs/results/p9-age16.md`; the spec is
+  `docs/specs/p9-age16-random-walk.md`.
 - AD comparison on the same model: per-instruction VJP vs `num-dual` vs Enzyme (ns per VJP,
   ms per gradient, compile time, correctness over 10^5 calls).
 - Ensemble lanes (SIMD across parameter sets), allocation and profiling passes.
@@ -138,3 +142,20 @@ trailer. See [../provenance/README.md](../provenance/README.md).
 - `build_problem` (Python) leaks each native `Problem` (`Box::leak`) so cached tapes can borrow it.
   That's fine for one calibration but leaks memory if many problems are built. Hold it in an `Arc` instead.
 - Run the strict P7 bench when the laptop is awake: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p7`.
+- **Jump times (card S-J) for kinked inputs, found on P9-linear.** At the run tolerance both
+  libraries' gradients are about 1e-3 off the exact gradient there, and NUTS through summer4rust
+  diverged on 1.22% of draws against summer4's 0.53% at the same settings. The likely cause is that
+  summer4rust's discrete adjoint holds the accepted step times fixed while JAX also differentiates
+  through the step-size controller, so at a kink summer4rust's gradient is slightly inconsistent with
+  its own log-density. This is a hypothesis. Passing the knots as jump times (D14) should remove both
+  effects; re-run P9-linear's gradient and NUTS checks when it lands.
+- **diffrax's default adjoint is inexact at tight tolerances.** `jax.grad` through
+  `RecursiveCheckpointAdjoint` on a PID Dopri8 solve at rtol 1e-12 was up to 1% wrong on P9-smooth
+  (card X3c); `DirectAdjoint` matches finite differences to about 1e-9. The exporter's truth
+  gradients now use `DirectAdjoint`. Worth reporting upstream (diffrax or summer4) once there is a
+  minimal reproducer.
+- **Fewer, longer tape instructions (P9P, B9).** A P9 gradient executes about 50 000 mostly
+  one-element instructions. Native cost grows near-linearly with states (slope 0.96 against summer4's
+  0.64), so for one gradient call summer4 is about 1.5x faster at 64 states. Vectorise the per-state
+  scalar chains in the lowering and fuse the per-stage sequences, then re-run `bench-p9`.
+- A clean strict rerun of `bench-p9`: the B9 numbers are indicative (exit 76, then no quiet window).

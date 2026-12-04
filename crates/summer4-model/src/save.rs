@@ -270,6 +270,7 @@ pub(crate) fn infer_over(pmap: &PropertyMap, node: &NodeRef) -> Option<Property>
         | Node::Capture { .. }
         | Node::Call { .. }
         | Node::Field { .. }
+        | Node::Item { .. }
         | Node::Lookup { .. }
         | Node::Interp { .. }
         | Node::HermiteInterp { .. }

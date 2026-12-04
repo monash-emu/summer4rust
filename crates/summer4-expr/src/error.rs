@@ -115,6 +115,10 @@ pub enum ExprError {
     UnknownField { name: String },
     #[error("Field {} applied to a value that is not a record, got {kind}.", str_repr(.name))]
     FieldOnNonRecord { name: String, kind: String },
+    #[error("Item index {index} is out of range for an array whose first axis has length {len}.")]
+    ItemIndex { index: usize, len: usize },
+    #[error("Item applied to a value that is not an array, got {kind}.")]
+    ItemOnNonArray { kind: String },
     #[error("Unknown flow {}.", str_repr(.name))]
     UnknownFlow { name: String },
     #[error("Kind inference is not defined for post-stage node {node}.")]
@@ -195,6 +199,7 @@ impl ExprError {
             | CaptureNotGrouped { .. }
             | StageMismatch { .. }
             | FieldOnNonRecord { .. }
+            | ItemOnNonArray { .. }
             | RecordKind => PyExc::TypeError,
             _ => PyExc::ValueError,
         }
