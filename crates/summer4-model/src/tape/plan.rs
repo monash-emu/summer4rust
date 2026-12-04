@@ -310,6 +310,8 @@ pub struct TapeBuilder {
     inputs: Vec<(InputKind, Slot)>,
     consts: Vec<(Slot, Box<[f64]>)>,
     const_map: HashMap<Vec<u64>, Slot>,
+    /// Slot to index in `consts`, for [`TapeBuilder::const_values`] (filled by `constant`).
+    const_at: HashMap<(u32, u32), usize>,
     instrs: Vec<Instr>,
     pools: Pools,
 }
@@ -345,8 +347,16 @@ impl TapeBuilder {
         }
         let slot = self.alloc(vals.len());
         self.consts.push((slot, vals.into()));
+        self.const_at
+            .insert((slot.off, slot.len), self.consts.len() - 1);
         self.const_map.insert(key, slot);
         slot
+    }
+
+    /// The values of `s` if `s` is exactly a constant slot made by [`TapeBuilder::constant`].
+    pub fn const_values(&self, s: Slot) -> Option<&[f64]> {
+        let i = *self.const_at.get(&(s.off, s.len))?;
+        Some(&self.consts[i].1)
     }
 
     /// Add a `u32` index array to the pools.

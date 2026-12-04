@@ -48,7 +48,12 @@ fn p9_step_tape_is_fused() {
     // The infection rate's identity gather is gone: only the reference keeps it.
     let gathers = |s: &[Instr]| count(s, |i| matches!(i, Instr::Gather { .. }));
     assert_eq!(gathers(si) + 1, gathers(step_instrs(&reference)));
-    assert_eq!(si.len(), 18, "{si:#?}");
+    // Card B2's constant folding takes the step tape from 18 to 16; without it, Phase A's 18.
+    assert_eq!(si.len(), 16, "{si:#?}");
+    let mut no_fold = TapeOptions::default();
+    no_fold.fold_constants = false;
+    let unfolded = m.compile(&opts_with(no_fold)).unwrap();
+    assert_eq!(step_instrs(&unfolded).len(), 18);
     assert_eq!(step_instrs(&reference).len(), 27);
     // dy is zeroed first among the flow instructions.
     let zero = si
