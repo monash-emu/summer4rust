@@ -6,6 +6,11 @@
 //! named by id. No slot is reused, so the reverse sweep can read every forward value
 //! (recompute-then-reverse).
 
+mod analysis;
+#[cfg(test)]
+mod fast_fwd_tests;
+#[cfg(test)]
+mod fast_rev_tests;
 mod forward;
 mod hermite;
 #[cfg(test)]
@@ -16,14 +21,19 @@ mod interp;
 mod plan;
 #[cfg(feature = "tape-profile")]
 pub mod profile;
+mod reference;
 mod reverse;
+// Used by the fast kernels of cards A2 and A3; only its tests use it until then.
+#[allow(dead_code)]
+mod slices;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod tests;
 
+pub use analysis::TapeInfo;
 pub use init_kernel::{InitPlan, InitSplitPlan};
 pub use instr::{CmpOp, Instr, MAX_CALL_ARGS};
 pub use plan::{
-    CodeId, IdxId, InitId, InputKind, Layout, MaskId, Pools, Slot, TableId, Tape, TapeBuilder,
+    CodeId, IdxId, InitId, InputKind, Layout, MaskId, Pools, Run, Slot, TableId, Tape, TapeBuilder,
 };

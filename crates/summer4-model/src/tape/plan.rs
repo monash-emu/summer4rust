@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use summer4_expr::Scalar;
 
+use super::analysis::{TapeInfo, analyse};
 use super::init_kernel::InitPlan;
 use super::instr::Instr;
 
@@ -71,6 +72,71 @@ pool_id!(
     InitId
 );
 
+/// A maximal stretch of an index (or code) array that counts up by one:
+/// `idx[k0 + i] == j0 + i` for `i < len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// Position in the array of the run's first entry.
+    pub k0: u32,
+    /// Value of that entry.
+    pub j0: u32,
+    /// Number of entries.
+    pub len: u32,
+}
+
+/// Runs of `idx` in ascending `k0`, or `None` unless `idx.len() >= 8` and the number of runs is
+/// at most `idx.len() / 4`. A repeated or descending value always starts a new run, so a kernel
+/// that processes runs in order keeps each target's accumulation order.
+pub(crate) fn index_runs(idx: &[u32]) -> Option<Box<[Run]>> {
+    if idx.len() < 8 {
+        return None;
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for (k, &j) in idx.iter().enumerate() {
+        match runs.last_mut() {
+            Some(r) if r.k0 as usize + r.len as usize == k && r.j0 + r.len == j => r.len += 1,
+            _ => runs.push(Run {
+                k0: k as u32,
+                j0: j,
+                len: 1,
+            }),
+        }
+        if runs.len() > idx.len() / 4 {
+            return None;
+        }
+    }
+    Some(runs.into_boxed_slice())
+}
+
+/// Runs of the non-negative entries of `codes` (as `u32` ids) in ascending `k0`, or `None` unless
+/// at least 8 entries are non-negative and the number of runs is at most (non-negative count) / 4.
+/// Negative entries are skipped and end the run they interrupt.
+pub(crate) fn code_runs(codes: &[i32]) -> Option<Box<[Run]>> {
+    let n = codes.iter().filter(|c| **c >= 0).count();
+    if n < 8 {
+        return None;
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for (k, &c) in codes.iter().enumerate() {
+        if c < 0 {
+            continue;
+        }
+        let j = c as u32;
+        match runs.last_mut() {
+            Some(r) if r.k0 as usize + r.len as usize == k && r.j0 + r.len == j => r.len += 1,
+            _ => runs.push(Run {
+                k0: k as u32,
+                j0: j,
+                len: 1,
+            }),
+        }
+        if runs.len() > n / 4 {
+            return None;
+        }
+    }
+    Some(runs.into_boxed_slice())
+}
+
 /// Out-of-line instruction data.
 #[derive(Clone, Debug, Default)]
 pub struct Pools {
@@ -84,6 +150,21 @@ pub struct Pools {
     pub tables: Vec<Box<[f64]>>,
     /// Initial-population plans.
     pub inits: Vec<InitPlan>,
+    /// Run decomposition of each index array, or `None` when its runs are too short to pay.
+    pub idx_runs: Vec<Option<Box<[Run]>>>,
+    /// Run decomposition of each code array (entries `< 0` are skipped, never part of a run).
+    pub code_runs: Vec<Option<Box<[Run]>>>,
+}
+
+impl Pools {
+    /// The run decomposition of index array `id`, when it has one.
+    pub fn runs(&self, id: IdxId) -> Option<&[Run]> {
+        self.idx_runs.get(id.0 as usize)?.as_deref()
+    }
+    /// The run decomposition of code array `id`, when it has one.
+    pub fn code_runs_of(&self, id: CodeId) -> Option<&[Run]> {
+        self.code_runs.get(id.0 as usize)?.as_deref()
+    }
 }
 
 /// What an input region of the workspace holds.
@@ -119,9 +200,55 @@ pub struct Tape {
     pub layout: Layout,
     /// Pools referenced by id from the instructions.
     pub pools: Pools,
+    /// Run the slice kernels (default `true`) or the reference interpreter.
+    pub fast_kernels: bool,
+    /// Activity and layout facts, computed when the tape is finished.
+    pub info: TapeInfo,
 }
 
 impl Tape {
+    /// The first `n` instructions with the same layout and pools, and `info` recomputed.
+    pub fn prefix(&self, n: usize) -> Tape {
+        let instrs: Box<[Instr]> = self.instrs[..n].into();
+        let info = analyse(&instrs, &self.layout);
+        Tape {
+            instrs,
+            layout: self.layout.clone(),
+            pools: self.pools.clone(),
+            fast_kernels: self.fast_kernels,
+            info,
+        }
+    }
+
+    /// Whether slot `s` is active (depends on an input region). Conservative: true when any of
+    /// its elements is active.
+    pub fn slot_active(&self, s: Slot) -> bool {
+        self.info.slot_active[s.range()].iter().any(|a| *a)
+    }
+
+    /// Zero the adjoint entries the reverse reads: the active ranges when `fast_kernels`, else
+    /// the whole buffer (the reference path is unchanged).
+    pub fn zero_active_adj(&self, adj: &mut [f64]) {
+        if self.fast_kernels {
+            for &(a, b) in self.info.active_ranges.iter() {
+                adj[a as usize..b as usize].fill(0.0);
+            }
+        } else {
+            adj.fill(0.0);
+        }
+    }
+
+    /// Every instruction index whose `fast_ok` is false (for tests).
+    pub fn slow_instrs(&self) -> Vec<usize> {
+        self.info
+            .fast_ok
+            .iter()
+            .enumerate()
+            .filter(|(_, ok)| !**ok)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// A workspace with constants filled and everything else zero.
     pub fn new_ws<S: Scalar>(&self) -> Vec<S> {
         let mut ws = vec![S::cst(0.0); self.layout.len];
@@ -196,12 +323,16 @@ impl TapeBuilder {
 
     /// Add a `u32` index array to the pools.
     pub fn idx(&mut self, v: impl Into<Box<[u32]>>) -> IdxId {
-        self.pools.idx.push(v.into());
+        let v: Box<[u32]> = v.into();
+        self.pools.idx_runs.push(index_runs(&v));
+        self.pools.idx.push(v);
         IdxId((self.pools.idx.len() - 1) as u32)
     }
     /// Add an `i32` code array to the pools.
     pub fn codes(&mut self, v: impl Into<Box<[i32]>>) -> CodeId {
-        self.pools.codes.push(v.into());
+        let v: Box<[i32]> = v.into();
+        self.pools.code_runs.push(code_runs(&v));
+        self.pools.codes.push(v);
         CodeId((self.pools.codes.len() - 1) as u32)
     }
     /// Add a mask to the pools.
@@ -232,14 +363,19 @@ impl TapeBuilder {
 
     /// Finish into a [`Tape`].
     pub fn finish(self) -> Tape {
+        let instrs = self.instrs.into_boxed_slice();
+        let layout = Layout {
+            len: self.len as usize,
+            inputs: self.inputs,
+            consts: self.consts,
+        };
+        let info = analyse(&instrs, &layout);
         Tape {
-            instrs: self.instrs.into_boxed_slice(),
-            layout: Layout {
-                len: self.len as usize,
-                inputs: self.inputs,
-                consts: self.consts,
-            },
+            instrs,
+            layout,
             pools: self.pools,
+            fast_kernels: true,
+            info,
         }
     }
 }

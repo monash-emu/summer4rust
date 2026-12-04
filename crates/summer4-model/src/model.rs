@@ -53,6 +53,9 @@ pub struct CompileOptions {
     pub strict_pairing: bool,
     /// Declared shapes of array parameters (break N6); unused until lowering.
     pub param_shapes: BTreeMap<ParamPath, Vec<usize>>,
+    /// Tape lowering and interpreter switches of the performance track (decision D-perf-1).
+    /// The default is the fast tape; [`TapeOptions::reference`] is the original interpreter.
+    pub tape: TapeOptions,
 }
 
 impl Default for CompileOptions {
@@ -60,6 +63,50 @@ impl Default for CompileOptions {
         CompileOptions {
             strict_pairing: true,
             param_shapes: BTreeMap::new(),
+            tape: TapeOptions::default(),
+        }
+    }
+}
+
+/// Lowering and interpreter switches of the performance track (spec perf-phase-a.md). Every
+/// combination computes exactly the same numbers (same operations in the same order); the switches
+/// exist for equivalence tests, A/B timing and bisecting.
+///
+/// Where a fast kernel or lowering does not exist yet, the corresponding switch has no effect and
+/// the reference behaviour runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TapeOptions {
+    /// Run the slice kernels; `false` runs the reference interpreter (`tape/reference.rs`).
+    pub fast_kernels: bool,
+    /// Lower each flow's mass and its `dy` updates to one `FlowAccum`.
+    pub fuse_flows: bool,
+    /// Lower `MatVec` of a constant or run-stage matrix to `MatVecT` over a transposed copy.
+    pub matvec_transpose: bool,
+    /// Don't emit a `Gather` whose index is the identity over its whole source.
+    pub elide_identity_gather: bool,
+}
+
+impl Default for TapeOptions {
+    /// The fast tape: every optimisation on.
+    fn default() -> Self {
+        TapeOptions {
+            fast_kernels: true,
+            fuse_flows: true,
+            matvec_transpose: true,
+            elide_identity_gather: true,
+        }
+    }
+}
+
+impl TapeOptions {
+    /// Today's lowering and interpreter (every switch off).
+    pub fn reference() -> Self {
+        TapeOptions {
+            fast_kernels: false,
+            fuse_flows: false,
+            matvec_transpose: false,
+            elide_identity_gather: false,
         }
     }
 }
@@ -206,7 +253,7 @@ impl FlowModel {
         let am = self.actualize(opts)?;
         let paths = model_param_paths(&am, self.init.as_ref());
         let params = ParamLayout::new(paths, &opts.param_shapes)?;
-        let lowered = lower_model(&am, &params, self.init.as_ref(), None)?;
+        let lowered = lower_model(&am, &params, self.init.as_ref(), None, opts.tape)?;
         let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params, &[]);
         let mut cm = CompiledModel::new(
             am.pmap.clone(),

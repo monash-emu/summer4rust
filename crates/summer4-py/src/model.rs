@@ -275,6 +275,7 @@ impl PyFlowModel {
         let opts = CompileOptions {
             strict_pairing,
             param_shapes: shapes,
+            ..Default::default()
         };
         let model = self.inner.clone();
         let o = opts.clone();

@@ -316,7 +316,13 @@ impl CompiledModel {
             saves: &plan,
             closed: &closed,
         };
-        let lowered = lower_model(&src.am, &params, src.init.as_ref(), Some(&extras))?;
+        let lowered = lower_model(
+            &src.am,
+            &params,
+            src.init.as_ref(),
+            Some(&extras),
+            src.opts.tape,
+        )?;
         let save_roots: Vec<(Arc<str>, NodeRef)> = plan
             .requests
             .iter()

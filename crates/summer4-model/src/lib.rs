@@ -38,7 +38,7 @@ pub use join::{
     join_with_pairing,
 };
 pub use lower::{MixingCheck, RunLayout, StepLayout};
-pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel};
+pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel, TapeOptions};
 pub use prepared::{Prepared, StepWs};
 pub use run::{End, RawResult, RawSave, RunSpec, SaveGroup, SaveSchedule, SolverChoice};
 pub use save::{

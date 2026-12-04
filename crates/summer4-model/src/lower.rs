@@ -37,7 +37,7 @@ use crate::adjust::Adjustment;
 use crate::error::ModelError;
 use crate::flow::{FlowEdges, FlowKind};
 use crate::init::InitialPopulation;
-use crate::model::ActualizedModel;
+use crate::model::{ActualizedModel, TapeOptions};
 use crate::save::{SaveLayout, SavePlan, SaveSlot, SaveTape};
 use crate::split::DynamicSplit;
 use crate::tape::{
@@ -488,10 +488,11 @@ pub(crate) fn lower_model(
     params: &ParamLayout,
     init: Option<&InitialPopulation>,
     extras: Option<&LowerExtras<'_>>,
+    opts: TapeOptions,
 ) -> Result<Lowered> {
-    let first = Lowerer::new(am, params, init, extras, None).walk()?;
+    let first = Lowerer::new(am, params, init, extras, None, opts).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
-    let second = Lowerer::new(am, params, init, extras, Some(n_h)).walk()?;
+    let second = Lowerer::new(am, params, init, extras, Some(n_h), opts).walk()?;
     debug_assert_eq!(first.h_slots, second.h_slots);
     Ok(second.into_lowered())
 }
@@ -516,6 +517,7 @@ struct Lowerer<'a> {
     mixing_checks: Vec<MixingCheck>,
     init: Option<&'a InitialPopulation>,
     extras: Option<&'a LowerExtras<'a>>,
+    opts: TapeOptions,
     // filled by `walk`
     n_step: usize,
     saves: IndexMap<Arc<str>, SaveSlot>,
@@ -559,12 +561,14 @@ impl<'a> Walked<'a> {
             y0: l.y0,
             closed: l.closed,
         };
-        let full = l.step.tb.finish();
+        let mut full = l.step.tb.finish();
+        full.fast_kernels = l.opts.fast_kernels;
+        let mut run = l.run.tb.finish();
+        run.fast_kernels = l.opts.fast_kernels;
         let (step, save) = if l.extras.is_some() {
             // The step tape is the save tape's prefix: same layout and pools, so one workspace
             // serves both.
-            let mut step = full.clone();
-            step.instrs = full.instrs[..l.n_step].into();
+            let step = full.prefix(l.n_step);
             let width = l.saves.values().map(|s| s.width).sum();
             let layout = SaveLayout {
                 requests: l.saves,
@@ -575,7 +579,7 @@ impl<'a> Walked<'a> {
             (full, None)
         };
         Lowered {
-            run: l.run.tb.finish(),
+            run,
             step,
             run_layout,
             step_layout,
@@ -608,6 +612,7 @@ impl<'a> Lowerer<'a> {
         init: Option<&'a InitialPopulation>,
         extras: Option<&'a LowerExtras<'a>>,
         h_total: Option<usize>,
+        opts: TapeOptions,
     ) -> Self {
         let mut run = Em::new();
         let mut step = Em::new();
@@ -633,6 +638,7 @@ impl<'a> Lowerer<'a> {
             mixing_checks: Vec::new(),
             init,
             extras,
+            opts,
             n_step: 0,
             saves: IndexMap::new(),
             closed: Vec::new(),

@@ -149,3 +149,24 @@ the orchestrator's provisional default is in italics.
 - **N36 (summer4 bug):** in summer4 v0.3.0a6, multiplying a `rolling(...)` output by a `Param` gives a
   NaN gradient for that parameter (reproduced in isolation). P9 applies `rho` before the rolling
   sum, which gives identical values and a finite gradient. Worth reporting upstream together with N4.
+
+## From the performance track (`docs/specs/perf-track.md`)
+
+Adopted by the maintainers on 2026-12-04, as proposed in the spec. Provisional ids; each takes the next
+D number when it lands on `main`.
+
+- **D-perf-1 (provisional id; takes the next D number on main). Adopted 2026-12-04.** `CompileOptions` gains a
+  `tape: TapeOptions` field. `TapeOptions` is `#[non_exhaustive]` with public boolean fields
+  (`fast_kernels`, `fuse_flows`, `matvec_transpose`, `elide_identity_gather`). `Default` is the fast tape (every
+  optimisation on); `TapeOptions::reference()` is today's lowering and interpreter. `Instr` is marked
+  `#[non_exhaustive]`, and the same change adds the instructions `FlowAccum`, `MatVecT` and `Transpose`, fields on
+  `Tape` and `Pools`, and the methods `Tape::forward_reference`, `Tape::reverse_reference`, `Tape::prefix`,
+  `Tape::slot_active` and `Tape::zero_active_adj`. Python is unchanged. Until the fast kernels and lowerings
+  exist (cards A2 to A4), the default behaves exactly like the reference wherever a fast form is missing.
+- **D-perf-2 (provisional id). Adopted 2026-12-04, as recommended.** Order-changing rewrites stay opt-in: the default
+  tape stays exactly equal to the reference interpreter; rewrites that change a summation or product order
+  (overlapping adjustment factors, compartment permutation, reassociated reductions) ship behind `TapeOptions`
+  flags, default off, until the maintainers accept them under decision 0005 with measured gains.
+- **D-perf-3 (provisional id). Adopted 2026-12-04, as recommended.** SIMD baseline: rely on the compiler's baseline
+  targets (NEON on aarch64, SSE2 on x86-64) with no runtime dispatch and no SIMD crate. Revisit `pulp` or
+  `multiversion` if linux-64 measurements after Phase A show AVX2 would pay.

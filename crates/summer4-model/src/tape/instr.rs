@@ -29,8 +29,12 @@ pub enum CmpOp {
 }
 
 /// One tape instruction. Operand slots precede output slots in the workspace; every output is
-/// written once, except the `dy` slot (`Zero`, then `ScatterAdd`s).
+/// written once, except the `dy` slot (`Zero`, then `ScatterAdd`s or `FlowAccum`s).
+///
+/// Non-exhaustive: later performance phases add instructions without breaking downstream matches
+/// (decision D-perf-1).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Instr {
     // --- elementwise (§5.1) ---
     /// `out[i] = f(x[i])`.
@@ -319,6 +323,32 @@ pub enum Instr {
         /// Output (k).
         out: Slot,
     },
+    /// `out[i] = Σ_j m[i,j] · x[j]` (j ascending, starting from 0, exactly as `MatVec`), computed
+    /// as column sweeps over `mt`, the transpose of `m` (`mt[j*k + i] == m[i*k + j]`). The reverse
+    /// reads `m` and gives `mt` no adjoint. Exactly equal to `MatVec { m }` when `mt` holds the
+    /// transpose.
+    MatVecT {
+        /// Matrix (k x k, row-major); the reverse reads it.
+        m: Slot,
+        /// Its transpose (k x k, row-major).
+        mt: Slot,
+        /// Vector (k).
+        x: Slot,
+        /// Side.
+        k: u32,
+        /// Output (k).
+        out: Slot,
+    },
+    /// `out[j*k + i] = m[i*k + j]` (k x k, row-major in and out). The reverse adds the adjoint
+    /// back, `adj[m[i*k+j]] += adj[out[j*k+i]]`.
+    Transpose {
+        /// Matrix (k x k).
+        m: Slot,
+        /// Side.
+        k: u32,
+        /// Output (k x k).
+        out: Slot,
+    },
     /// `out[i,j] = m[i,j] / sum_j m[i,j]`.
     RowNormalize {
         /// Matrix (k x k).
@@ -362,6 +392,31 @@ pub enum Instr {
         out: Slot,
     },
 
+    /// One flow's mass and its `dy` updates. With `c[e] = gather ? rate[e] * y[gather[e]] :
+    /// rate[e]`: `mass[e] = weight ? c[e] * weight[e] : c[e]`; then, for every `e` in order,
+    /// `dy[minus[e]] -= mass[e]` (if `minus`); then, for every `e` in order,
+    /// `dy[plus[e]] += mass[e]` (if `plus`). `rate` and `weight` have length E or 1 (broadcast).
+    /// `weight: None` means all ones. Exactly equal to `FlowMass` followed by the matching
+    /// `ScatterAdd`s (with an all-ones weight when `None`), forward and reverse.
+    FlowAccum {
+        /// Rate (E or 1).
+        rate: Slot,
+        /// Gather index into `y`; `None` for absolute flows.
+        gather: Option<IdxId>,
+        /// State vector.
+        y: Slot,
+        /// Weight (E or 1); `None` means all ones.
+        weight: Option<Slot>,
+        /// Source rows (`dy -= mass`).
+        minus: Option<IdxId>,
+        /// Destination rows (`dy += mass`).
+        plus: Option<IdxId>,
+        /// Derivative accumulator (read and written).
+        dy: Slot,
+        /// Output masses (E).
+        mass: Slot,
+    },
+
     // --- initial population (§5.13) ---
     /// Initial population: see `init_kernel`. `aux` (length `InitPlan::aux_len`, after `out`)
     /// holds intermediates and is the reverse scratch.
@@ -377,4 +432,165 @@ pub enum Instr {
         /// Scratch.
         aux: Slot,
     },
+}
+
+impl Instr {
+    /// Calls `f` with every slot the instruction reads (not counting `rw`).
+    pub(crate) fn for_each_operand(&self, f: &mut dyn FnMut(Slot)) {
+        match self {
+            Instr::Unary { x, .. }
+            | Instr::MaskNot { x, .. }
+            | Instr::GatherSum { x, .. }
+            | Instr::Gather { x, .. }
+            | Instr::Sum { x, .. }
+            | Instr::Mean { x, .. }
+            | Instr::SegmentSum { x, .. }
+            | Instr::TableInterp { x, .. } => f(*x),
+            Instr::Binary { a, b, .. }
+            | Instr::CmpMask { a, b, .. }
+            | Instr::MaskAnd { a, b, .. }
+            | Instr::MaskOr { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
+            Instr::Where { c, a, b, .. } => {
+                f(*c);
+                f(*a);
+                f(*b);
+            }
+            Instr::Call { args, .. } => args.iter().for_each(|s| f(*s)),
+            Instr::Copy { src, .. } => f(*src),
+            Instr::Stack { xs, .. } => xs.iter().for_each(|s| f(*s)),
+            Instr::ScatterAdd { vals, .. } => f(*vals),
+            Instr::Zero { .. } => {}
+            Instr::PairGather { m, .. } | Instr::RowNormalize { m, .. } => f(*m),
+            Instr::Transpose { m, .. } => f(*m),
+            Instr::MaskSelect { new, prev, .. } => {
+                f(*new);
+                f(*prev);
+            }
+            Instr::MaskedScale { x, s, .. } => {
+                f(*x);
+                f(*s);
+            }
+            Instr::Interp { xp, fp, x, .. } => {
+                f(*xp);
+                f(*fp);
+                f(*x);
+            }
+            Instr::Lookup { table, index, .. } => {
+                f(*table);
+                f(*index);
+            }
+            Instr::KnotDerivs { xs, ys, .. } => {
+                f(*xs);
+                f(*ys);
+            }
+            Instr::HermiteInterp { x, xs, ys, d, .. } => {
+                f(*x);
+                f(*xs);
+                f(*ys);
+                f(*d);
+            }
+            Instr::MatVec { m, x, .. } => {
+                f(*m);
+                f(*x);
+            }
+            Instr::MatVecT { m, mt, x, .. } => {
+                f(*m);
+                f(*mt);
+                f(*x);
+            }
+            Instr::DynSplit {
+                static_w, terms, ..
+            } => {
+                f(*static_w);
+                terms.iter().for_each(|(t, _)| f(*t));
+            }
+            Instr::FlowMass {
+                rate,
+                src,
+                y,
+                weight,
+                ..
+            } => {
+                f(*rate);
+                if src.is_some() {
+                    f(*y);
+                }
+                f(*weight);
+            }
+            Instr::FlowAccum {
+                rate,
+                gather,
+                y,
+                weight,
+                ..
+            } => {
+                f(*rate);
+                if gather.is_some() {
+                    f(*y);
+                }
+                if let Some(w) = weight {
+                    f(*w);
+                }
+            }
+            Instr::InitY0 { bases, tables, .. } => {
+                bases.iter().for_each(|s| f(*s));
+                tables.iter().for_each(|s| f(*s));
+            }
+        }
+    }
+
+    /// Calls `f` with every slot the instruction writes once (outputs and `aux`, not `rw`).
+    pub(crate) fn for_each_output(&self, f: &mut dyn FnMut(Slot)) {
+        match self {
+            Instr::Unary { out, .. }
+            | Instr::Binary { out, .. }
+            | Instr::CmpMask { out, .. }
+            | Instr::MaskAnd { out, .. }
+            | Instr::MaskOr { out, .. }
+            | Instr::MaskNot { out, .. }
+            | Instr::Where { out, .. }
+            | Instr::Copy { out, .. }
+            | Instr::Stack { out, .. }
+            | Instr::Gather { out, .. }
+            | Instr::GatherSum { out, .. }
+            | Instr::Sum { out, .. }
+            | Instr::Mean { out, .. }
+            | Instr::SegmentSum { out, .. }
+            | Instr::Zero { out }
+            | Instr::PairGather { out, .. }
+            | Instr::MaskSelect { out, .. }
+            | Instr::MaskedScale { out, .. }
+            | Instr::Interp { out, .. }
+            | Instr::TableInterp { out, .. }
+            | Instr::Lookup { out, .. }
+            | Instr::KnotDerivs { out, .. }
+            | Instr::HermiteInterp { out, .. }
+            | Instr::MatVec { out, .. }
+            | Instr::MatVecT { out, .. }
+            | Instr::Transpose { out, .. }
+            | Instr::RowNormalize { out, .. }
+            | Instr::FlowMass { out, .. } => f(*out),
+            Instr::FlowAccum { mass, .. } => f(*mass),
+            Instr::ScatterAdd { .. } => {}
+            Instr::Call { outs, aux, .. } => {
+                outs.iter().for_each(|s| f(*s));
+                f(*aux);
+            }
+            Instr::DynSplit { out, aux, .. } | Instr::InitY0 { out, aux, .. } => {
+                f(*out);
+                f(*aux);
+            }
+        }
+    }
+
+    /// The read-write slot (`dy` of `ScatterAdd` and `FlowAccum`).
+    pub(crate) fn rw(&self) -> Option<Slot> {
+        match self {
+            Instr::ScatterAdd { dy, .. } | Instr::FlowAccum { dy, .. } => Some(*dy),
+            _ => None,
+        }
+    }
 }
