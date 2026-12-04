@@ -68,9 +68,9 @@ impl Default for CompileOptions {
     }
 }
 
-/// Lowering and interpreter switches of the performance track (spec perf-phase-a.md). Every
-/// combination computes exactly the same numbers (same operations in the same order); the switches
-/// exist for equivalence tests, A/B timing and bisecting.
+/// Lowering, interpreter and solver switches of the performance track (specs perf-phase-a.md and
+/// perf-phase-b.md). Every combination computes exactly the same numbers (same operations in the
+/// same order); the switches exist for equivalence tests, A/B timing and bisecting.
 ///
 /// Where a fast kernel or lowering does not exist yet, the corresponding switch has no effect and
 /// the reference behaviour runs.
@@ -85,6 +85,12 @@ pub struct TapeOptions {
     pub matvec_transpose: bool,
     /// Don't emit a `Gather` whose index is the identity over its whole source.
     pub elide_identity_gather: bool,
+    /// Fold `Unary` and `Binary` instructions whose operands are all constants, and lower a
+    /// masked `Multiply` adjustment by a finite literal to one `Mul` by a per-edge constant
+    /// factor (spec perf-phase-b.md section 5). Exact on every `f64` path. In a `Dual64` forward a
+    /// folded constant has tangent exactly 0, where the unfolded instruction would compute
+    /// `partial × 0` (NaN when the partial is infinite).
+    pub fold_constants: bool,
 }
 
 impl Default for TapeOptions {
@@ -95,6 +101,7 @@ impl Default for TapeOptions {
             fuse_flows: true,
             matvec_transpose: true,
             elide_identity_gather: true,
+            fold_constants: true,
         }
     }
 }
@@ -107,6 +114,7 @@ impl TapeOptions {
             fuse_flows: false,
             matvec_transpose: false,
             elide_identity_gather: false,
+            fold_constants: false,
         }
     }
 }

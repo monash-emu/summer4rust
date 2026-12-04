@@ -26,6 +26,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use summer4_expr::cond::{CmpOp as CondCmp, CondNode};
 use summer4_expr::error::shape_repr;
+use summer4_expr::kernels::{apply_binary, apply_unary};
 use summer4_expr::kind::{FlowInfo, KindCtx, KindMemo, infer};
 use summer4_expr::registry::FnRef;
 use summer4_expr::{
@@ -59,6 +60,8 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// A [`TapeBuilder`] with common-subexpression elimination and interned pools.
 pub(crate) struct Em {
     pub(crate) tb: TapeBuilder,
+    /// Fold `Unary`/`Binary` whose operands are all constants (spec perf-phase-b.md section 5.1).
+    pub(crate) fold: bool,
     cse: HashMap<Vec<u64>, Vec<Slot>>,
     idx: HashMap<Box<[u32]>, IdxId>,
     codes: HashMap<Box<[i32]>, CodeId>,
@@ -75,6 +78,7 @@ impl Em {
     pub(crate) fn new() -> Self {
         Em {
             tb: TapeBuilder::new(),
+            fold: false,
             cse: HashMap::new(),
             idx: HashMap::new(),
             codes: HashMap::new(),
@@ -139,6 +143,12 @@ impl Em {
     }
 
     pub(crate) fn unary(&mut self, op: UnaryOp, x: Slot) -> Slot {
+        if self.fold
+            && let Some(xv) = self.tb.const_values(x).map(|v| v.to_vec())
+        {
+            let vals: Vec<f64> = xv.iter().map(|&a| apply_unary::<f64>(op, a)).collect();
+            return self.tb.constant(&vals);
+        }
         let mut key = vec![1, op as u64];
         key_slot(&mut key, x);
         self.one(key, |tb| {
@@ -149,6 +159,22 @@ impl Em {
     }
 
     pub(crate) fn binary(&mut self, op: BinaryOp, a: Slot, b: Slot) -> Slot {
+        if self.fold
+            && let (Some(av), Some(bv)) = (
+                self.tb.const_values(a).map(|v| v.to_vec()),
+                self.tb.const_values(b).map(|v| v.to_vec()),
+            )
+        {
+            let n = av.len().max(bv.len());
+            let vals: Vec<f64> = (0..n)
+                .map(|i| {
+                    let x = if av.len() == 1 { av[0] } else { av[i] };
+                    let y = if bv.len() == 1 { bv[0] } else { bv[i] };
+                    apply_binary::<f64>(op, x, y)
+                })
+                .collect();
+            return self.tb.constant(&vals);
+        }
         let mut key = vec![2, op as u64];
         key_slot(&mut key, a);
         key_slot(&mut key, b);
@@ -662,6 +688,8 @@ impl<'a> Lowerer<'a> {
     ) -> Self {
         let mut run = Em::new();
         let mut step = Em::new();
+        run.fold = opts.fold_constants;
+        step.fold = opts.fold_constants;
         let p_slot = run.tb.input(InputKind::Params, params.len());
         let t_slot = step.tb.input(InputKind::Time, 1);
         let y_slot = step.tb.input(InputKind::State, am.pmap.size());
@@ -1212,8 +1240,21 @@ impl<'a> Lowerer<'a> {
                 }
                 Adjustment::Overwrite { value, .. } => self.align_node(value.node(), fe)?,
                 Adjustment::Multiply { value, .. } => {
-                    let v = self.align_node(value.node(), fe)?;
-                    self.step.binary(BinaryOp::Mul, prev, v)
+                    let v = self.lower(value.node())?;
+                    if self.opts.fold_constants
+                        && let (Some(k), Some(m)) = (&v.konst, mask)
+                        && v.kind == Kind::Scalar
+                        && k[0].is_finite()
+                        && prev.n() == m.len()
+                    {
+                        let c = k[0];
+                        let f: Vec<f64> = m.iter().map(|&on| if on { c } else { 1.0 }).collect();
+                        let fs = self.step.tb.constant(&f);
+                        prev = self.step.binary(BinaryOp::Mul, prev, fs);
+                        continue;
+                    }
+                    let aligned = self.align(&v, fe)?;
+                    self.step.binary(BinaryOp::Mul, prev, aligned)
                 }
             };
             prev = match mask {
