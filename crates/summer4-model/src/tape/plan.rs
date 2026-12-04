@@ -8,6 +8,16 @@ use super::analysis::{TapeInfo, analyse};
 use super::init_kernel::InitPlan;
 use super::instr::Instr;
 
+/// Workspace length below which [`Tape::tiny_fallback`] is set when `fast_kernels` is on.
+/// Card A6: on P7 (`ws_len` 15) the fast interpreter alone is about 0.70× the reference. P9 at
+/// `n_age` 4 (`ws_len` 190) already gains from the fast path.
+pub(crate) const FAST_KERNELS_MIN_LEN: usize = 32;
+
+/// State count below which lowering skips `fuse_flows` / `matvec_transpose` (card A6). One-element
+/// `FlowAccum`s are no cheaper than `FlowMass` + scatters once the fast interpreter is already
+/// falling back, and a quiet A/B put the fused tiny tape about 0.94× the reference.
+pub(crate) const FAST_KERNELS_MIN_STATES: usize = 8;
+
 /// A contiguous range of the workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Slot {
@@ -202,6 +212,11 @@ pub struct Tape {
     pub pools: Pools,
     /// Run the slice kernels (default `true`) or the reference interpreter.
     pub fast_kernels: bool,
+    /// When set (card A6), use the reference interpreter and a full adjoint fill even though
+    /// `fast_kernels` is true. Lowering sets this for workspaces shorter than
+    /// [`FAST_KERNELS_MIN_LEN`], where fast dispatch loses; hand-built test tapes leave it
+    /// clear so their fast-kernel tests still exercise the slice path.
+    pub(crate) tiny_fallback: bool,
     /// Activity and layout facts, computed when the tape is finished.
     pub info: TapeInfo,
 }
@@ -216,6 +231,7 @@ impl Tape {
             layout: self.layout.clone(),
             pools: self.pools.clone(),
             fast_kernels: self.fast_kernels,
+            tiny_fallback: self.tiny_fallback,
             info,
         }
     }
@@ -226,16 +242,28 @@ impl Tape {
         self.info.slot_active[s.range()].iter().any(|a| *a)
     }
 
-    /// Zero the adjoint entries the reverse reads: the active ranges when `fast_kernels`, else
-    /// the whole buffer (the reference path is unchanged).
+    /// Zero the adjoint entries the reverse reads: the active ranges when the fast path is
+    /// taken, else the whole buffer (the reference path is unchanged). Active-only zeroing of a
+    /// tiny buffer is slower than one `fill`, and inactive slots are never read, so a full fill
+    /// is exact for every active adjoint.
     pub fn zero_active_adj(&self, adj: &mut [f64]) {
-        if self.fast_kernels {
+        if self.takes_fast_path() {
             for &(a, b) in self.info.active_ranges.iter() {
                 adj[a as usize..b as usize].fill(0.0);
             }
         } else {
             adj.fill(0.0);
         }
+    }
+
+    /// Whether the fast slice kernels and activity-pruned reverse run for this tape.
+    ///
+    /// False when `fast_kernels` is off, or when [`Self::tiny_fallback`] is set because the
+    /// workspace is below [`FAST_KERNELS_MIN_LEN`] (card A6: P7's fast interpreter alone is
+    /// about 0.70× the reference). Same operations, same order either way.
+    #[inline]
+    pub(crate) fn takes_fast_path(&self) -> bool {
+        self.fast_kernels && !self.tiny_fallback
     }
 
     /// Every instruction index whose `fast_ok` is false (for tests).
@@ -375,6 +403,7 @@ impl TapeBuilder {
             layout,
             pools: self.pools,
             fast_kernels: true,
+            tiny_fallback: false,
             info,
         }
     }

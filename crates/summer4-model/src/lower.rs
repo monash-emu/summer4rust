@@ -41,7 +41,8 @@ use crate::model::{ActualizedModel, TapeOptions};
 use crate::save::{SaveLayout, SavePlan, SaveSlot, SaveTape};
 use crate::split::DynamicSplit;
 use crate::tape::{
-    CmpOp, CodeId, IdxId, InputKind, Instr, MaskId, Slot, TableId, Tape, TapeBuilder,
+    CmpOp, CodeId, FAST_KERNELS_MIN_LEN, FAST_KERNELS_MIN_STATES, IdxId, InputKind, Instr, MaskId,
+    Slot, TableId, Tape, TapeBuilder,
 };
 
 #[path = "lower_epi.rs"]
@@ -517,6 +518,14 @@ pub(crate) fn lower_model(
     extras: Option<&LowerExtras<'_>>,
     opts: TapeOptions,
 ) -> Result<Lowered> {
+    // Card A6: on tiny state spaces the fast interpreter falls back (see `tiny_fallback`), and
+    // fused one-element flows then cost a little more than the reference `FlowMass` + scatters.
+    // Keep the reference instruction stream so the default compile matches reference cost.
+    let mut opts = opts;
+    if am.pmap.size() < FAST_KERNELS_MIN_STATES {
+        opts.fuse_flows = false;
+        opts.matvec_transpose = false;
+    }
     let first = Lowerer::new(am, params, init, extras, None, opts).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
     let second = Lowerer::new(am, params, init, extras, Some(n_h), opts).walk()?;
@@ -590,8 +599,13 @@ impl<'a> Walked<'a> {
         };
         let mut full = l.step.tb.finish();
         full.fast_kernels = l.opts.fast_kernels;
+        // Card A6: on tiny workspaces the fast interpreter's per-instruction overhead loses to
+        // the reference (P7: ~0.70× with fast_kernels alone). Keep `fast_kernels` as requested
+        // (equivalence tests read it) and fall back only in the execution path.
+        full.tiny_fallback = l.opts.fast_kernels && full.layout.len < FAST_KERNELS_MIN_LEN;
         let mut run = l.run.tb.finish();
         run.fast_kernels = l.opts.fast_kernels;
+        run.tiny_fallback = l.opts.fast_kernels && run.layout.len < FAST_KERNELS_MIN_LEN;
         let (step, save) = if l.extras.is_some() {
             // The step tape is the save tape's prefix: same layout and pools, so one workspace
             // serves both.

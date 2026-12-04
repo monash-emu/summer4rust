@@ -218,11 +218,11 @@ fn flow_operands_disjoint(rate: Slot, y: Option<Slot>, weight: Option<Slot>) -> 
 }
 
 impl Tape {
-    /// Run the reverse sweep (the fast interpreter, or the reference one when `fast_kernels` is
-    /// off). `ws` holds the forward values; `adj` is seeded at the outputs. Both give exactly the
-    /// same adjoints at active slots (the fast one leaves inactive adjoints untouched).
+    /// Run the reverse sweep (the fast interpreter when [`Tape::takes_fast_path`], else the
+    /// reference one). `ws` holds the forward values; `adj` is seeded at the outputs. Both give
+    /// exactly the same adjoints at active slots (the fast one leaves inactive adjoints untouched).
     pub fn reverse(&self, ws: &[f64], adj: &mut [f64]) {
-        if !self.fast_kernels {
+        if !self.takes_fast_path() {
             return self.reverse_reference(ws, adj);
         }
         for (i, ins) in self.instrs.iter().enumerate().rev() {

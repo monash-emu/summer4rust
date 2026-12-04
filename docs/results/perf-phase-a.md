@@ -119,11 +119,11 @@ itself without a policy switch (for example "use the reference arm when N is tin
 | Single gradient, P9-linear 64 states, ≥ 1.0× JAX | 1.29× vs committed JAX 2.018 ms | yes (indicative, cross-file) |
 | P9-smooth 64 states, ≥ 1.0× JAX | 1.17× vs committed JAX 1.713 ms | yes (indicative, cross-file) |
 | Native log-log slope, 16→64 states, ≤ 0.80 | 0.49 (8→16: 0.78) | yes |
-| P7 gradient no slower than baseline + 5% | 0.78× reference (~+29%) | **no** |
+| P7 gradient no slower than baseline + 5% | 0.78× reference (~+29%); fixed in card A6 to ~1.00× | **no** (A5); **yes** after A6 |
 | Numerics exact against reference | `tape_equiv` 16/16 pass | yes |
 
 Phase A still merges under the track rule "If Phase A misses the first row, it still merges when
-exact and faster": here the first rows are met; the miss is the P7 guardrail.
+exact and faster": here the first rows are met; the A5 miss was the P7 guardrail (closed in A6).
 
 ## What Phase B should take from this
 
@@ -131,7 +131,57 @@ exact and faster": here the first rows are met; the miss is the P7 guardrail.
   but A already cut per-element cost enough that 64-state native beats the committed JAX numbers.
 - The 16→64 slope of 0.49 is flattered by the weak n_age 4 point; plan Phase B targets against the
   8→16 slope (~0.78) or re-measure after any run-threshold change.
-- P7 needs either a cheap-path policy or acceptance that tiny models pay a fixed fast-path tax;
-  B2's constant folding may shrink the P7 tape further.
+- P7's cheap-path policy is in card A6 (tiny-workspace reference fallback); B2's constant folding
+  may still shrink the P7 tape further.
 - A same-run `bench-p9` (`--out crates/summer4-py/bench/results-p9-phase-a.json`) should confirm
   the JAX comparison when a quiet window is available.
+
+## Card A6: P7 small-model regression
+
+Date: 2026-12-04. Fix for the P7 guardrail miss above. Attribution via `p7_attr` in
+`crates/summer4-model/tests/perf_p9.rs` (each variant against `TapeOptions::reference()`,
+interleaved). First attribution run exited 76 (scanners); ratios are the result.
+
+### Attribution (P7, speed-up = ref/variant)
+
+| Variant | Speed-up | Step instrs | Note |
+|---|---:|---:|---|
+| default (all on) | 0.78 | 7/11 | the regression |
+| `fast_kernels` only | 0.70 | 11/11 | main cost |
+| `fuse_flows` only | 1.19 | 7/11 | helps alone |
+| `matvec_transpose` only | ~1.02 | 11/11 | no effect on P7 |
+| `elide_identity_gather` only | ~1.00 | 11/11 | no effect on P7 |
+| all but `fuse_flows` | 0.70 | 11/11 | same as fast alone |
+| all but `fast_kernels` | 1.20 | 7/11 | lowering wins, reference interpreter |
+| fast + fuse | 0.80 | 7/11 | fuse only partly offsets fast |
+| `zero_active_adj` → full `fill` | ~0.80 | 7/11 | range zeroing is negligible on ws_len 15 |
+
+The loss is the fast interpreter's per-instruction overhead on a 15-element, 7–11-instruction
+tape (layout / `fast_ok` / `Arg` / activity), not fused flows or active-only zeroing. Quiet
+re-measures with fuse kept and the interpreter falling back still sat about 0.94×: one-element
+`FlowAccum`s are then slightly dearer than `FlowMass` + scatters.
+
+### Fix (bitwise exact)
+
+1. `Tape::tiny_fallback` (set in `into_lowered` when `fast_kernels` and `layout.len < 32`):
+   `forward` / `reverse` / `zero_active_adj` take the reference path. `TapeOptions::fast_kernels`
+   stays true so equivalence tests still see the flag; hand-built unit tapes leave the flag clear
+   and keep exercising the slice kernels.
+2. `lower_model`: when `n_states < 8`, force `fuse_flows` and `matvec_transpose` off so the tiny
+   fallback uses the same instruction stream as the reference compile.
+
+### Re-measure (`p9_scaling`)
+
+Exit 0, "machine not fully quiet" — absolute times indicative; in-process ratios primary.
+
+| Cell | States | Ref median / min ms | Fast median / min ms | Speed-up |
+|---|---:|---:|---:|---:|
+| P7 | 3 | 0.059 / 0.052 | 0.058 / 0.053 | 1.00 |
+| linear, n_age 4 | 16 | 0.971 / 0.930 | 0.879 / 0.851 | 1.11 |
+| linear, n_age 8 | 32 | 1.575 / 1.551 | 0.932 / 0.920 | 1.69 |
+| linear, n_age 16 | 64 | 3.008 / 2.924 | 1.622 / 1.526 | 1.86 |
+| smooth, n_age 16 | 64 | 2.679 / 2.555 | 1.466 / 1.392 | 1.83 |
+
+P7 step instrs are again **11 / 11**. P9 cells keep the A5 instruction counts (18 / 27) and
+speed-ups within run-to-run noise of the A5 table (absolute ms drift with the busy window).
+Guardrail **P7 ≥ 0.95× reference: met** (1.00×).

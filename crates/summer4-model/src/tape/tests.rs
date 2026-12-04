@@ -1495,12 +1495,24 @@ fn prefix_recomputes_info() {
 #[test]
 fn zero_active_adj_zeroes_active_ranges_only() {
     let mut t = activity_tape();
+    assert!(t.takes_fast_path());
     let mut adj = vec![1.0; t.layout.len];
     t.zero_active_adj(&mut adj);
     for (e, a) in adj.iter().enumerate() {
         assert_eq!(*a == 0.0, t.info.slot_active[e], "element {e}");
     }
     t.fast_kernels = false;
+    let mut adj = vec![1.0; t.layout.len];
+    t.zero_active_adj(&mut adj);
+    assert!(adj.iter().all(|a| *a == 0.0));
+}
+
+#[test]
+fn tiny_fallback_forces_reference_path() {
+    let mut t = activity_tape();
+    assert!(t.takes_fast_path());
+    t.tiny_fallback = true;
+    assert!(!t.takes_fast_path());
     let mut adj = vec![1.0; t.layout.len];
     t.zero_active_adj(&mut adj);
     assert!(adj.iter().all(|a| *a == 0.0));

@@ -35,3 +35,4 @@ pub use instr::{CmpOp, Instr, MAX_CALL_ARGS};
 pub use plan::{
     CodeId, IdxId, InitId, InputKind, Layout, MaskId, Pools, Run, Slot, TableId, Tape, TapeBuilder,
 };
+pub(crate) use plan::{FAST_KERNELS_MIN_LEN, FAST_KERNELS_MIN_STATES};

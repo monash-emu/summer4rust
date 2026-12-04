@@ -112,12 +112,17 @@ fn load_p9(shape: BetaShape, n_age: usize) -> Option<Cell> {
 }
 
 fn load_p7() -> Option<Cell> {
+    load_p7_ab(TapeOptions::default())
+}
+
+/// P7 with a custom "fast" side against the reference interpreter (for option attribution).
+fn load_p7_ab(fast_opts: TapeOptions) -> Option<Cell> {
     let (meta, _npz) = open_case("P7")?;
     let run = &meta["runs"][0];
     let (spec, _) = tsit5_run(run);
     let plan = SavePlan::everything().with("new_infections", flow_mass("infection"));
     let model = p7();
-    let fast_cm = model.compile(&opts(TapeOptions::default())).unwrap();
+    let fast_cm = model.compile(&opts(fast_opts)).unwrap();
     let refr_cm = model.compile(&opts(TapeOptions::reference())).unwrap();
     let step_instrs = (
         fast_cm.step_tape().instrs.len(),
@@ -377,16 +382,90 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<(f64, f64)> {
             .sum();
         println!(
             "PERF diag {key} ws_len {} active_ranges {} active_elems {active_elems} \
-             idx_runs {idx_runs}/{} code_runs {code_runs}/{}",
+             idx_runs {idx_runs}/{} code_runs {code_runs}/{} fast_kernels {}",
             t.layout.len,
             t.info.active_ranges.len(),
             t.pools.idx_runs.len(),
-            t.pools.code_runs.len()
+            t.pools.code_runs.len(),
+            t.fast_kernels,
         );
     }
     #[cfg(feature = "tape-profile")]
     profile_gradient(c, key);
     Some((med_r, med_f))
+}
+
+/// Card A6: attribute P7 cost by switching individual `TapeOptions` fields off.
+#[test]
+#[ignore]
+fn p7_attr() {
+    let variants: &[(&str, TapeOptions)] = &[
+        ("default", TapeOptions::default()),
+        ("fast_kernels_only", {
+            let mut o = TapeOptions::reference();
+            o.fast_kernels = true;
+            o
+        }),
+        ("fuse_flows_only", {
+            let mut o = TapeOptions::reference();
+            o.fuse_flows = true;
+            o
+        }),
+        ("matvec_t_only", {
+            let mut o = TapeOptions::reference();
+            o.matvec_transpose = true;
+            o
+        }),
+        ("elide_gather_only", {
+            let mut o = TapeOptions::reference();
+            o.elide_identity_gather = true;
+            o
+        }),
+        ("no_fuse", {
+            let mut o = TapeOptions::default();
+            o.fuse_flows = false;
+            o
+        }),
+        ("no_fast", {
+            let mut o = TapeOptions::default();
+            o.fast_kernels = false;
+            o
+        }),
+        ("no_matvec_t", {
+            let mut o = TapeOptions::default();
+            o.matvec_transpose = false;
+            o
+        }),
+        ("no_elide", {
+            let mut o = TapeOptions::default();
+            o.elide_identity_gather = false;
+            o
+        }),
+        ("fast_plus_fuse", {
+            let mut o = TapeOptions::reference();
+            o.fast_kernels = true;
+            o.fuse_flows = true;
+            o
+        }),
+    ];
+    for (name, tape) in variants {
+        match load_p7_ab(*tape) {
+            Some(c) => {
+                let ((med_r, _), (med_f, _), _) = time_gradient_ab(&c);
+                println!(
+                    "PERF attr p7 {name} ref_median_ms {med_r:.3} var_median_ms {med_f:.3} \
+                     speedup {:.3} step_instrs {}/{}",
+                    med_r / med_f,
+                    c.step_instrs.0,
+                    c.step_instrs.1
+                );
+            }
+            None => {
+                eprintln!("skipping P7 attr: parity/refs lacks the case");
+                return;
+            }
+        }
+    }
 }
 
 /// Gradient time A/B, solver statistics, sweep counts, and slopes over n_age 4, 8, 16.
