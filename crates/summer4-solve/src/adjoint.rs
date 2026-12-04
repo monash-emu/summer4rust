@@ -179,16 +179,27 @@ fn adjoint_reuse<S: OdeVjp>(
             }
         }
         kbar.fill(0.0);
-        // Saves interpolated in this step: today's loop (B4 adds the vector form).
+        // Saves interpolated in this step.
         while si > 0 {
             match tape.saves[si - 1] {
                 SaveRec::InStep { step, theta } if step == s => {
                     let w = dense_weights(theta);
                     let row = &ys_bar[(si - 1) * n..si * n];
-                    for m in 0..n {
-                        gn[m] += row[m];
-                        for (i, wi) in w.iter().enumerate() {
-                            kbar[i * n + m] += wi * row[m];
+                    if kernels.vector_loops {
+                        for (g, &r) in gn.iter_mut().zip(row) {
+                            *g += r;
+                        }
+                        for (i, &wi) in w.iter().enumerate() {
+                            for (kb, &r) in kbar[i * n..(i + 1) * n].iter_mut().zip(row) {
+                                *kb += wi * r;
+                            }
+                        }
+                    } else {
+                        for m in 0..n {
+                            gn[m] += row[m];
+                            for (i, wi) in w.iter().enumerate() {
+                                kbar[i * n + m] += wi * row[m];
+                            }
                         }
                     }
                     si -= 1;
@@ -242,15 +253,35 @@ fn adjoint_reuse<S: OdeVjp>(
 
 /// `out = y + sum_{j<i} A[i][j] k_j`, per component in the order `A[i][0] k_0`, then `j = 1..i-1`.
 ///
-/// With `vector == false` (and, until card B4, also when `vector == true`) this is the reference
-/// m-outer loop. Exact.
-fn stage_state(out: &mut [f64], y: &[f64], k: &[f64], i: usize, n: usize, _vector: bool) {
-    for m in 0..n {
-        let mut acc = A[i][0] * k[m];
-        for j in 1..i {
-            acc += A[i][j] * k[j * n + m];
+/// With `vector == false` this is the reference m-outer loop; with `vector == true` the same
+/// operations run as j-outer, m-inner axpy loops. Exact.
+fn stage_state(out: &mut [f64], y: &[f64], k: &[f64], i: usize, n: usize, vector: bool) {
+    if !vector {
+        for m in 0..n {
+            let mut acc = A[i][0] * k[m];
+            for j in 1..i {
+                acc += A[i][j] * k[j * n + m];
+            }
+            out[m] = y[m] + acc;
         }
-        out[m] = y[m] + acc;
+        return;
+    }
+    let a0 = A[i][0];
+    for (o, &kv) in out.iter_mut().zip(&k[..n]) {
+        *o = a0 * kv;
+    }
+    for j in 1..i {
+        let a = A[i][j];
+        for (o, &kv) in out.iter_mut().zip(&k[j * n..(j + 1) * n]) {
+            *o += a * kv;
+        }
+    }
+    for (o, &yv) in out.iter_mut().zip(y) {
+        // Operand order is `y + acc` (spec §6.2); do not rewrite as `+=`.
+        #[allow(clippy::assign_op_pattern)]
+        {
+            *o = yv + *o;
+        }
     }
 }
 
