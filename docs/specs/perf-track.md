@@ -1,8 +1,10 @@
 # Plan: the performance track (tape vectorisation, hoisting, XLA-style rewrites)
 
 Status: plan, 2026-12-04. Phase A has a full implementation spec in
-[perf-phase-a.md](perf-phase-a.md). Phases B and C are card outlines; their full specs follow
-Phase A's measurements. Numerics are judged by decision
+[perf-phase-a.md](perf-phase-a.md) and is measured in
+[perf-phase-a.md (results)](../results/perf-phase-a.md); Phase B has a full implementation spec in
+[perf-phase-b.md](perf-phase-b.md). Phase C is a card outline; its full spec follows Phase B's
+measurements. Numerics are judged by decision
 [0005](../decisions/0005-equivalence-not-exact-parity.md); this track adds a stricter internal bar
 (section 4).
 
@@ -59,7 +61,7 @@ What the code says about where the time goes (read from `lower.rs`, `lower_epi.r
 | Phase | What | Expected effect on one P9 64-state gradient | Numerics |
 |---|---|---|---|
 | **A. SIMD and vectorisation** ([spec](perf-phase-a.md)) | slice kernels the compiler vectorises; contiguous-run forms of gathers, scatters and segment sums; one fused instruction per flow (mass and `dy` updates); `MatVec` as column sweeps over a transposed copy; activity-pruned reverse; adjoint zeroing of active slots only | tape time about halved; gradient 3.1 to about 1.8-2.2 ms; slope 0.96 to about 0.75-0.8 | exact (same operations in the same order) |
-| **B. Hoisting** (section 6) | adjoint stops recomputing stage forwards (847 of 3025 forward sweeps); run-stage flow chains and mixing normalisation move to the run tape; constant folding; adjustment factors hoisted; solver loops interchanged so they vectorise | a further 15-25%; about 1.5 ms | exact, except one gated rewrite |
+| **B. Removing sweeps** ([spec](perf-phase-b.md)) | the adjoint evaluates each stage once and reverses it in place, reusing the next step's first stage (967 of 3025 forward sweeps at P9); constant folding and literal adjustment factors; solver loops interchanged so they vectorise. Hoisting run-stage chains and parameter factors moved to Phase C (not exact) | a further 20-25% after Phase A's measured 1.57 ms: about 1.2-1.3 ms | exact (no gated rewrite left in Phase B) |
 | **C. XLA ideas that fit a tape** (section 7) | superinstructions for elementwise chains; multi-output fused reductions; slot reuse and assign-not-accumulate adjoints; compartment layout permutation; reassociated reductions | a further 10-20% at P9 size; more on large models | exact by default; order-changing rewrites opt-in |
 
 Each phase ends with the same measurement (section 3), and its results go to
@@ -162,22 +164,41 @@ build machine.
 | Numerics | exact against the reference interpreter on every parity case | exact by default; opt-in rewrites within 0005 |
 
 If Phase A misses the first row, it still merges when exact and faster. Phase B1 alone (section 6)
-removes 28% of the forward sweeps and is expected to close the gap.
+removes 32% of the forward sweeps (967 of 3025 at P9-64). Phase A met the first rows (A5: 1.29x
+and 1.17x against B9's JAX medians, cross-file); it missed the P7 guardrail, which card A6 fixes.
 
-## 6. Phase B outline: hoisting
+## 6. Phase B: removing sweeps
 
-Card-level only; the full spec follows Phase A's measurements.
+Full implementation spec: [perf-phase-b.md](perf-phase-b.md). The outline below is what the spec
+settled after checking each item against the code (`summer4-solve/src/{solve,adjoint}.rs`,
+`prepared.rs`, `lower.rs`, `lower_epi.rs`) and the A0/A5 sweep counts; its section 1.2 gives the
+reasons in full.
 
-| Card | Scope (files) | What | Expected | Numerics |
+| Card | Scope (files) | What | Expected (P9-linear 64 states, from 1.57 ms) | Numerics |
 |---|---|---|---|---|
-| **B1 adjoint reuses the forward stages** | `summer4-solve/src/solve.rs` (record each accepted step's stage increments `k`, `7 x n` values, in `Tape`), `adjoint.rs` (use them; drop the 7 `rhs` recomputes per step) | Today the adjoint recomputes every stage forward, then `rhs_vjp` recomputes it again. With stored `k`, each accepted step costs 7 forward and 7 reverse sweeps instead of 14 and 7 | 847 of 3025 forward sweeps gone at P9 (28%); about 10-15% of the gradient. Memory: 121 x 7 x 64 values (434 KB) at P9 | exact (the forward solve's stages are the same arithmetic as the recompute) |
-| **B2 stage-aware flow lowering, constant folding** | `lower.rs`, `lower_epi.rs` | (i) Fold `Unary` and `Binary` on literal operands at lowering (P9: the ageing `rate x scale` `Mul`). (ii) Emit a flow's rate chain (align gather, scale `Mul`, adjustment ops, `PairGather`, `DynSplit`) on the run tape when all its operands are run-stage or constant, and hoist only the final per-edge rate. (iii) Move `RowNormalize` of a run-stage mixing matrix to the run tape; Phase A's `MatVecT` then applies to it | 1-3 instructions per RHS at P9; more on models with parameter rates or parameter mixing | exact (same operations, other tape) |
-| **B3 hoisted adjustment factors** | `lower.rs` (`apply_adjustments`) | Consecutive `Multiply` adjustments with run-stage values become one hoisted per-edge factor and one step-tape `Mul`. Exact when each edge gets at most one non-unit factor (P9: the young and old masks are disjoint), so that case is on by default. The overlapping case changes the product order and is behind a flag (D-perf-2) | P9: 4 instructions become 1 | exact when disjoint; else 0005, opt-in |
-| **B4 solver loops vectorise** | `summer4-solve/src/solve.rs`, `adjoint.rs` | Interchange the stage-combination loops (`for m { for j }` to `for j { for m }` axpys) in the Tsit5 step, dense output and adjoint, keeping each component's summation order | 5-10% of the gradient (solver share) | exact |
-| **B5 per-step versus per-stage** | (analysis, maybe `interp.rs`) | Within a Tsit5 step every stage has its own `t`, so few RHS values are constant per step. The real per-step redundancy is B1's. Candidate: cache the knot segment of `Interp`/`HermiteInterp` between calls. Measure first; drop if under 2% | small | exact |
+| **B1a / B1b adjoint reuses stage evaluations** | `summer4-solve` (`adjoint.rs`, `system.rs`, `spec.rs`, new `reference.rs`); `summer4-model` (`prepared.rs`, `grad.rs`, `run.rs`, `model.rs`) | The adjoint evaluates each stage once into its own workspace and reverses that workspace with a new provided method `OdeVjp::rhs_vjp_after_rhs` (no forward re-run inside the VJP). A step's last stage reuses the next step's first-stage evaluation when both are bitwise the same point (not after a jump). Per accepted step: 6-7 forward and 7 reverse sweeps instead of 14 and 7 | forward sweeps 3025 to 2058 (-32%); about 12-17% of the gradient. Memory: 7 step workspaces per adjoint call (118 KB at P9-64), independent of the step count | exact |
+| **B2 exact lowering folds** | `lower.rs`, `tape/plan.rs`, `model.rs` | `Unary`/`Binary` on constant operands folded at lowering (P9: the ageing `rate x scale` `Mul`); a masked `Multiply` adjustment by a finite literal becomes one `Mul` by a per-edge constant factor (P9: `SUSC_OLD`) | step tape 18 to 16; about 2-4% | exact |
+| **B4 solver loops vectorise** | `summer4-solve/src/{solve,adjoint,reference}.rs` | Stage combinations, error estimate, dense output and the adjoint's save loop as `j`-outer, `m`-inner loops with each component's order unchanged | about 3-7% (least certain; B5's ablation decides keep or revert) | exact |
+| **B5 measure** | `perf_p9.rs`, `p9_likelihood.rs`, results doc | Six interleaved arms (reference, Phase A, one-item ablations, default), a jumps-on cell, same-run `bench-p9` | | |
 
-B1 and B4 touch `summer4-solve`, which card S-J (jump times) also changes (`controller.rs`,
-breakpoints, run options): B1 and B4 start after S-J merges, or coordinate file by file.
+Corrections to the earlier outline, from the code:
+- **B1:** storing each accepted step's `k` (434 KB at P9) would remove the adjoint's 7 `rhs` per
+  step, but `rhs_vjp` re-runs the forward anyway, so it saves the same 847 sweeps as reusing the
+  adjoint's own stage workspaces, with memory that grows with the step count. Reusing workspaces
+  plus FSAL reuse saves 967. Storing whole stage workspaces (6.8 MiB at P9) costs about what it
+  saves (D-perf-6). The removed share is 32%, not 28%.
+- **Old B2 (ii)/(iii) and B3's parameter case are not exact.** Moving a run-stage chain, a
+  `RowNormalize` or a parameter adjustment factor to the run tape keeps forward values but changes
+  the association of the parameter gradient (cotangents summed over calls before, not after, the
+  sum over edges). At P9 they gain nothing beyond B2 (its only run-stage chain is the constant
+  ageing `Mul`; its mixing matrix is static, already `MatVecT`; `susc_young` is a parameter). They
+  move to Phase C as opt-in rewrites (D-perf-7); the exact fusion of parameter adjustments joins
+  C1. The outline's "1-3 instructions per RHS at P9" for B2 is 1, and B3's "4 instructions become
+  1" is 2 become 1 (the literal factor only).
+- **Old B5** (knot-segment cache) is dropped: under 1% by the A0 profile, below its own 2% bar.
+- **B4's share:** A0/A5 measured a tape share of 0.83-0.95, so the solver's loops are part of at
+  most about 0.27 ms of a 1.57 ms gradient; 3-7% is the estimate, not the outline's 5-10%.
+- S-J (jump times) has merged; B1 and B4 keep its semantics (perf-phase-b.md section 11).
 
 ## 7. Phase C outline: what to borrow from XLA
 
@@ -214,9 +235,13 @@ Provisional ids; numbers are taken on `main` when the decisions land.
   *Recommendation:* adopt, and mark `Instr` `#[non_exhaustive]` at the same time, so later phases
   can add instructions without breaking downstream matches.
 - **D-perf-2: order-changing rewrites stay opt-in.** The default tape stays exactly equal to the
-  reference interpreter. Rewrites that change a summation or product order (B3's overlapping case,
+  reference interpreter. Rewrites that change a summation or product order (the Phase C hoists of D-perf-7,
   C5, C6) ship behind `TapeOptions` flags, default off, and are switched on only after the
   maintainers accept them under 0005 with measured gains. *Recommendation:* adopt.
 - **D-perf-3: SIMD baseline.** Rely on the compiler's baseline targets (NEON on aarch64, SSE2 on
   x86-64) with no runtime dispatch and no SIMD crate. Revisit `pulp` (or `multiversion`) if
   linux-64 measurements after Phase A show AVX2 would pay. *Recommendation:* adopt for Phase A.
+- **D-perf-4 to D-perf-7** (Phase B): `OdeVjp::rhs_vjp_after_rhs`; the public solver switches
+  (`SolverKernels` and the `*_with_kernels` functions) and three new `TapeOptions` fields; the
+  adjoint's memory (one workspace per stage, no stored stages); hoisting moved to Phase C as
+  opt-in. Text and recommendations: [perf-phase-b.md](perf-phase-b.md) section 10.
