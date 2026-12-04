@@ -148,7 +148,7 @@ impl<'m> Prepared<'m> {
         ws.vals[l.t.at(0)] = t;
         ws.vals[l.y.range()].copy_from_slice(y);
         st.tape.forward(&mut ws.vals);
-        ws.adj.fill(0.0);
+        st.tape.zero_active_adj(&mut ws.adj);
         debug_assert_eq!(s_bar.len(), st.layout.width);
         for r in st.layout.requests.values() {
             for i in 0..r.width {
@@ -270,9 +270,10 @@ impl OdeVjp for Prepared<'_> {
         // Recompute the forward values at (t, y), then one reverse sweep seeded at `dy`.
         self.eval_step(ws, t, y);
         let l = self.model.step_layout();
-        ws.adj.fill(0.0);
+        let step = self.model.step_tape();
+        step.zero_active_adj(&mut ws.adj);
         ws.adj[l.dy.range()].copy_from_slice(v);
-        self.model.step_tape().reverse(&ws.vals, &mut ws.adj);
+        step.reverse(&ws.vals, &mut ws.adj);
         for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
             *b += a;
         }
