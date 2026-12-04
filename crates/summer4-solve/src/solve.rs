@@ -1,6 +1,7 @@
 //! The forward solve: diffrax's `_integrate.loop` specialised to ODEs with `SaveAt(ts=...)`.
 
 use crate::controller::{ConstantState, JumpClip, PidState, clip_floor, clip_to_end};
+use crate::reference::{dense_row_reference, tsit5_step_reference};
 use crate::spec::{Method, Solution, SolveSpec, SolverKernels, Stats, Status, StepControl};
 use crate::system::OdeSystem;
 use crate::tsit5::{A, B_ERR, C, STAGES, dense_weights};
@@ -54,20 +55,20 @@ impl Tape {
     }
 }
 
-/// Preallocated scratch for the step loop.
-struct Bufs {
-    n: usize,
+/// Preallocated scratch for the step loop (`pub(crate)` so the reference step can fill it).
+pub(crate) struct Bufs {
+    pub(crate) n: usize,
     /// Stage increments `k_i = h f_i`, `STAGES x n`.
-    k: Vec<f64>,
+    pub(crate) k: Vec<f64>,
     /// Intermediate stage state.
-    ytmp: Vec<f64>,
+    pub(crate) ytmp: Vec<f64>,
     /// Candidate `y1`.
-    ycand: Vec<f64>,
+    pub(crate) ycand: Vec<f64>,
     /// Error estimate.
-    yerr: Vec<f64>,
+    pub(crate) yerr: Vec<f64>,
     /// `f(t0, y0)` for the next step (FSAL), and the freshly computed `f` of the last stage.
-    f0: Vec<f64>,
-    fnew: Vec<f64>,
+    pub(crate) f0: Vec<f64>,
+    pub(crate) fnew: Vec<f64>,
 }
 
 impl Bufs {
@@ -87,6 +88,9 @@ impl Bufs {
 
 #[allow(clippy::too_many_arguments)]
 /// One Tsit5 attempt from `(t0, y)` to `t1`; fills `k`, `ycand`, `fnew` and (if `want_err`) `yerr`.
+///
+/// With `vector == false` this is the reference m-outer loops; with `vector == true` the same
+/// operations run as j-outer, m-inner axpy loops (exact; spec perf-phase-b.md section 6).
 fn tsit5_step<S: OdeSystem>(
     sys: &S,
     ws: &mut S::Workspace,
@@ -97,7 +101,12 @@ fn tsit5_step<S: OdeSystem>(
     eval_first: bool,
     want_err: bool,
     evals: &mut usize,
+    vector: bool,
 ) {
+    if !vector {
+        tsit5_step_reference(sys, ws, b, t0, t1, y, eval_first, want_err, evals);
+        return;
+    }
     let n = b.n;
     let h = t1 - t0;
     if eval_first {
@@ -115,12 +124,23 @@ fn tsit5_step<S: OdeSystem>(
         } else {
             &mut b.ytmp
         };
-        for m in 0..n {
-            let mut acc = A[i][0] * b.k[m];
-            for j in 1..i {
-                acc += A[i][j] * b.k[j * n + m];
+        // out = y + sum_{j<i} A[i][j] k_j, per component in the reference order.
+        let a0 = A[i][0];
+        for (o, &kv) in target.iter_mut().zip(&b.k[..n]) {
+            *o = a0 * kv;
+        }
+        for j in 1..i {
+            let a = A[i][j];
+            for (o, &kv) in target.iter_mut().zip(&b.k[j * n..(j + 1) * n]) {
+                *o += a * kv;
             }
-            target[m] = y[m] + acc;
+        }
+        for (o, &yv) in target.iter_mut().zip(y) {
+            // Operand order is `y + acc` (spec §6.2); do not rewrite as `+=`.
+            #[allow(clippy::assign_op_pattern)]
+            {
+                *o = yv + *o;
+            }
         }
         sys.rhs(ws, ti, target, &mut b.fnew);
         *evals += 1;
@@ -129,13 +149,19 @@ fn tsit5_step<S: OdeSystem>(
         }
     }
     if want_err {
-        for m in 0..n {
-            let mut acc = B_ERR[0] * b.k[m];
-            for (i, w) in B_ERR.iter().enumerate().skip(1) {
-                acc += w * b.k[i * n + m];
+        for (e, &kv) in b.yerr.iter_mut().zip(&b.k[..n]) {
+            *e = B_ERR[0] * kv;
+        }
+        for i in 1..STAGES {
+            let w = B_ERR[i];
+            for (e, &kv) in b.yerr.iter_mut().zip(&b.k[i * n..(i + 1) * n]) {
+                *e += w * kv;
             }
-            // `_integrate.py`: NaN error estimates become inf.
-            b.yerr[m] = if acc.is_nan() { f64::INFINITY } else { acc };
+        }
+        for e in b.yerr.iter_mut() {
+            if e.is_nan() {
+                *e = f64::INFINITY;
+            }
         }
     }
 }
@@ -209,7 +235,7 @@ pub(crate) fn solve_impl<S: OdeSystem>(
     y0: &[f64],
     spec: &SolveSpec,
     mut tape: Option<&mut Tape>,
-    _kernels: SolverKernels,
+    kernels: SolverKernels,
 ) -> Solution {
     let n = sys.dim();
     if let Err(why) = validate(spec, n, y0) {
@@ -287,6 +313,7 @@ pub(crate) fn solve_impl<S: OdeSystem>(
                 first || made_jump,
                 adaptive,
                 &mut stats.rhs_evals,
+                kernels.vector_loops,
             ),
             Method::Euler => euler_step(sys, ws, &mut b, tprev, tnext, &y, &mut stats.rhs_evals),
         }
@@ -321,13 +348,26 @@ pub(crate) fn solve_impl<S: OdeSystem>(
                 let row = &mut out_ys[save_idx * n..(save_idx + 1) * n];
                 match spec.method {
                     Method::Tsit5 => {
-                        let w = dense_weights(theta);
-                        for m in 0..n {
-                            let mut acc = w[0] * b.k[m];
-                            for (i, wi) in w.iter().enumerate().skip(1) {
-                                acc += wi * b.k[i * n + m];
+                        if kernels.vector_loops {
+                            let w = dense_weights(theta);
+                            for (r, &kv) in row.iter_mut().zip(&b.k[..n]) {
+                                *r = w[0] * kv;
                             }
-                            row[m] = y[m] + acc;
+                            for i in 1..STAGES {
+                                let wi = w[i];
+                                for (r, &kv) in row.iter_mut().zip(&b.k[i * n..(i + 1) * n]) {
+                                    *r += wi * kv;
+                                }
+                            }
+                            for (r, &yv) in row.iter_mut().zip(&y) {
+                                // Operand order is `y + acc` (spec §6.2); do not rewrite as `+=`.
+                                #[allow(clippy::assign_op_pattern)]
+                                {
+                                    *r = yv + *r;
+                                }
+                            }
+                        } else {
+                            dense_row_reference(row, &y, &b.k, theta, n);
                         }
                     }
                     Method::Euler => {
@@ -400,8 +440,8 @@ pub fn solve<S: OdeSystem>(
 
 /// [`solve`] with explicit kernels (`solve` = `solve_with_kernels(.., SolverKernels::default())`).
 ///
-/// Exact: every kernel combination gives the same bits (card B4 uses `vector_loops`; until then
-/// the switch is unused).
+/// Exact: every kernel combination gives the same bits (`vector_loops` interchanges loop nesting
+/// only; each component's operation order is unchanged).
 pub fn solve_with_kernels<S: OdeSystem>(
     sys: &S,
     ws: &mut S::Workspace,

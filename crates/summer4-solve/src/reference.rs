@@ -1,10 +1,78 @@
-//! Reference (pre-performance-track) solver kernels. Moved verbatim from the original adjoint
-//! and (later, card B4) step / dense-output loops. [`crate::SolverKernels::reference`] selects them.
+//! Reference (pre-performance-track) solver kernels. Moved verbatim from the original adjoint,
+//! step and dense-output loops. Selected by [`crate::SolverKernels::reference`], and whenever
+//! `SolverKernels::vector_loops` is off.
 
-use crate::solve::{SaveRec, Tape};
+use crate::solve::{Bufs, SaveRec, Tape};
 use crate::spec::{Method, SolveSpec};
-use crate::system::OdeVjp;
-use crate::tsit5::{A, C, STAGES, dense_weights};
+use crate::system::{OdeSystem, OdeVjp};
+use crate::tsit5::{A, B_ERR, C, STAGES, dense_weights};
+
+/// One Tsit5 attempt from `(t0, y)` to `t1` (pre-B4 m-outer loops). Exact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tsit5_step_reference<S: OdeSystem>(
+    sys: &S,
+    ws: &mut S::Workspace,
+    b: &mut Bufs,
+    t0: f64,
+    t1: f64,
+    y: &[f64],
+    eval_first: bool,
+    want_err: bool,
+    evals: &mut usize,
+) {
+    let n = b.n;
+    let h = t1 - t0;
+    if eval_first {
+        sys.rhs(ws, t0, y, &mut b.f0);
+        *evals += 1;
+    }
+    for m in 0..n {
+        b.k[m] = b.f0[m] * h;
+    }
+    for i in 1..STAGES {
+        // diffrax: `jnp.where(c_i == 1, t1, t0 + c_i * dt)`.
+        let ti = if C[i] == 1.0 { t1 } else { t0 + C[i] * h };
+        let target = if i == STAGES - 1 {
+            &mut b.ycand
+        } else {
+            &mut b.ytmp
+        };
+        for m in 0..n {
+            let mut acc = A[i][0] * b.k[m];
+            for j in 1..i {
+                acc += A[i][j] * b.k[j * n + m];
+            }
+            target[m] = y[m] + acc;
+        }
+        sys.rhs(ws, ti, target, &mut b.fnew);
+        *evals += 1;
+        for m in 0..n {
+            b.k[i * n + m] = b.fnew[m] * h;
+        }
+    }
+    if want_err {
+        for m in 0..n {
+            let mut acc = B_ERR[0] * b.k[m];
+            for (i, w) in B_ERR.iter().enumerate().skip(1) {
+                acc += w * b.k[i * n + m];
+            }
+            // `_integrate.py`: NaN error estimates become inf.
+            b.yerr[m] = if acc.is_nan() { f64::INFINITY } else { acc };
+        }
+    }
+}
+
+/// Tsit5 dense output for one save row (pre-B4 m-outer loop). Exact.
+pub(crate) fn dense_row_reference(row: &mut [f64], y: &[f64], k: &[f64], theta: f64, n: usize) {
+    let w = dense_weights(theta);
+    for m in 0..n {
+        let mut acc = w[0] * k[m];
+        for (i, wi) in w.iter().enumerate().skip(1) {
+            acc += wi * k[i * n + m];
+        }
+        row[m] = y[m] + acc;
+    }
+}
 
 /// Today's discrete adjoint (every stage recomputed, [`OdeVjp::rhs_vjp`] per stage).
 pub(crate) fn adjoint_reference<S: OdeVjp>(
