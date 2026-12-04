@@ -91,7 +91,7 @@ pub fn adjoint_with_final<S: OdeVjp>(
     let mut si = tape.saves.len();
     for s in (0..steps).rev() {
         let t0 = tape.ts[s];
-        let t1 = tape.ts[s + 1];
+        let t1 = tape.t_ends[s];
         let h = t1 - t0;
         let y = &tape.y_starts[s * n..(s + 1) * n];
         gn.fill(0.0);

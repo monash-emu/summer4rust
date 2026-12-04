@@ -1,6 +1,6 @@
 //! The forward solve: diffrax's `_integrate.loop` specialised to ODEs with `SaveAt(ts=...)`.
 
-use crate::controller::{ConstantState, PidState, clip_floor, clip_to_end};
+use crate::controller::{ConstantState, JumpClip, PidState, clip_floor, clip_to_end};
 use crate::spec::{Method, Solution, SolveSpec, Stats, Status, StepControl};
 use crate::system::OdeSystem;
 use crate::tsit5::{A, B_ERR, C, STAGES, dense_weights};
@@ -24,8 +24,11 @@ pub(crate) enum SaveRec {
 #[derive(Clone, Debug, Default)]
 pub struct Tape {
     pub(crate) dim: usize,
-    /// `[t0, end of step 0, end of step 1, ...]`; `h_k = ts[k + 1] - ts[k]` exactly as in the solve.
+    /// `[t0, start of step 1, start of step 2, ...]`: the start of the next step after every
+    /// accepted step (equal to the previous end except after a jump, where it is `next_float(J)`).
     pub(crate) ts: Vec<f64>,
+    /// The end of each accepted step; step `s` integrates `[ts[s], t_ends[s]]`.
+    pub(crate) t_ends: Vec<f64>,
     /// `y` at the start of each accepted step, row-major `accepted x dim`.
     pub(crate) y_starts: Vec<f64>,
     pub(crate) saves: Vec<SaveRec>,
@@ -37,10 +40,17 @@ impl Tape {
         self.ts.len().saturating_sub(1)
     }
 
-    /// Step boundaries: the start time followed by the end time of every accepted step
-    /// (diffrax's accepted step times, `SaveAt(steps=True)`).
+    /// Step boundaries: `t0`, then the start of the next step after every accepted step
+    /// (diffrax's `SaveAt(steps=True)`). It equals the step end except after a jump, where it is
+    /// `next_float(J)`; the last entry is `t1`.
     pub fn step_times(&self) -> &[f64] {
         &self.ts
+    }
+
+    /// The end of each accepted step (`accepted_steps()` entries). Step `s` integrates
+    /// `[step_times()[s], step_ends()[s]]`.
+    pub fn step_ends(&self) -> &[f64] {
+        &self.t_ends
     }
 }
 
@@ -84,13 +94,13 @@ fn tsit5_step<S: OdeSystem>(
     t0: f64,
     t1: f64,
     y: &[f64],
-    first: bool,
+    eval_first: bool,
     want_err: bool,
     evals: &mut usize,
 ) {
     let n = b.n;
     let h = t1 - t0;
-    if first {
+    if eval_first {
         sys.rhs(ws, t0, y, &mut b.f0);
         *evals += 1;
     }
@@ -173,6 +183,16 @@ fn validate(spec: &SolveSpec, n: usize, y0: &[f64]) -> Result<(), &'static str> 
     if spec.method == Method::Euler && matches!(spec.control, StepControl::Pid(_)) {
         return Err("Euler has no error estimate: use StepControl::Constant");
     }
+    let mut prev_jump = f64::NEG_INFINITY;
+    for &j in &spec.jump_ts {
+        if !j.is_finite() || j < prev_jump {
+            return Err("jump_ts must be finite and non-decreasing");
+        }
+        prev_jump = j;
+    }
+    if !spec.jump_ts.is_empty() && !matches!(spec.control, StepControl::Pid(_)) {
+        return Err("jump_ts needs an adaptive (PID) controller");
+    }
     let mut prev = spec.t0;
     for &t in &spec.save_ts {
         if !(t >= prev && t <= spec.t1) {
@@ -205,6 +225,7 @@ pub(crate) fn solve_impl<S: OdeSystem>(
         tp.dim = n;
         tp.ts.clear();
         tp.ts.push(spec.t0);
+        tp.t_ends.clear();
         tp.y_starts.clear();
         tp.saves.clear();
         tp.saves.resize(n_save, SaveRec::Unreached);
@@ -240,9 +261,15 @@ pub(crate) fn solve_impl<S: OdeSystem>(
             (Some(st), first)
         }
     };
+    let clip = JumpClip::new(&spec.jump_ts);
+    let has_jumps = !spec.jump_ts.is_empty();
+    if has_jumps {
+        tnext = clip.init(spec.t0, tnext);
+    }
     tnext = tnext.min(t_end);
     let mut tprev = spec.t0;
     let mut first = true;
+    let mut made_jump = false;
     let mut save_idx = 0usize;
     let mut steps = 0usize;
     let adaptive = matches!(spec.control, StepControl::Pid(_));
@@ -256,7 +283,7 @@ pub(crate) fn solve_impl<S: OdeSystem>(
                 tprev,
                 tnext,
                 &y,
-                first,
+                first || made_jump,
                 adaptive,
                 &mut stats.rhs_evals,
             ),
@@ -270,6 +297,11 @@ pub(crate) fn solve_impl<S: OdeSystem>(
             }
             (StepControl::Constant, Some(cs)) => (true, tnext, cs.adapt()),
             (StepControl::Constant, None) => unreachable!("constant state is set for Constant"),
+        };
+        let (next_t0, next_t1, mj) = if has_jumps {
+            clip.adapt(next_t0, next_t1)
+        } else {
+            (next_t0, next_t1, false)
         };
         let new_tprev = next_t0.min(t_end);
         let new_tnext = clip_to_end(new_tprev, next_t1, t_end, floor, keep);
@@ -314,7 +346,8 @@ pub(crate) fn solve_impl<S: OdeSystem>(
             }
             if let Some(tp) = tape.as_deref_mut() {
                 tp.y_starts.extend_from_slice(&y);
-                tp.ts.push(tnext);
+                tp.t_ends.push(tnext);
+                tp.ts.push(new_tprev);
             }
             y.copy_from_slice(&b.ycand);
             if spec.method == Method::Tsit5 {
@@ -322,6 +355,11 @@ pub(crate) fn solve_impl<S: OdeSystem>(
                 std::mem::swap(&mut b.f0, &mut b.fnew);
             }
             first = false;
+            made_jump = mj;
+            // A jump at or just past t1 ends the solve: nothing restarts after it, so it is not counted.
+            if mj && new_tprev < t_end {
+                stats.jumps += 1;
+            }
         } else {
             stats.rejected += 1;
         }
@@ -373,9 +411,34 @@ pub fn solve_with_tape<S: OdeSystem>(
     let mut tape = Tape {
         dim: sys.dim(),
         ts: Vec::with_capacity(est + 1),
+        t_ends: Vec::with_capacity(est),
         y_starts: Vec::with_capacity(est * sys.dim()),
         saves: Vec::new(),
     };
     let sol = solve_impl(sys, ws, y0, spec, Some(&mut tape));
     (sol, tape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{ForcedLinear, forced_jumps};
+
+    /// A save exactly at a jump comes from the step starting at `next_float(J)`, at a tiny
+    /// negative `theta` (diffrax `save_ts_impl`; spec `jump-times.md` 2.1 item 5).
+    #[test]
+    fn save_at_jump_uses_post_jump_step() {
+        let mut spec = SolveSpec::new(0.0, 20.0, 0.1, vec![4.0]);
+        spec.jump_ts = forced_jumps();
+        let (_, tape) = solve_with_tape(&ForcedLinear { k: 0.5 }, &mut (), &[0.0], &spec);
+        match tape.saves[0] {
+            SaveRec::InStep { step, theta } => {
+                assert_eq!(tape.ts[step], 4.0f64.next_up());
+                // theta = -ulp(4) / h with h about 0.4, so about -2e-15 (the spec's -1e-15 bound
+                // assumed a longer step).
+                assert!(theta > -1e-14 && theta < 0.0, "theta {theta}");
+            }
+            other => panic!("unexpected save record {other:?}"),
+        }
+    }
 }

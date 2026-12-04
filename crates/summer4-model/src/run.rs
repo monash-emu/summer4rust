@@ -217,6 +217,7 @@ impl SaveSchedule {
             method,
             control,
             max_steps,
+            jump_ts: Vec::new(),
         };
         Ok(SaveSchedule {
             steps,

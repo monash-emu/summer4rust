@@ -5,7 +5,9 @@
 //! Reference schema: `{case, system: {kind, params}, y0, t0, t1, dt0, method: "tsit5" | "euler",
 //! controller: "pid" | "constant", rtol, atol, save_ts, ys, accepted_ts, n_accepted, n_rejected,
 //! w, loss, grad_y0, grad_params}`. `kind` is one of `exp_decay`, `logistic`, `sir`,
-//! `lotka_volterra`; `system.params` is an object keyed `k` | `r, K` | `beta, gamma, N` |
+//! `lotka_volterra`, `forced_linear`, `forced_step` (params `k`; the forcing is fixed by the system,
+//! see `summer4_solve::testing`); an optional `"jump_ts": [...]` list goes to
+//! `SolveSpec::jump_ts` (absent: none). `system.params` is an object keyed `k` | `r, K` | `beta, gamma, N` |
 //! `a, b, c, d` (a flat array in the same order is accepted too). `grad_params` is compared
 //! against the adjoint's `p_bar` for the differentiable parameters (`N` of SIR is not one).
 //!
@@ -18,7 +20,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde_json::Value;
-use summer4_solve::testing::{ExpDecay, Logistic, LotkaVolterra, Sir, TestSystem};
+use summer4_solve::testing::{
+    ExpDecay, ForcedLinear, ForcedStep, Logistic, LotkaVolterra, Sir, TestSystem,
+};
 use summer4_solve::*;
 
 fn refs_dir() -> PathBuf {
@@ -82,6 +86,9 @@ fn run<S: TestSystem>(sys: &S, case: &Value, name: &str, pnames: &[&str], fails:
         "constant" => StepControl::Constant,
         c => panic!("controller {c}"),
     };
+    if let Some(j) = case.get("jump_ts") {
+        spec.jump_ts = vec_f(j);
+    }
     if let Some(ms) = case.get("max_steps").and_then(Value::as_u64) {
         spec.max_steps = ms as usize;
     }
@@ -242,6 +249,24 @@ fn parity_with_diffrax_references() {
                 &case,
                 &name,
                 &["a", "b", "c", "d"],
+                &mut fails,
+            ),
+            "forced_linear" => run(
+                &ForcedLinear {
+                    k: param(p, "k", 0),
+                },
+                &case,
+                &name,
+                &["k"],
+                &mut fails,
+            ),
+            "forced_step" => run(
+                &ForcedStep {
+                    k: param(p, "k", 0),
+                },
+                &case,
+                &name,
+                &["k"],
                 &mut fails,
             ),
             kind => eprintln!("SKIPPED {name}: unknown system kind {kind}"),

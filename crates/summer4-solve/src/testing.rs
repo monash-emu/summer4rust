@@ -222,3 +222,126 @@ impl TestSystem for LotkaVolterra {
         }
     }
 }
+
+/// Knot values of the forcing `u` of [`ForcedLinear`] and [`ForcedStep`], at the times `2 j`.
+pub const FORCED_VALUES: [f64; 11] = [0.0, 1.0, 0.2, 1.5, 0.3, 1.2, 0.0, 0.8, 0.1, 1.0, 0.5];
+
+/// The step values `W = V ++ [0.5]` of [`ForcedStep`].
+const FORCED_STEP_VALUES: [f64; 12] = [0.0, 1.0, 0.2, 1.5, 0.3, 1.2, 0.0, 0.8, 0.1, 1.0, 0.5, 0.5];
+
+/// The interior knots `2, 4, ..., 18` of the forcing (the jump times of the forced systems).
+pub fn forced_jumps() -> Vec<f64> {
+    (1..10).map(|j| 2.0 * j as f64).collect()
+}
+
+/// `dy = -k y + u(t)`, `u` linear through the knots `(2 j, V[j])`, `j = 0..=10`, flat outside.
+/// Parameters `[k]`. `u` does not depend on `k`.
+#[derive(Clone, Debug)]
+pub struct ForcedLinear {
+    /// Decay rate.
+    pub k: f64,
+}
+
+impl ForcedLinear {
+    fn u(t: f64) -> f64 {
+        let v = &FORCED_VALUES;
+        if t <= 0.0 {
+            return v[0];
+        }
+        if t >= 20.0 {
+            return v[10];
+        }
+        // searchsorted(knots, t, side="right"), clamped to 1..=10.
+        let i = (((t / 2.0).floor() as usize) + 1).clamp(1, 10);
+        let (x0, x1) = (2.0 * (i - 1) as f64, 2.0 * i as f64);
+        let (lo, hi) = (v[i - 1], v[i]);
+        lo + (t - x0) / (x1 - x0) * (hi - lo)
+    }
+}
+
+impl OdeSystem for ForcedLinear {
+    no_workspace!(1);
+    fn rhs(&self, _: &mut (), t: f64, y: &[f64], dy: &mut [f64]) {
+        dy[0] = -self.k * y[0] + Self::u(t);
+    }
+}
+
+impl OdeVjp for ForcedLinear {
+    fn n_params(&self) -> usize {
+        1
+    }
+    fn rhs_vjp(
+        &self,
+        _: &mut (),
+        _t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        y_bar[0] += -self.k * v[0];
+        p_bar[0] += -y[0] * v[0];
+    }
+}
+
+impl TestSystem for ForcedLinear {
+    fn params(&self) -> Vec<f64> {
+        vec![self.k]
+    }
+    fn with_params(&self, p: &[f64]) -> Self {
+        Self { k: p[0] }
+    }
+}
+
+/// `dy = -k y + u(t)`, `u(t) = W[#{j : 2 j <= t}]` (right-continuous step), `W = V ++ [0.5]`.
+/// Parameters `[k]`.
+#[derive(Clone, Debug)]
+pub struct ForcedStep {
+    /// Decay rate.
+    pub k: f64,
+}
+
+impl ForcedStep {
+    fn u(t: f64) -> f64 {
+        let count = if t < 0.0 {
+            0
+        } else {
+            (((t / 2.0).floor() as usize) + 1).min(11)
+        };
+        FORCED_STEP_VALUES[count]
+    }
+}
+
+impl OdeSystem for ForcedStep {
+    no_workspace!(1);
+    fn rhs(&self, _: &mut (), t: f64, y: &[f64], dy: &mut [f64]) {
+        dy[0] = -self.k * y[0] + Self::u(t);
+    }
+}
+
+impl OdeVjp for ForcedStep {
+    fn n_params(&self) -> usize {
+        1
+    }
+    fn rhs_vjp(
+        &self,
+        _: &mut (),
+        _t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        y_bar[0] += -self.k * v[0];
+        p_bar[0] += -y[0] * v[0];
+    }
+}
+
+impl TestSystem for ForcedStep {
+    fn params(&self) -> Vec<f64> {
+        vec![self.k]
+    }
+    fn with_params(&self, p: &[f64]) -> Self {
+        Self { k: p[0] }
+    }
+}
