@@ -14,7 +14,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use summer4_expr::{ExtraParams, ParamValues};
 use summer4_solve::{
-    Method, OdeSystem, PidController, Solution, SolveSpec, Stats, Status, StepControl, solve,
+    Method, OdeSystem, PidController, Solution, SolveSpec, SolverKernels, Stats, Status,
+    StepControl, solve_with_kernels,
 };
 
 use crate::compiled::CompiledModel;
@@ -330,7 +331,13 @@ impl SavedModel {
         let mut sched = SaveSchedule::new(&self.plan, spec)?;
         sched.set_jumps(&self.model, prepared, spec.jumps);
         let mut ws = prepared.workspace();
-        let sol = solve(prepared, &mut ws, prepared.y0(), &sched.solve);
+        let kernels = self
+            .model
+            .src
+            .as_ref()
+            // A model compiled without a source (no TapeOptions recorded) uses the default kernels.
+            .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
+        let sol = solve_with_kernels(prepared, &mut ws, prepared.y0(), &sched.solve, kernels);
         Ok(self.assemble(prepared, &mut ws, &sched, sol))
     }
 

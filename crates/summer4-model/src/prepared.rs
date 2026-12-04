@@ -173,6 +173,23 @@ impl<'m> Prepared<'m> {
         self.model.step_tape().forward(&mut ws.vals);
     }
 
+    /// The reverse half of [`OdeVjp::rhs_vjp`]: zero the active adjoints, seed `dy` with `v`,
+    /// reverse the step tape over the forward values in `ws.vals`, accumulate into `y_bar` and
+    /// `p_bar`. Exact: a reverse never changes the forward values.
+    fn step_reverse(&self, ws: &mut StepWs, v: &[f64], y_bar: &mut [f64], p_bar: &mut [f64]) {
+        let l = self.model.step_layout();
+        let step = self.model.step_tape();
+        step.zero_active_adj(&mut ws.adj);
+        ws.adj[l.dy.range()].copy_from_slice(v);
+        step.reverse(&ws.vals, &mut ws.adj);
+        for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
+            *b += a;
+        }
+        for (b, a) in p_bar.iter_mut().zip(&ws.adj[l.h.range()]) {
+            *b += a;
+        }
+    }
+
     /// Back-propagate cotangents of `H` and `y0` through the run tape to the flat parameters:
     /// `p_bar = (dH/dp)^T h_bar (+ (dy0/dp)^T y0_bar)`.
     ///
@@ -269,16 +286,40 @@ impl OdeVjp for Prepared<'_> {
     ) {
         // Recompute the forward values at (t, y), then one reverse sweep seeded at `dy`.
         self.eval_step(ws, t, y);
+        self.step_reverse(ws, v, y_bar, p_bar);
+    }
+
+    fn rhs_vjp_after_rhs(
+        &self,
+        ws: &mut StepWs,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
         let l = self.model.step_layout();
-        let step = self.model.step_tape();
-        step.zero_active_adj(&mut ws.adj);
-        ws.adj[l.dy.range()].copy_from_slice(v);
-        step.reverse(&ws.vals, &mut ws.adj);
-        for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
-            *b += a;
+        debug_assert_eq!(
+            ws.vals[l.t.at(0)].to_bits(),
+            t.to_bits(),
+            "rhs_vjp_after_rhs: t mismatch: ws.t={:e} vs t={:e}",
+            ws.vals[l.t.at(0)],
+            t
+        );
+        debug_assert_eq!(
+            y.len(),
+            l.y.n(),
+            "rhs_vjp_after_rhs: y length mismatch: {} vs {}",
+            y.len(),
+            l.y.n()
+        );
+        for (i, (&a, &b)) in ws.vals[l.y.range()].iter().zip(y).enumerate() {
+            debug_assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "rhs_vjp_after_rhs: y[{i}] mismatch: ws={a:e} vs y={b:e}"
+            );
         }
-        for (b, a) in p_bar.iter_mut().zip(&ws.adj[l.h.range()]) {
-            *b += a;
-        }
+        self.step_reverse(ws, v, y_bar, p_bar);
     }
 }

@@ -14,7 +14,9 @@
 //!    API twin of the crate's `testkit::assert_fast_matches_reference`, which integration tests
 //!    cannot reach.
 //! 3. **Lowering:** the default and the `TapeOptions::reference()` compiles give equal `y0`, `H`,
-//!    `rhs`, `rhs_vjp`, `run_vjp`, `save` and `save_vjp`.
+//!    `rhs`, `rhs_vjp`, `run_vjp`, `save` and `save_vjp`. On the default compile, `rhs` then
+//!    `rhs_vjp_after_rhs` matches `rhs_vjp` bitwise, and a second `rhs_vjp_after_rhs` on the
+//!    same workspace matches again.
 //!
 //! The corpus needs no `parity/refs`, so it always runs.
 use summer4_expr::scalar::Dual64;
@@ -272,6 +274,23 @@ fn check_model(label: &str, model: &FlowModel, plan: &SavePlan) {
         assert_same(&tag, "rhs_vjp y_bar", &yb_f, &yb_r);
         assert_same(&tag, "rhs_vjp h_bar", &pb_f, &pb_r);
 
+        // Default compile: rhs then rhs_vjp_after_rhs equals rhs_vjp; a second after_rhs
+        // on the same workspace matches again (reverse leaves forward values intact).
+        let mut ws_a = prep_f.workspace();
+        let mut ws_b = prep_f.workspace();
+        let mut dy_a = vec![0.0; n];
+        prep_f.rhs(&mut ws_a, t, &y, &mut dy_a);
+        let (mut yb_a, mut yb_b) = (vec![0.0; n], vec![0.0; n]);
+        let (mut pb_a, mut pb_b) = (vec![0.0; n_h], vec![0.0; n_h]);
+        prep_f.rhs_vjp_after_rhs(&mut ws_a, t, &y, &v, &mut yb_a, &mut pb_a);
+        prep_f.rhs_vjp(&mut ws_b, t, &y, &v, &mut yb_b, &mut pb_b);
+        assert_same(&tag, "rhs_vjp_after_rhs y_bar", &yb_a, &yb_b);
+        assert_same(&tag, "rhs_vjp_after_rhs h_bar", &pb_a, &pb_b);
+        let (mut yb_a2, mut pb_a2) = (vec![0.0; n], vec![0.0; n_h]);
+        prep_f.rhs_vjp_after_rhs(&mut ws_a, t, &y, &v, &mut yb_a2, &mut pb_a2);
+        assert_same(&tag, "rhs_vjp_after_rhs again y_bar", &yb_a2, &yb_b);
+        assert_same(&tag, "rhs_vjp_after_rhs again h_bar", &pb_a2, &pb_b);
+
         let (mut s_f, mut s_r) = (vec![0.0; width], vec![0.0; width]);
         prep_f.save(&mut ws_f, t, &y, &mut s_f);
         prep_r.save(&mut ws_r, t, &y, &mut s_r);
@@ -359,4 +378,32 @@ fn p9_eight_age_bands() {
         &p9(BetaShape::Linear, 8),
         &SavePlan::everything(),
     );
+}
+
+/// `rhs_vjp_after_rhs` requires the workspace to hold the forward at the same `(t, y)`.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "rhs_vjp_after_rhs: t mismatch")]
+fn rhs_vjp_after_rhs_rejects_wrong_t() {
+    let c = ladder_cases()
+        .into_iter()
+        .find(|c| c.case == "P7")
+        .expect("P7");
+    let sm = c
+        .model
+        .compile(&CompileOptions::default())
+        .unwrap()
+        .plan_saves(&c.plan, &PlanOptions::default())
+        .unwrap();
+    let p = vec![0.5; sm.params().len()];
+    let prep = sm.prepare(&p, None).unwrap();
+    let n = prep.y0().len();
+    let y = prep.y0().to_vec();
+    let v = vec![1.0; n];
+    let mut ws = prep.workspace();
+    let mut dy = vec![0.0; n];
+    prep.rhs(&mut ws, 1.0, &y, &mut dy);
+    let mut y_bar = vec![0.0; n];
+    let mut p_bar = vec![0.0; prep.h().len()];
+    prep.rhs_vjp_after_rhs(&mut ws, 2.0, &y, &v, &mut y_bar, &mut p_bar);
 }

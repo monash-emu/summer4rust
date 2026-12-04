@@ -4,17 +4,19 @@
 //! For every exported case, both compiles must give bitwise-equal results (NaN equal to NaN):
 //!
 //! * **L3:** every raw save and the final state of every export run, the step record
-//!   (`RunTape::solve_tape().step_times()`, `accepted_steps()`) and the solver statistics;
-//!   identical right-hand-side values must give identical steps.
+//!   (`RunTape::solve_tape().step_times()`, `accepted_steps()`), the solver statistics and the
+//!   parameter gradient through `SavedModel::vjp`; identical right-hand-side values must give
+//!   identical steps.
 //! * **L4:** every named output of the case's `OutputSet`, and the output's step statistics.
-//! * **L5:** `log_likelihood` and `log_likelihood_and_grad` at every L5 point of P7, P9_linear and
-//!   P9_smooth.
+//! * **L5:** `log_likelihood` and `log_likelihood_and_grad` at every L5 point of P7, P9_linear,
+//!   P9_smooth and P9_linear_jumps.
 //!
 //! Cases skip with a message when `parity/refs` is absent.
 mod common;
 #[path = "common/p9.rs"]
 mod p9;
 
+use indexmap::IndexMap;
 use summer4_expr::{compartments, flow_mass, output_ref};
 use summer4_model::{
     CompileOptions, End, ModelError, PlanOptions, RunSpec, SavePlan, SolverChoice, TapeOptions,
@@ -64,6 +66,8 @@ struct L3Run {
     step_times: Vec<f64>,
     accepted: usize,
     sol_stats: summer4_solve::Stats,
+    /// Parameter gradient of unit-ish save cotangents; `None` when hard conditions refuse.
+    p_bar: Option<Vec<f64>>,
 }
 
 fn l3_runs(case: &str, opts: &CompileOptions) -> Vec<(String, L3Run)> {
@@ -131,6 +135,19 @@ fn l3_runs(case: &str, opts: &CompileOptions) -> Vec<(String, L3Run)> {
         let (res, tape) = sm
             .run_with_tape(prep, &spec)
             .unwrap_or_else(|e| panic!("{case}/{name}: {e}"));
+        let mut s_bar: IndexMap<std::sync::Arc<str>, Vec<f64>> = IndexMap::new();
+        for (k, s) in &res.saves {
+            let mut sb = vec![0.0; s.values.len()];
+            for (i, slot) in sb.iter_mut().enumerate() {
+                *slot = 1.0 + 0.001 * (i % 97) as f64;
+            }
+            s_bar.insert(k.clone(), sb);
+        }
+        let p_bar = match sm.vjp(&tape, &s_bar, &[]) {
+            Ok(g) => Some(g.p_bar),
+            Err(ModelError::HardConditionsRefused { .. }) => None,
+            Err(e) => panic!("{case}/{name}: vjp: {e}"),
+        };
         let saves = res
             .saves
             .iter()
@@ -146,6 +163,7 @@ fn l3_runs(case: &str, opts: &CompileOptions) -> Vec<(String, L3Run)> {
                 step_times: tape.solve_tape().step_times().to_vec(),
                 accepted: tape.solve_tape().accepted_steps(),
                 sol_stats: tape.solution().stats,
+                p_bar,
             },
         ));
     }
@@ -175,6 +193,14 @@ fn check_l3(case: &str) {
             assert_same(&label, &format!("{k} times"), ts_x, ts_y);
             assert_same(&label, &format!("{k} values"), v_x, v_y);
         }
+        match (&x.p_bar, &y.p_bar) {
+            (None, None) => {}
+            (Some(px), Some(py)) => assert_same(&label, "p_bar", px, py),
+            _ => panic!("{label}: p_bar presence mismatch"),
+        }
+        if case == "P9_linear_jumps" {
+            assert!(x.stats.jumps > 0, "{label}: expected jumps > 0");
+        }
         println!(
             "{label}: {} saves, {} accepted steps: identical",
             x.saves.len(),
@@ -200,6 +226,7 @@ l3_test!(l3_p5b, "P5b", "P5b_adjust");
 l3_test!(l3_p6, "P6_proportionate", "P6_assortative");
 l3_test!(l3_p7, "P7");
 l3_test!(l3_p9, "P9_linear", "P9_smooth");
+l3_test!(l3_p9_jumps, "P9_linear_jumps");
 
 // ---- L4 ----------------------------------------------------------------------------------------
 
@@ -282,7 +309,7 @@ fn outputs_for(case: &str) -> OutputSet {
             o.set("new_infections", flow_mass("infection").total(), true)
                 .unwrap();
         }
-        "P9_linear" | "P9_smooth" => return p9::output_set(16),
+        "P9_linear" | "P9_linear_jumps" | "P9_smooth" => return p9::output_set(16),
         _ => unreachable!(),
     }
     o
@@ -432,4 +459,9 @@ fn l5_p9_linear() {
 #[test]
 fn l5_p9_smooth() {
     l5_p9("P9_smooth");
+}
+
+#[test]
+fn l5_p9_linear_jumps() {
+    l5_p9("P9_linear_jumps");
 }

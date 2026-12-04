@@ -91,6 +91,10 @@ pub struct TapeOptions {
     /// folded constant has tangent exactly 0, where the unfolded instruction would compute
     /// `partial × 0` (NaN when the partial is infinite).
     pub fold_constants: bool,
+    /// Solver: the adjoint reuses stage evaluations (`SolverKernels::reuse_stages`). Exact.
+    pub solver_reuse_stages: bool,
+    /// Solver: vectorisable stage loops (`SolverKernels::vector_loops`). Exact.
+    pub solver_vector_loops: bool,
 }
 
 impl Default for TapeOptions {
@@ -102,6 +106,8 @@ impl Default for TapeOptions {
             matvec_transpose: true,
             elide_identity_gather: true,
             fold_constants: true,
+            solver_reuse_stages: true,
+            solver_vector_loops: true,
         }
     }
 }
@@ -115,7 +121,17 @@ impl TapeOptions {
             matvec_transpose: false,
             elide_identity_gather: false,
             fold_constants: false,
+            solver_reuse_stages: false,
+            solver_vector_loops: false,
         }
+    }
+
+    /// The solver kernels these options select.
+    pub(crate) fn solver_kernels(&self) -> summer4_solve::SolverKernels {
+        let mut k = summer4_solve::SolverKernels::default();
+        k.reuse_stages = self.solver_reuse_stages;
+        k.vector_loops = self.solver_vector_loops;
+        k
     }
 }
 

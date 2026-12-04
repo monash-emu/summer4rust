@@ -6,8 +6,8 @@
 //!
 //! 1. save cotangents go through [`Prepared::save_vjp`] at every reached unique save time,
 //!    giving `ys_bar` and a direct `H_bar`;
-//! 2. [`summer4_solve::adjoint`] replays the accepted steps, giving `y0_bar` and the per-stage
-//!    `H_bar` of `rhs_vjp`;
+//! 2. [`summer4_solve::adjoint_with_kernels`] replays the accepted steps, giving `y0_bar` and
+//!    the per-stage `H_bar` of `rhs_vjp`;
 //! 3. [`Prepared::run_vjp_full`] carries `H_bar`, `y0_bar` and the closed-root cotangents back
 //!    to `p`.
 //!
@@ -18,7 +18,10 @@
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use summer4_solve::{OdeSystem, Solution, SolveSpec, Tape, adjoint, solve_with_tape};
+use summer4_solve::{
+    OdeSystem, Solution, SolveSpec, SolverKernels, Tape, adjoint_with_kernels,
+    solve_with_tape_kernels,
+};
 
 use crate::error::ModelError;
 use crate::prepared::Prepared;
@@ -83,7 +86,14 @@ impl SavedModel {
         let mut schedule = SaveSchedule::new(&self.plan, spec)?;
         schedule.set_jumps(&self.model, &prepared, spec.jumps);
         let mut ws = prepared.workspace();
-        let (sol, solve) = solve_with_tape(&prepared, &mut ws, prepared.y0(), &schedule.solve);
+        let kernels = self
+            .model
+            .src
+            .as_ref()
+            // A model compiled without a source (no TapeOptions recorded) uses the default kernels.
+            .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
+        let (sol, solve) =
+            solve_with_tape_kernels(&prepared, &mut ws, prepared.y0(), &schedule.solve, kernels);
         let raw = self.assemble(&prepared, &mut ws, &schedule, sol.clone());
         Ok((
             raw,
@@ -177,7 +187,21 @@ impl SavedModel {
                 &mut h_bar,
             );
         }
-        let (y0_bar, h_step) = adjoint(prepared, &mut ws, &tape.solve, &sched.solve, &ys_bar);
+        let kernels = self
+            .model
+            .src
+            .as_ref()
+            // A model compiled without a source (no TapeOptions recorded) uses the default kernels.
+            .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
+        let (y0_bar, h_step) = adjoint_with_kernels(
+            prepared,
+            &mut ws,
+            &tape.solve,
+            &sched.solve,
+            &ys_bar,
+            None,
+            kernels,
+        );
         for (b, a) in h_bar.iter_mut().zip(&h_step) {
             *b += a;
         }
