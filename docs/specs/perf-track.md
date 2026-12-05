@@ -1,12 +1,13 @@
 # Plan: the performance track (tape vectorisation, hoisting, XLA-style rewrites)
 
-Status: plan, 2026-12-04; Phase C measured 2026-12-05. Phase A has a full implementation
+Status: plan, 2026-12-04; Phase C measured 2026-12-05; Phase D specified 2026-12-05. Phase A has a full implementation
 spec in [perf-phase-a.md](perf-phase-a.md) and is measured in
 [perf-phase-a.md (results)](../results/perf-phase-a.md); Phase B has a full implementation spec in
 [perf-phase-b.md](perf-phase-b.md) and is measured in
 [perf-phase-b.md (results)](../results/perf-phase-b.md); Phase C has a full implementation spec in
 [perf-phase-c.md](perf-phase-c.md) and is measured in
-[perf-phase-c.md (results)](../results/perf-phase-c.md). Numerics are judged by decision
+[perf-phase-c.md (results)](../results/perf-phase-c.md); Phase D (gradients through adaptive
+solves) has a full implementation spec in [perf-phase-d.md](perf-phase-d.md). Numerics are judged by decision
 [0005](../decisions/0005-equivalence-not-exact-parity.md); this track adds a stricter internal bar
 (section 4).
 
@@ -65,6 +66,7 @@ What the code says about where the time goes (read from `lower.rs`, `lower_epi.r
 | **A. SIMD and vectorisation** ([spec](perf-phase-a.md)) | slice kernels the compiler vectorises; contiguous-run forms of gathers, scatters and segment sums; one fused instruction per flow (mass and `dy` updates); `MatVec` as column sweeps over a transposed copy; activity-pruned reverse; adjoint zeroing of active slots only | tape time about halved; gradient 3.1 to about 1.8-2.2 ms; slope 0.96 to about 0.75-0.8 | exact (same operations in the same order) |
 | **B. Removing sweeps** ([spec](perf-phase-b.md)) | the adjoint evaluates each stage once and reverses it in place, reusing the next step's first stage (967 of 3025 forward sweeps at P9); constant folding and literal adjustment factors; solver loops interchanged so they vectorise. Hoisting run-stage chains and parameter factors moved to Phase C (not exact) | a further 20-25% after Phase A's measured 1.57 ms: about 1.2-1.3 ms | exact (no gated rewrite left in Phase B) |
 | **C. Cheaper instructions** ([spec](perf-phase-c.md), section 7) | O(1) activity lookups in the reverse; one `MulChain` instruction per run of multiplies and masked adjustments (the exact fusion of parameter adjustment factors); register-blocked `MatVecT` | a further 9-15% after Phase B's measured 1.167 ms: about 1.00-1.06 ms | exact; no order-changing rewrite clears the bar at P9 (D-perf-9) |
+| **D. Gradients through adaptive solves** ([spec](perf-phase-d.md), section 8) | the save tape keeps only the instructions the saves read (exact); an opt-in frozen step grid (no controller, no rejected attempts; one grid per NUTS sampling run) to test whether step-decision discontinuities explain P9-linear's divergence excess; ensemble lanes across chains, gated | a further 10-14% after Phase C's measured 1.036 ms: about 0.89-0.93 ms; the grid 2-5% more where used | exact by default (D-perf-10); the grid is opt-in and judged by 0005 (D-perf-11, D-perf-12) |
 
 Each phase ends with the same measurement (section 3), and its results go to
 `docs/results/perf-phase-<x>.md` with the before/after tables.
@@ -245,9 +247,45 @@ Doesn't fit without JIT: code generation per model, register allocation across i
 shape-specialised kernels beyond a small set (C3's const-generic sides 2 to 16 are that set),
 autotuning. Lane-batching the 4 `vmap` rows into SIMD lanes doesn't fit either: adaptive step
 sizes diverge per row, so the rows can't run in lockstep. Rows already run in parallel (B9: 2x
-faster than JAX).
+faster than JAX). (Phase D revisits this on a shared frozen step grid, where lockstep is possible;
+it stays gated, section 8.)
 
-## 8. Decisions for the maintainers
+## 8. Phase D: gradients through adaptive solves
+
+Full implementation spec: [perf-phase-d.md](perf-phase-d.md). The maintainers asked for
+optimisation aimed at gradients through adaptive ODE solves. Its section 1.1 splits C4's 1.036 ms
+gradient by part (forward solve 19%, of which rejected attempts 3.8%; saves 15%; adjoint 42%; the
+rest outside the tape); its section 1.2 gives the reasons for each change to the outline below.
+
+| Card | Scope (files) | What | Expected (P9-linear 64 states, from 1.036 ms) | Numerics |
+|---|---|---|---|---|
+| **D2 sliced save tape** | new `tape/slice.rs`, `lower.rs`, `model.rs`, `save.rs` | The save tape keeps only the instructions the save requests read (backward liveness). Today it is the whole step tape plus the suffix, run forward in the solve and forward plus reverse in every save VJP, for each of the 211 daily saves; P9's `onset` save needs one `FlowAccum` | 10-14% | exact (one edge case, D-perf-10) |
+| **D1a / D1b / D1c frozen step grid** | `summer4-solve` (`spec.rs`, `solve.rs`, `controller.rs`); `run.rs`, `grad.rs`; `problem.rs`; `calibration.rs`; the bench, inference and NUTS tests | `StepControl::Grid`: Tsit5 on a recorded step sequence, error estimate reported on every step; `Problem::set_step_grid` (interior state, so the bridge needs no new plumbing); in NUTS one grid recorded after warmup at the chains' mean position, shared by all chains for the whole sampling run | 2-5% where used (rejected attempts only) | opt-in; bitwise on replay at the recording point; judged by 0005 elsewhere |
+| **D2 probe** | `perf_p9.rs` | Arms with cotangents only on the 31 observation-time rows, and with saves only there: the upper bound of the accumulator-state design after D2 | measured | |
+| **D3 ensemble lanes** | new `tape/lanes.rs`, `summer4-solve/src/lanes.rs`, `summer4-model/src/lanes.rs`, bridge | `L` chains in lockstep on one thread over a shared grid; gated on D1, a probe (`projected_L4 >= 0.25`) and a core-bound workload | per-chain CPU 20-35% at best; wall-clock only when chains outnumber free cores | exact per lane |
+| **D4 / D5 measure** | harness, results doc | interleaved arms, roughness scan, inference under the grid, NUTS divergences (P9-linear with jumps, seeds 0 and 1, grid against a split-run control; SJ6 had 48 and 27 of 3200, summer4 17) | | |
+
+Corrections to the outline, from the code and the measurements:
+- **D1's 12-20% is 2-5%.** Only rejected attempts disappear (forward sweeps, 3.8% jumps off, about
+  2.5% with jump times); the controller is one norm per attempt. Its value is the experiment.
+- **Re-adapting at trajectory boundaries is not possible through the bridge** (numpyro's
+  trajectories run inside a jitted loop the host never sees, and rows are chains only for
+  vectorized chains), and a history-dependent density would break the sampler's target. One grid
+  per sampling run replaces it. A divergence needs an energy error above 1000, far above the size of
+  a step-decision flip, so the prediction is "no change"; a roughness scan measures the flips
+  directly.
+- **D2's accumulator states are a modelling change** (an exact integral instead of summer4's
+  trapezoid on daily rates, about 1e-3 relative apart, a thousand times the 0005 envelope), and
+  most of their speed comes from the save tape running the whole step tape, which an exact slice
+  removes. They are deferred behind a probe (D-perf-13).
+- **D3's 1.5-2.5x is not supported:** Phase A's element loops already fill the SIMD unit within one
+  chain; lanes amortise only per-instruction fixed costs, and rows already run on separate threads.
+- Rejected directions stay rejected: continuous adjoints (gradient not that of the discretised
+  density), forward sensitivities (cost grows with the parameter count; only P7-sized calibrations
+  would gain). Looser tolerances or a higher-order method are modelling decisions; per-model code
+  generation stays a later option.
+
+## 9. Decisions for the maintainers
 
 Provisional ids; numbers are taken on `main` when the decisions land.
 
@@ -278,3 +316,7 @@ Provisional ids; numbers are taken on `main` when the decisions land.
   `Instr::MulChain` / `ChainFactor`; no order-changing rewrite in Phase C, with the acceptance
   protocol for when one returns. Text and recommendations:
   [perf-phase-c.md](perf-phase-c.md) section 11.
+- **D-perf-10 to D-perf-14** (Phase D): the sliced save tape on by default (and its one edge
+  case); the public step-grid API with `Problem`'s interior grid state; the frozen-grid sampling
+  protocol; accumulator outputs as a modelling choice; ensemble lanes, gated. Text and
+  recommendations: [perf-phase-d.md](perf-phase-d.md) section 10.
