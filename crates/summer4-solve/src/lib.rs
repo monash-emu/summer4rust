@@ -42,6 +42,6 @@ mod equiv_tests;
 pub use adjoint::{adjoint, adjoint_with_final, adjoint_with_kernels};
 pub use solve::{Tape, solve, solve_with_kernels, solve_with_tape, solve_with_tape_kernels};
 pub use spec::{
-    Method, PidController, Solution, SolveSpec, SolverKernels, Stats, Status, StepControl,
+    Method, PidController, Solution, SolveSpec, SolverKernels, Stats, Status, StepControl, StepGrid,
 };
 pub use system::{OdeSystem, OdeVjp};

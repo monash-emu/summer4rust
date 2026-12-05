@@ -30,6 +30,8 @@ pub(crate) struct Adapted {
     pub keep: bool,
     pub next_t0: f64,
     pub next_t1: f64,
+    /// The RMS error norm `adapt` used (see [`PidController::err_norm`]).
+    pub err: f64,
 }
 
 /// `jnp.clip(x, min, max)` = `minimum(maximum(x, min), max)`, NaN-propagating.
@@ -53,6 +55,26 @@ impl PidController {
         (t0 + dt0).min(t1)
     }
 
+    /// The RMS error norm `adapt` uses (NaN guard on `y1_candidate` included). `y_error` must
+    /// already have NaNs replaced by `inf`.
+    pub(crate) fn err_norm(&self, y0: &[f64], y1_candidate: &[f64], y_error: &[f64]) -> f64 {
+        // NaN guard: scale with y0 if the candidate has any NaN.
+        let nan = y1_candidate.iter().any(|v| v.is_nan());
+        let mut acc = 0.0;
+        for m in 0..y0.len() {
+            let y1m = if nan { y0[m] } else { y1_candidate[m] };
+            let scale = y0[m].abs().max(y1m.abs());
+            let q = y_error[m] / (self.atol + scale * self.rtol);
+            acc += q * q;
+        }
+        // RMS norm; a state of dimension 0 has error 0.
+        if y0.is_empty() {
+            0.0
+        } else {
+            (acc / y0.len() as f64).sqrt()
+        }
+    }
+
     /// diffrax `PIDController.adapt_step_size` with `error_order = solver.order() = 5` (Tsit5, the
     /// only method here with an error estimate; `AbstractSolver.error_order` returns `order()` for ODEs).
     ///
@@ -67,21 +89,7 @@ impl PidController {
         y_error: &[f64],
     ) -> Adapted {
         let prev_dt = t1 - t0;
-        // NaN guard: scale with y0 if the candidate has any NaN.
-        let nan = y1_candidate.iter().any(|v| v.is_nan());
-        let mut acc = 0.0;
-        for m in 0..y0.len() {
-            let y1m = if nan { y0[m] } else { y1_candidate[m] };
-            let scale = y0[m].abs().max(y1m.abs());
-            let q = y_error[m] / (self.atol + scale * self.rtol);
-            acc += q * q;
-        }
-        // RMS norm; a state of dimension 0 has error 0.
-        let err = if y0.is_empty() {
-            0.0
-        } else {
-            (acc / y0.len() as f64).sqrt()
-        };
+        let err = self.err_norm(y0, y1_candidate, y_error);
         let mut keep = err < 1.0; // strict
         if self.dtmin.is_some() {
             keep |= state.at_dtmin;
@@ -142,6 +150,7 @@ impl PidController {
             keep,
             next_t0,
             next_t1,
+            err,
         }
     }
 }

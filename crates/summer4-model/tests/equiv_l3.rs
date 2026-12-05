@@ -436,6 +436,7 @@ fn solver_choices_resolve_as_the_spec_table_says() {
     let pid = |c: StepControl| match c {
         StepControl::Pid(p) => (p.rtol, p.atol),
         StepControl::Constant => panic!("constant"),
+        _ => panic!("unexpected control"),
     };
     let (m, c) = SolverChoice::Default {
         rtol: None,
