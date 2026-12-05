@@ -69,9 +69,10 @@ impl Default for CompileOptions {
 }
 
 /// Lowering, interpreter and solver switches of the performance track (specs perf-phase-a.md,
-/// perf-phase-b.md and perf-phase-c.md). Every combination computes exactly the same numbers
-/// (same operations in the same order); the switches exist for equivalence tests, A/B timing and
-/// bisecting.
+/// perf-phase-b.md, perf-phase-c.md and perf-phase-d.md). Every default-on rewrite keeps forward
+/// values and gradients bit for bit against the reference interpreter, except the one documented
+/// edge case of [`TapeOptions::slice_save_tape`]. The switches exist for equivalence tests, A/B
+/// timing and bisecting.
 ///
 /// Where a fast kernel or lowering does not exist yet, the corresponding switch has no effect and
 /// the reference behaviour runs.
@@ -105,6 +106,16 @@ pub struct TapeOptions {
     /// Fast `MatVecT` forward and `MatVec`/`MatVecT` reverse `x` pass with a register-resident
     /// accumulator for a side of 2 to 16 (spec perf-phase-c.md section 6). Exact.
     pub matvec_blocked: bool,
+    /// Card D2 (spec perf-phase-d.md section 4): the save tape keeps only the instructions the save
+    /// requests read (a backward liveness slice of the step tape plus save suffix). Forward values
+    /// of every request slot are unchanged bit for bit; the save VJP drops only reverse terms whose
+    /// cotangent is exactly zero. `false`: the save tape is the whole step tape plus the suffix.
+    ///
+    /// Edge case (D-perf-10): when a removed instruction's forward values are non-finite, or it
+    /// divides by zero, the full tape's zero-cotangent reverse can produce NaN in `y_bar` /
+    /// `h_bar` (refused by the failure rule) while the sliced tape stays finite. This can only
+    /// happen in a branch the saves do not read.
+    pub slice_save_tape: bool,
 }
 
 impl Default for TapeOptions {
@@ -121,6 +132,7 @@ impl Default for TapeOptions {
             activity_index: true,
             fuse_mul_chains: true,
             matvec_blocked: true,
+            slice_save_tape: true,
         }
     }
 }
@@ -139,6 +151,7 @@ impl TapeOptions {
             activity_index: false,
             fuse_mul_chains: false,
             matvec_blocked: false,
+            slice_save_tape: false,
         }
     }
 

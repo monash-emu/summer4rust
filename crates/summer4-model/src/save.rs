@@ -2,9 +2,11 @@
 //!
 //! A [`SavePlan`] names what a run saves ([`Quantity`] per key, optionally on its own times).
 //! [`CompiledModel::plan_saves`] expands the plan ([`expand`]), re-lowers the model with the
-//! save requests appended to the step tape and returns a [`SavedModel`]: the step tape is a
-//! prefix of the **save tape**, which evaluates every request at a state `(t, y)` (the solver's
-//! interpolated state at a save time). [`Prepared::save`](crate::Prepared::save) and
+//! save requests appended to the step tape and returns a [`SavedModel`]: the **save tape**
+//! evaluates every request at a state `(t, y)` (the solver's interpolated state at a save time).
+//! With [`TapeOptions::slice_save_tape`](crate::TapeOptions::slice_save_tape) (the default) it
+//! keeps only the instructions the requests read; otherwise it is the step tape followed by the
+//! save suffix. [`Prepared::save`](crate::Prepared::save) and
 //! [`Prepared::save_vjp`](crate::Prepared::save_vjp) run it forward and in reverse.
 //!
 //! The solve adapter (`SaveSchedule`, `RunSpec`, `RawResult`, card M5b) is not here.
@@ -133,10 +135,13 @@ pub struct SaveLayout {
     pub width: usize,
 }
 
-/// The save tape: the step tape plus the save suffix, and its layout.
+/// The save tape: the instructions that compute the save requests, and their layout.
 #[derive(Clone, Debug)]
 pub struct SaveTape {
-    /// All instructions (the step tape is its prefix; layout and pools are identical).
+    /// The instructions that compute the save requests: with
+    /// [`TapeOptions::slice_save_tape`](crate::TapeOptions::slice_save_tape) (the default) only
+    /// those the requests read (spec perf-phase-d.md section 4), otherwise the step tape followed
+    /// by the save suffix. Layout and pools are the step tape's, so one `StepWs` serves both.
     pub tape: Tape,
     /// Where each request lives.
     pub layout: SaveLayout,
@@ -176,7 +181,7 @@ impl SavedModel {
         &self.plan
     }
 
-    /// The planned compiled model (step tape = prefix of the save tape).
+    /// The planned compiled model (step and save tapes share layout and pools).
     pub fn model(&self) -> &CompiledModel {
         &self.model
     }

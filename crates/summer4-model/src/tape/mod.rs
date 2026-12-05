@@ -27,6 +27,7 @@ mod plan;
 pub mod profile;
 mod reference;
 mod reverse;
+mod slice;
 mod slices;
 #[cfg(test)]
 mod testkit;

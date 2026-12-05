@@ -117,6 +117,20 @@ ROCK4 and implicit solvers for stiff models (Kiribati), XLA FFI fast path, a nat
 posterior with nuts-rs, prebuilt wheels, a per-model codegen backend if the interpreter's
 overhead ever matters.
 
+**Revisit step-grid reuse once the native Rust NUTS exists** (maintainers, 2026-12-05). Phase D's
+frozen grid (one grid per sampling run, recorded after warmup) is shaped by numpyro: it runs whole
+trajectories inside a jitted loop, so Rust sees only parameter rows and cannot tell where a trajectory
+starts. With our own sampler those limits go, and the variants Phase D had to drop come back into scope:
+- re-adapting the grid at each trajectory boundary, or every few trajectories, keeping the target fixed
+  within a trajectory;
+- a grid per chain, rather than one shared by all chains;
+- reusing the current trajectory's forward solve and step record across its leapfrog steps;
+- checking local error estimates and re-adapting between trajectories when they exceed the tolerance;
+- sharing one grid across lockstep chains, the precondition for SIMD across chains (Phase D's D3).
+
+Phase D's divergence verdict and roughness scan (`docs/results/perf-phase-d.md`, when written) are the
+evidence for which of these is worth building. See `docs/specs/perf-phase-d.md` section 1.2.
+
 ## 4. Provenance
 
 Each session writes a summarised transcript to `provenance/sessions/`, the agent and session

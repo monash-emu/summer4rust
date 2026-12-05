@@ -111,7 +111,7 @@ impl<'m> Prepared<'m> {
         &self.closed
     }
 
-    /// Write `t` and `y`, run the whole save tape and copy every request's slot into `s`
+    /// Write `t` and `y`, run the save tape and copy every request's slot into `s`
     /// (length `layout.width`). Does not allocate.
     ///
     /// # Panics
