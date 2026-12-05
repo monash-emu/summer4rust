@@ -380,6 +380,28 @@ fn p9_eight_age_bands() {
     );
 }
 
+#[test]
+fn p9_default_tapes_have_phase_c() {
+    use summer4_model::tape::Instr;
+    for n_age in [4, 8] {
+        let cm = p9(BetaShape::Linear, n_age)
+            .compile(&CompileOptions::default())
+            .unwrap();
+        let n = cm
+            .step_tape()
+            .instrs
+            .iter()
+            .filter(|i| matches!(i, Instr::MulChain { .. }))
+            .count();
+        assert_eq!(
+            n,
+            1,
+            "p9(linear, {n_age}): expected one MulChain, got {n}: {:#?}",
+            cm.step_tape().instrs
+        );
+    }
+}
+
 /// `rhs_vjp_after_rhs` requires the workspace to hold the forward at the same `(t, y)`.
 #[cfg(debug_assertions)]
 #[test]

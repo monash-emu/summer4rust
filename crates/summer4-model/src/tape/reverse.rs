@@ -411,6 +411,68 @@ impl Tape {
                     lo[s.at(0)] = acc;
                 }
             }
+            Instr::MulChain {
+                x,
+                factors,
+                mids,
+                out,
+            } => {
+                let n = out.n();
+                let k_last = factors.len() - 1;
+                for k in (0..factors.len()).rev() {
+                    let fac = factors[k];
+                    let src = if k == 0 { *x } else { mids[k - 1] };
+                    let dst = if k == k_last { *out } else { mids[k] };
+                    let mask = fac.mask.map(|m| &p.masks[m.0 as usize][..]);
+                    let (lo, hi) = adj.split_at_mut(dst.off as usize);
+                    let v = &hi[..n];
+                    let pv = &ws[src.range()];
+                    let fa = arg(ws, fac.f, n);
+                    // The adjoint the replaced Mul output would hold.
+                    let am = |e: usize| match mask {
+                        Some(mk) => {
+                            if mk[e] {
+                                0.0 + v[e]
+                            } else {
+                                0.0
+                            }
+                        }
+                        None => v[e],
+                    };
+                    if act(src) {
+                        let t = &mut lo[src.range()];
+                        match mask {
+                            Some(mk) => {
+                                for (e, ((te, &mk_e), &ve)) in
+                                    t.iter_mut().zip(mk.iter()).zip(v.iter()).enumerate()
+                                {
+                                    *te += if mk_e { -0.0 } else { ve };
+                                    *te += am(e) * at(&fa, e);
+                                }
+                            }
+                            None => {
+                                for (e, (te, &ve)) in t.iter_mut().zip(v.iter()).enumerate() {
+                                    *te += ve * at(&fa, e);
+                                }
+                            }
+                        }
+                    }
+                    if act(fac.f) {
+                        let t = &mut lo[fac.f.range()];
+                        if is_splat(fac.f, n) {
+                            let mut s = t[0];
+                            for (e, &pe) in pv.iter().enumerate() {
+                                s += am(e) * pe;
+                            }
+                            t[0] = s;
+                        } else {
+                            for (e, (te, &pe)) in t.iter_mut().zip(pv.iter()).enumerate() {
+                                *te += am(e) * pe;
+                            }
+                        }
+                    }
+                }
+            }
             Instr::Where { c, a, b, out } => {
                 let n = out.n();
                 if partial_overlap(*a, *b) || (a == b && is_splat(*a, n)) {

@@ -71,6 +71,7 @@ pub(crate) fn kind_name(ins: &Instr) -> &'static str {
         Instr::PairGather { .. } => "PairGather",
         Instr::MaskSelect { .. } => "MaskSelect",
         Instr::MaskedScale { .. } => "MaskedScale",
+        Instr::MulChain { .. } => "MulChain",
         Instr::Interp { .. } => "Interp",
         Instr::TableInterp { .. } => "TableInterp",
         Instr::Lookup { .. } => "Lookup",

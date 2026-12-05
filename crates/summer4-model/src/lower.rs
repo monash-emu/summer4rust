@@ -637,10 +637,22 @@ impl<'a> Walked<'a> {
         run.tiny_fallback = l.opts.fast_kernels && run.layout.len < FAST_KERNELS_MIN_LEN;
         run.activity_index = l.opts.activity_index;
         run.matvec_blocked = l.opts.matvec_blocked;
+        // Card C2: fuse Mul / MaskSelect runs into MulChain on the step (and save) tape.
+        let (full, n_step) = if l.opts.fuse_mul_chains && full.takes_fast_path() {
+            let protected = protected_step_slots(&step_layout, &l.saves);
+            let boundary = if l.extras.is_some() {
+                l.n_step
+            } else {
+                full.instrs.len()
+            };
+            crate::tape::fuse_mul_chains(&full, &protected, boundary)
+        } else {
+            (full, l.n_step)
+        };
         let (step, save) = if l.extras.is_some() {
             // The step tape is the save tape's prefix: same layout and pools, so one workspace
             // serves both.
-            let step = full.prefix(l.n_step);
+            let step = full.prefix(n_step);
             let width = l.saves.values().map(|s| s.width).sum();
             let layout = SaveLayout {
                 requests: l.saves,
@@ -658,6 +670,23 @@ impl<'a> Walked<'a> {
             save,
         }
     }
+}
+
+/// Every step-workspace slot read from outside the step and save tapes: `dy`, the flow masses,
+/// the captures, the mixing checks' matrices and populations, and the save requests.
+fn protected_step_slots(step: &StepLayout, saves: &IndexMap<Arc<str>, SaveSlot>) -> Vec<Slot> {
+    let mut out = Vec::with_capacity(
+        1 + step.mass.len() + step.captures.len() + 2 * step.mixing_checks.len() + saves.len(),
+    );
+    out.push(step.dy);
+    out.extend(step.mass.iter().copied());
+    out.extend(step.captures.values().map(|(_, s)| *s));
+    for c in &step.mixing_checks {
+        out.push(c.matrix);
+        out.push(c.population);
+    }
+    out.extend(saves.values().map(|s| s.slot));
+    out
 }
 
 /// Whether `ids` is `0..n` (a gather by it is a copy).

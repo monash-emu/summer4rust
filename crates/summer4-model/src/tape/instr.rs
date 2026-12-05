@@ -10,6 +10,26 @@ use super::plan::{CodeId, IdxId, InitId, MaskId, Slot, TableId};
 /// Most arguments (and most outputs) a [`Instr::Call`] may have.
 pub const MAX_CALL_ARGS: usize = 16;
 
+/// Most factors one [`Instr::MulChain`] holds.
+pub const MAX_CHAIN_FACTORS: usize = 8;
+
+/// One factor of a [`Instr::MulChain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChainFactor {
+    /// The factor: one value per lane, or one value for every lane (length 1).
+    pub f: Slot,
+    /// Lanes the factor applies to; `None` means every lane.
+    pub mask: Option<MaskId>,
+}
+
+impl ChainFactor {
+    /// An exact multiply-chain factor (`f` per lane or broadcast; `mask` selects lanes).
+    pub fn new(f: Slot, mask: Option<MaskId>) -> Self {
+        Self { f, mask }
+    }
+}
+
 /// Comparison of a [`Instr::CmpMask`] (hard conditions, decision 0004). A comparison with NaN is
 /// false, except `Ne`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +243,23 @@ pub enum Instr {
         /// Scalar factor.
         s: Slot,
         /// Output.
+        out: Slot,
+    },
+    /// A chain of multiplications over `E = out.len` lanes (perf-phase-c.md section 5): with
+    /// `p_0 = x` and `K = factors.len()`, for `k` in `0..K`:
+    /// `p_{k+1}[e] = mask_k[e] ? p_k[e] * f_k[e or 0] : p_k[e]` (every lane when `mask_k` is
+    /// `None`). `p_1 .. p_{K-1}` are written to `mids[0 .. K-1]`, `p_K` to `out`. Exactly equal,
+    /// forward and reverse, to the `Binary(Mul)` and `MaskSelect` instructions it replaces;
+    /// the replaced `Mul` outputs of masked factors are not written.
+    MulChain {
+        /// `p_0` (length `E`).
+        x: Slot,
+        /// The factors, in order (2 or more instructions' worth; at most
+        /// [`MAX_CHAIN_FACTORS`]).
+        factors: Box<[ChainFactor]>,
+        /// `p_1 .. p_{K-1}` (each length `E`, ascending offsets).
+        mids: Box<[Slot]>,
+        /// `p_K` (length `E`).
         out: Slot,
     },
 
@@ -473,6 +510,12 @@ impl Instr {
                 f(*x);
                 f(*s);
             }
+            Instr::MulChain { x, factors, .. } => {
+                f(*x);
+                for fac in factors.iter() {
+                    f(fac.f);
+                }
+            }
             Instr::Interp { xp, fp, x, .. } => {
                 f(*xp);
                 f(*fp);
@@ -573,6 +616,12 @@ impl Instr {
             | Instr::Transpose { out, .. }
             | Instr::RowNormalize { out, .. }
             | Instr::FlowMass { out, .. } => f(*out),
+            Instr::MulChain { mids, out, .. } => {
+                for s in mids.iter() {
+                    f(*s);
+                }
+                f(*out);
+            }
             Instr::FlowAccum { mass, .. } => f(*mass),
             Instr::ScatterAdd { .. } => {}
             Instr::Call { outs, aux, .. } => {

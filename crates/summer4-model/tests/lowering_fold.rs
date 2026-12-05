@@ -60,9 +60,13 @@ fn susc_old_factor(cm: &CompiledModel, n_age: usize) -> Vec<f64> {
 #[test]
 fn p9_step_tape_folds_constants() {
     let m = p9(BetaShape::Linear, 16);
-    let default = m.compile(&CompileOptions::default()).unwrap();
+    // Card C2: keep the Phase B instruction stream by turning only fuse_mul_chains off.
+    let mut phase_b = TapeOptions::default();
+    phase_b.fuse_mul_chains = false;
+    let default = m.compile(&opts_with(phase_b)).unwrap();
     let mut no_fold = TapeOptions::default();
     no_fold.fold_constants = false;
+    no_fold.fuse_mul_chains = false;
     let unfolded = m.compile(&opts_with(no_fold)).unwrap();
     let reference = m.compile(&opts_with(TapeOptions::reference())).unwrap();
 
@@ -137,6 +141,15 @@ fn p9_step_tape_folds_constants() {
     assert!(
         !vals.is_empty() && vals.iter().all(|&v| v.to_bits() == AGEING_RATE.to_bits()),
         "ageing rate constant should be AGEING_RATE on every edge, got {vals:?}"
+    );
+
+    // All-default compile (C2 on) has 13 step instructions.
+    let all_default = m.compile(&CompileOptions::default()).unwrap();
+    assert_eq!(
+        step_instrs(&all_default).len(),
+        13,
+        "{:#?}",
+        step_instrs(&all_default)
     );
 }
 

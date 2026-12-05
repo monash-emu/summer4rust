@@ -383,6 +383,42 @@ impl Tape {
                     *o = if m { v * s } else { v };
                 }
             }
+            Instr::MulChain {
+                x,
+                factors,
+                mids,
+                out,
+            } => {
+                let n = out.n();
+                let k_last = factors.len() - 1;
+                for (k, fac) in factors.iter().enumerate() {
+                    let src = if k == 0 { *x } else { mids[k - 1] };
+                    let dst = if k == k_last { *out } else { mids[k] };
+                    let (lo, o) = split_out(ws, dst);
+                    let pv = &lo[src.range()];
+                    let fa = arg(lo, fac.f, n);
+                    match fac.mask {
+                        None => binary_fast(BinaryOp::Mul, Arg::Full(pv), fa, o),
+                        Some(mid) => {
+                            let mask = &p.masks[mid.0 as usize];
+                            match fa {
+                                Arg::Full(fv) => {
+                                    for (((o, &m), &pe), &fe) in
+                                        o.iter_mut().zip(mask.iter()).zip(pv).zip(fv)
+                                    {
+                                        *o = if m { pe * fe } else { pe };
+                                    }
+                                }
+                                Arg::Splat(fs) => {
+                                    for ((o, &m), &pe) in o.iter_mut().zip(mask.iter()).zip(pv) {
+                                        *o = if m { pe * fs } else { pe };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Instr::Where { c, a, b, out } => {
                 let n = out.n();
                 let (lo, o) = split_out(ws, *out);

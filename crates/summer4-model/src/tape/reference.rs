@@ -193,6 +193,26 @@ impl Tape {
                     ws[out.at(c)] = if m { v * s } else { v };
                 }
             }
+            Instr::MulChain {
+                x,
+                factors,
+                mids,
+                out,
+            } => {
+                let k_last = factors.len() - 1;
+                for (k, fac) in factors.iter().enumerate() {
+                    let src = if k == 0 { *x } else { mids[k - 1] };
+                    let dst = if k == k_last { *out } else { mids[k] };
+                    for e in 0..out.n() {
+                        let pe = ws[src.at(e)];
+                        let keep = match fac.mask {
+                            Some(m) => !p.masks[m.0 as usize][e],
+                            None => false,
+                        };
+                        ws[dst.at(e)] = if keep { pe } else { pe * ws[fac.f.bi(e)] };
+                    }
+                }
+            }
             Instr::Interp {
                 kind,
                 sharpness,
@@ -559,6 +579,35 @@ impl Tape {
                         adj[s.at(0)] += v * ws[x.at(c)];
                     } else {
                         adj[x.at(c)] += v;
+                    }
+                }
+            }
+            Instr::MulChain {
+                x,
+                factors,
+                mids,
+                out,
+            } => {
+                let k_last = factors.len() - 1;
+                for k in (0..factors.len()).rev() {
+                    let fac = factors[k];
+                    let src = if k == 0 { *x } else { mids[k - 1] };
+                    let dst = if k == k_last { *out } else { mids[k] };
+                    for e in 0..out.n() {
+                        let v = adj[dst.at(e)];
+                        let am = match fac.mask {
+                            Some(m) => {
+                                if p.masks[m.0 as usize][e] {
+                                    0.0 + v
+                                } else {
+                                    adj[src.at(e)] += v;
+                                    0.0
+                                }
+                            }
+                            None => v,
+                        };
+                        adj[src.at(e)] += am * ws[fac.f.bi(e)];
+                        adj[fac.f.bi(e)] += am * ws[src.at(e)];
                     }
                 }
             }

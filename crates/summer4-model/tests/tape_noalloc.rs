@@ -5,7 +5,9 @@ use std::cell::Cell;
 
 use summer4_expr::scalar::Dual64;
 use summer4_expr::{BinaryOp, InterpKind, UnaryOp};
-use summer4_model::tape::{InitPlan, InitSplitPlan, InputKind, Instr, Slot, Tape, TapeBuilder};
+use summer4_model::tape::{
+    ChainFactor, InitPlan, InitSplitPlan, InputKind, Instr, Slot, Tape, TapeBuilder,
+};
 
 struct Counting;
 
@@ -150,6 +152,22 @@ fn big_tape() -> (Tape, Slot) {
         x: mv,
         k: 2,
         out: mo,
+    });
+    // Card C2: a masked two-link MulChain (x = existing u).
+    let s_chain = b.constant(&[1.25]);
+    let c4 = b.constant(&[1.0, 1.1, 1.2, 1.3]);
+    let mask = b.mask(vec![true, false, true, false]);
+    let mid = b.alloc(4);
+    let chain_out = b.alloc(4);
+    b.push(Instr::MulChain {
+        x: u,
+        factors: vec![
+            ChainFactor::new(s_chain, Some(mask)),
+            ChainFactor::new(c4, None),
+        ]
+        .into(),
+        mids: vec![mid].into(),
+        out: chain_out,
     });
     // InitY0.
     let plan = InitPlan {

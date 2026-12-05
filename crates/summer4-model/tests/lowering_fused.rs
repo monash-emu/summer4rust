@@ -37,7 +37,10 @@ fn step_instrs(cm: &CompiledModel) -> &[Instr] {
 #[test]
 fn p9_step_tape_is_fused() {
     let m = p9(BetaShape::Linear, 4);
-    let fused = m.compile(&CompileOptions::default()).unwrap();
+    // Card C2: keep the Phase B instruction stream by turning only fuse_mul_chains off.
+    let mut phase_b = TapeOptions::default();
+    phase_b.fuse_mul_chains = false;
+    let fused = m.compile(&opts_with(phase_b)).unwrap();
     let reference = m.compile(&opts_with(TapeOptions::reference())).unwrap();
     let si = step_instrs(&fused);
     assert_eq!(count(si, |i| matches!(i, Instr::FlowAccum { .. })), 4);
@@ -52,6 +55,7 @@ fn p9_step_tape_is_fused() {
     assert_eq!(si.len(), 16, "{si:#?}");
     let mut no_fold = TapeOptions::default();
     no_fold.fold_constants = false;
+    no_fold.fuse_mul_chains = false;
     let unfolded = m.compile(&opts_with(no_fold)).unwrap();
     assert_eq!(step_instrs(&unfolded).len(), 18);
     assert_eq!(step_instrs(&reference).len(), 27);
@@ -65,6 +69,14 @@ fn p9_step_tape_is_fused() {
         .position(|i| matches!(i, Instr::FlowAccum { .. }))
         .unwrap();
     assert!(zero < first_accum);
+    // All-default compile (C2 on) has 13 step instructions.
+    let all_default = m.compile(&CompileOptions::default()).unwrap();
+    assert_eq!(
+        step_instrs(&all_default).len(),
+        13,
+        "{:#?}",
+        step_instrs(&all_default)
+    );
 }
 
 /// A non-symmetric, non-normalised 3 x 3 contact matrix (row-major).
