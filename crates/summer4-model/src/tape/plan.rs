@@ -217,14 +217,19 @@ pub struct Tape {
     /// [`FAST_KERNELS_MIN_LEN`], where fast dispatch loses; hand-built test tapes leave it
     /// clear so their fast-kernel tests still exercise the slice path.
     pub(crate) tiny_fallback: bool,
+    /// Card C1: `slot_active` uses `active_prefix` (default `true`).
+    pub(crate) activity_index: bool,
+    /// Card C3: the blocked `MatVecT` kernels run for sides 2 to 16 (default `true`).
+    pub(crate) matvec_blocked: bool,
     /// Activity and layout facts, computed when the tape is finished.
     pub info: TapeInfo,
 }
 
 impl Tape {
-    /// The first `n` instructions with the same layout and pools, and `info` recomputed.
-    pub fn prefix(&self, n: usize) -> Tape {
-        let instrs: Box<[Instr]> = self.instrs[..n].into();
+    /// A tape over `instrs` with this tape's layout, pools and switches, and `info` (and every
+    /// other derived table) recomputed. `prefix` and the Phase C lowering passes build tapes
+    /// with it.
+    pub(crate) fn with_instrs(&self, instrs: Box<[Instr]>) -> Tape {
         let info = analyse(&instrs, &self.layout);
         Tape {
             instrs,
@@ -232,8 +237,15 @@ impl Tape {
             pools: self.pools.clone(),
             fast_kernels: self.fast_kernels,
             tiny_fallback: self.tiny_fallback,
+            activity_index: self.activity_index,
+            matvec_blocked: self.matvec_blocked,
             info,
         }
+    }
+
+    /// The first `n` instructions with the same layout and pools, and `info` recomputed.
+    pub fn prefix(&self, n: usize) -> Tape {
+        self.with_instrs(self.instrs[..n].into())
     }
 
     /// Whether slot `s` is active (depends on an input region). Conservative: true when any of
@@ -414,6 +426,8 @@ impl TapeBuilder {
             pools: self.pools,
             fast_kernels: true,
             tiny_fallback: false,
+            activity_index: true,
+            matvec_blocked: true,
             info,
         }
     }

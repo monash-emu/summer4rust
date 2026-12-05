@@ -68,9 +68,10 @@ impl Default for CompileOptions {
     }
 }
 
-/// Lowering, interpreter and solver switches of the performance track (specs perf-phase-a.md and
-/// perf-phase-b.md). Every combination computes exactly the same numbers (same operations in the
-/// same order); the switches exist for equivalence tests, A/B timing and bisecting.
+/// Lowering, interpreter and solver switches of the performance track (specs perf-phase-a.md,
+/// perf-phase-b.md and perf-phase-c.md). Every combination computes exactly the same numbers
+/// (same operations in the same order); the switches exist for equivalence tests, A/B timing and
+/// bisecting.
 ///
 /// Where a fast kernel or lowering does not exist yet, the corresponding switch has no effect and
 /// the reference behaviour runs.
@@ -95,6 +96,15 @@ pub struct TapeOptions {
     pub solver_reuse_stages: bool,
     /// Solver: vectorisable stage loops (`SolverKernels::vector_loops`). Exact.
     pub solver_vector_loops: bool,
+    /// Fast reverse: answer `Tape::slot_active` from prefix counts of the activity array (O(1))
+    /// instead of scanning the slot (spec perf-phase-c.md section 4). Exact: same boolean.
+    pub activity_index: bool,
+    /// Lower each run of `Binary(Mul)` instructions (each optionally followed by its
+    /// `MaskSelect`) to one `MulChain` (spec perf-phase-c.md section 5). Exact.
+    pub fuse_mul_chains: bool,
+    /// Fast `MatVecT` forward and `MatVec`/`MatVecT` reverse `x` pass with a register-resident
+    /// accumulator for a side of 2 to 16 (spec perf-phase-c.md section 6). Exact.
+    pub matvec_blocked: bool,
 }
 
 impl Default for TapeOptions {
@@ -108,6 +118,9 @@ impl Default for TapeOptions {
             fold_constants: true,
             solver_reuse_stages: true,
             solver_vector_loops: true,
+            activity_index: true,
+            fuse_mul_chains: true,
+            matvec_blocked: true,
         }
     }
 }
@@ -123,6 +136,9 @@ impl TapeOptions {
             fold_constants: false,
             solver_reuse_stages: false,
             solver_vector_loops: false,
+            activity_index: false,
+            fuse_mul_chains: false,
+            matvec_blocked: false,
         }
     }
 

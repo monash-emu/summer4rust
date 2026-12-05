@@ -551,6 +551,7 @@ pub(crate) fn lower_model(
     if am.pmap.size() < FAST_KERNELS_MIN_STATES {
         opts.fuse_flows = false;
         opts.matvec_transpose = false;
+        opts.fuse_mul_chains = false;
     }
     let first = Lowerer::new(am, params, init, extras, None, opts).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
@@ -629,9 +630,13 @@ impl<'a> Walked<'a> {
         // the reference (P7: ~0.70× with fast_kernels alone). Keep `fast_kernels` as requested
         // (equivalence tests read it) and fall back only in the execution path.
         full.tiny_fallback = l.opts.fast_kernels && full.layout.len < FAST_KERNELS_MIN_LEN;
+        full.activity_index = l.opts.activity_index;
+        full.matvec_blocked = l.opts.matvec_blocked;
         let mut run = l.run.tb.finish();
         run.fast_kernels = l.opts.fast_kernels;
         run.tiny_fallback = l.opts.fast_kernels && run.layout.len < FAST_KERNELS_MIN_LEN;
+        run.activity_index = l.opts.activity_index;
+        run.matvec_blocked = l.opts.matvec_blocked;
         let (step, save) = if l.extras.is_some() {
             // The step tape is the save tape's prefix: same layout and pools, so one workspace
             // serves both.
