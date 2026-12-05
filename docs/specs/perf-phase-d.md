@@ -154,6 +154,12 @@ free cores (best case about 1.3-1.5x throughput). Section 7 specifies the design
   maintainers (it changes the target density under 0005), not a performance rewrite.
 - Per-model code generation stays a later option (perf-track section 7).
 
+**To revisit with a native sampler** (maintainers, 2026-12-05). The per-trajectory and per-chain
+variants dropped above are not wrong in themselves. They are impossible only through numpyro's
+jitted loop. Revisit them once summer4rust has its own Rust NUTS (`docs/plan.md`, "Later"):
+re-adapting at trajectory boundaries, a grid per chain, reusing a trajectory's step record across
+its leapfrog steps, and a shared grid for lockstep chains (D3).
+
 ### 1.3 Expected effect per cell
 
 | Cell (C4 default ms) | D2 | D1 (grid at the same point) | Phase D default (D2) |
