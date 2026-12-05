@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use summer4_solve::{
-    OdeSystem, Solution, SolveSpec, SolverKernels, Tape, adjoint_with_kernels,
+    OdeSystem, Solution, SolveSpec, SolverKernels, StepGrid, Tape, adjoint_with_kernels,
     solve_with_tape_kernels,
 };
 
@@ -81,10 +81,23 @@ impl SavedModel {
         prepared: Prepared<'m>,
         spec: &RunSpec,
     ) -> Result<(RawResult, RunTape<'m>)> {
+        self.run_with_tape_on(prepared, spec, None)
+    }
+
+    /// [`SavedModel::run_with_tape`] on a recorded step grid (`None`: the adaptive solve).
+    pub fn run_with_tape_on<'m>(
+        &'m self,
+        prepared: Prepared<'m>,
+        spec: &RunSpec,
+        grid: Option<&Arc<StepGrid>>,
+    ) -> Result<(RawResult, RunTape<'m>)> {
         self.model.check_calibratable()?;
         debug_assert!(std::ptr::eq(prepared.model(), &self.model));
         let mut schedule = SaveSchedule::new(&self.plan, spec)?;
         schedule.set_jumps(&self.model, &prepared, spec.jumps);
+        if let Some(g) = grid {
+            schedule.use_grid(g)?;
+        }
         let mut ws = prepared.workspace();
         let kernels = self
             .model

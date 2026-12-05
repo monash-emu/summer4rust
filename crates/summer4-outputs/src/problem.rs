@@ -9,12 +9,13 @@
 //! vector, cards O4 and Y4b); [`Problem::run_taped`] keeps the solve's tapes so a forward value and
 //! its reverse pass share one solve.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use summer4_expr::{ExtraParams, NdArray, NodeRef, ParamPath, ParamValues};
 use summer4_model::{
-    CompiledModel, PlanOptions, RawResult, RunSpec, RunTape, SavePlan, SavedModel,
+    CompiledModel, PlanOptions, RawResult, RunSpec, RunTape, SavePlan, SavedModel, StepGrid,
 };
 use summer4_solve::Status;
 
@@ -246,8 +247,30 @@ impl<'a> ProblemBuilder<'a> {
             p_template,
             y0: self.y0,
             export: self.export,
+            grid: RwLock::new(None),
+            grid_counters: GridCounters::default(),
         })
     }
+}
+
+/// Counters of solves made on the current step grid (card D1b).
+#[derive(Debug, Default)]
+struct GridCounters {
+    calls: AtomicU64,
+    calls_over_tol: AtomicU64,
+    max_err_bits: AtomicU64,
+}
+
+/// What the solves on the current step grid reported (see [`Problem::grid_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct GridStats {
+    /// Solves made on the grid.
+    pub calls: u64,
+    /// Of those, solves with at least one step over the tolerance (`Stats::over_tol > 0`).
+    pub calls_over_tol: u64,
+    /// Largest `RawResult::max_err_norm` over those solves (0.0 before any).
+    pub max_err_norm: f64,
 }
 
 /// Total log density and each target's prediction and resolved scale.
@@ -274,6 +297,10 @@ pub struct Problem {
     p_template: Vec<f64>,
     y0: Option<Vec<f64>>,
     export: Export,
+    /// Card D1b: the recorded step grid every solve of this problem uses, if any.
+    grid: RwLock<Option<Arc<StepGrid>>>,
+    /// Counters of solves made on the grid since it was set.
+    grid_counters: GridCounters,
 }
 
 impl Problem {
@@ -351,6 +378,7 @@ impl Problem {
     /// [`Problem::run_raw`] and the closed roots' values (concatenated, in [`Problem::closed_roots`]
     /// order).
     pub fn run_full(&self, theta: &[f64]) -> Result<(RawResult, Vec<f64>)> {
+        let grid = self.grid.read().expect("step grid lock").clone();
         let p = self.bind(theta)?;
         let prepared = self
             .saved
@@ -358,9 +386,69 @@ impl Problem {
             .map_err(|e| OutputError::Model(e.to_string()))?;
         let raw = self
             .saved
-            .run(&prepared, &self.run)
+            .run_on(&prepared, &self.run, grid.as_ref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
+        if grid.is_some() {
+            self.note_grid_solve(&raw);
+        }
         Ok((raw, prepared.closed().to_vec()))
+    }
+
+    /// Record a grid from the adaptive solve at `theta` (the current grid is ignored), with
+    /// tolerances scaled by `rtol_scale` (see [`SavedModel::record_step_grid`]).
+    pub fn record_step_grid(&self, theta: &[f64], rtol_scale: f64) -> Result<StepGrid> {
+        let p = self.bind(theta)?;
+        let prepared = self
+            .saved
+            .prepare(&p, self.y0.as_deref())
+            .map_err(|e| OutputError::Model(e.to_string()))?;
+        self.saved
+            .record_step_grid(&prepared, &self.run, rtol_scale)
+            .map_err(|e| OutputError::Model(e.to_string()))
+    }
+
+    /// Set (`Some`) or clear (`None`) the grid every later solve uses; resets the counters.
+    /// Opt-in (spec perf-phase-d.md, D-perf-11): with a grid, every evaluation of this problem is
+    /// a function of `theta` **and** the grid.
+    pub fn set_step_grid(&self, grid: Option<StepGrid>) {
+        *self.grid.write().expect("step grid lock") = grid.map(Arc::new);
+        self.grid_counters.calls.store(0, Ordering::Relaxed);
+        self.grid_counters
+            .calls_over_tol
+            .store(0, Ordering::Relaxed);
+        self.grid_counters.max_err_bits.store(0, Ordering::Relaxed);
+    }
+
+    /// The current grid.
+    pub fn step_grid(&self) -> Option<Arc<StepGrid>> {
+        self.grid.read().expect("step grid lock").clone()
+    }
+
+    /// Counters since the grid was last set.
+    pub fn grid_stats(&self) -> GridStats {
+        let bits = self.grid_counters.max_err_bits.load(Ordering::Relaxed);
+        GridStats {
+            calls: self.grid_counters.calls.load(Ordering::Relaxed),
+            calls_over_tol: self.grid_counters.calls_over_tol.load(Ordering::Relaxed),
+            max_err_norm: f64::from_bits(bits),
+        }
+    }
+
+    fn note_grid_solve(&self, raw: &RawResult) {
+        self.grid_counters.calls.fetch_add(1, Ordering::Relaxed);
+        if raw.stats.over_tol > 0 {
+            self.grid_counters
+                .calls_over_tol
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let bits = if raw.max_err_norm.is_nan() {
+            f64::INFINITY.to_bits()
+        } else {
+            raw.max_err_norm.to_bits()
+        };
+        self.grid_counters
+            .max_err_bits
+            .fetch_max(bits, Ordering::Relaxed);
     }
 
     /// The closed roots (run-stage expressions the outputs and likelihood scales read), in the
@@ -518,13 +606,14 @@ impl Problem {
     ///
     /// The result serves the export vector ([`Taped::export`]), the log-likelihood and its
     /// gradient ([`Taped::log_likelihood_and_grad`]) and the VJP of the export
-    /// ([`Taped::vjp`]) without a second solve. It is a pure function of `theta`, so it can be
-    /// cached by `theta`.
+    /// ([`Taped::vjp`]) without a second solve. It is a pure function of `theta` and the current
+    /// step grid, so it can be cached by `theta` while the grid is unchanged.
     pub fn run_taped(&self, theta: &[f64]) -> Result<Taped<'_>> {
         self.saved
             .model()
             .check_calibratable()
             .map_err(|e| OutputError::Model(e.to_string()))?;
+        let grid = self.grid.read().expect("step grid lock").clone();
         let p = self.bind(theta)?;
         let prepared = self
             .saved
@@ -533,8 +622,11 @@ impl Problem {
         let closed: Vec<f64> = prepared.closed().to_vec();
         let (raw, rt) = self
             .saved
-            .run_with_tape(prepared, &self.run)
+            .run_with_tape_on(prepared, &self.run, grid.as_ref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
+        if grid.is_some() {
+            self.note_grid_solve(&raw);
+        }
         let mut ws = None;
         let mut outputs = IndexMap::new();
         if raw.status == Status::Success

@@ -33,5 +33,5 @@ pub use error::{OutputError, Result};
 pub use output::{OutMeta, Output};
 pub use outputset::{FlowValues, Naming, OutputSet};
 pub use post_tape::{PostBars, PostTape, PostWs};
-pub use problem::{Evaluated, Export, LogLik, Problem, ProblemBuilder, Taped};
+pub use problem::{Evaluated, Export, GridStats, LogLik, Problem, ProblemBuilder, Taped};
 pub use targets::{ReduceHow, Target, TargetSet};

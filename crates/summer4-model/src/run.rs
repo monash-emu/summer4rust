@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use summer4_expr::{ExtraParams, ParamValues};
 use summer4_solve::{
     Method, OdeSystem, PidController, Solution, SolveSpec, SolverKernels, Stats, Status,
-    StepControl, solve_with_kernels,
+    StepControl, StepGrid, solve_with_kernels, solve_with_tape_kernels,
 };
 
 use crate::compiled::CompiledModel;
@@ -260,6 +260,22 @@ impl SaveSchedule {
             _ => Vec::new(),
         };
     }
+
+    /// Replace the adaptive controller with `grid` (call after [`SaveSchedule::set_jumps`]).
+    /// Errors ([`ModelError::StepGrid`]) unless the solve is Tsit5 with a PID controller: "step
+    /// grids need the adaptive Tsit5 solver (SolverChoice::Default, or a named tsit5 with
+    /// tolerances)".
+    pub fn use_grid(&mut self, grid: &Arc<StepGrid>) -> Result<()> {
+        match (&self.solve.method, &self.solve.control) {
+            (Method::Tsit5, StepControl::Pid(_)) => {
+                self.solve.control = StepControl::Grid(Arc::clone(grid));
+                Ok(())
+            }
+            _ => Err(ModelError::StepGrid {
+                reason: "step grids need the adaptive Tsit5 solver (SolverChoice::Default, or a named tsit5 with tolerances)".into(),
+            }),
+        }
+    }
 }
 
 fn validate_times(key: &str, ts: &[f64], t0: f64) -> Result<()> {
@@ -320,6 +336,8 @@ pub struct RawResult {
     pub t_final: f64,
     /// The solver's state at `t_final`.
     pub y_final: Vec<f64>,
+    /// Largest RMS error norm over the accepted steps ([`Solution::max_err_norm`]).
+    pub max_err_norm: f64,
 }
 
 impl SavedModel {
@@ -327,9 +345,22 @@ impl SavedModel {
     /// saves at every save time the solver reached. A solve that fails (`max_steps`) returns
     /// `Ok` with `status != Success` and `+inf` in the rows it did not reach.
     pub fn run(&self, prepared: &Prepared<'_>, spec: &RunSpec) -> Result<RawResult> {
+        self.run_on(prepared, spec, None)
+    }
+
+    /// [`SavedModel::run`] on a recorded step grid (`None`: the adaptive solve, i.e. `run`).
+    pub fn run_on(
+        &self,
+        prepared: &Prepared<'_>,
+        spec: &RunSpec,
+        grid: Option<&Arc<StepGrid>>,
+    ) -> Result<RawResult> {
         debug_assert!(std::ptr::eq(prepared.model(), &self.model));
         let mut sched = SaveSchedule::new(&self.plan, spec)?;
         sched.set_jumps(&self.model, prepared, spec.jumps);
+        if let Some(g) = grid {
+            sched.use_grid(g)?;
+        }
         let mut ws = prepared.workspace();
         let kernels = self
             .model
@@ -339,6 +370,71 @@ impl SavedModel {
             .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
         let sol = solve_with_kernels(prepared, &mut ws, prepared.y0(), &sched.solve, kernels);
         Ok(self.assemble(prepared, &mut ws, &sched, sol))
+    }
+
+    /// Record the accepted step sequence of the adaptive solve at `prepared` with both
+    /// tolerances multiplied by `rtol_scale` (finite, > 0; 1.0 records the run's own sequence),
+    /// as a grid whose reporting tolerances are the run's own (unscaled). Jump times as `spec`
+    /// says. Errors: [`ModelError::StepGrid`] for a non-adaptive solver, a bad `rtol_scale`
+    /// ("rtol_scale must be finite and > 0"), or an adaptive solve that did not succeed
+    /// ("the adaptive solve did not succeed: {status:?}").
+    pub fn record_step_grid(
+        &self,
+        prepared: &Prepared<'_>,
+        spec: &RunSpec,
+        rtol_scale: f64,
+    ) -> Result<StepGrid> {
+        debug_assert!(std::ptr::eq(prepared.model(), &self.model));
+        if !(rtol_scale.is_finite() && rtol_scale > 0.0) {
+            return Err(ModelError::StepGrid {
+                reason: "rtol_scale must be finite and > 0".into(),
+            });
+        }
+        let mut sched = SaveSchedule::new(&self.plan, spec)?;
+        sched.set_jumps(&self.model, prepared, spec.jumps);
+        let StepControl::Pid(pid) = &sched.solve.control else {
+            return Err(ModelError::StepGrid {
+                reason: "step grids need the adaptive Tsit5 solver (SolverChoice::Default, or a named tsit5 with tolerances)".into(),
+            });
+        };
+        if sched.solve.method != Method::Tsit5 {
+            return Err(ModelError::StepGrid {
+                reason: "step grids need the adaptive Tsit5 solver (SolverChoice::Default, or a named tsit5 with tolerances)".into(),
+            });
+        }
+        let (rtol, atol) = (pid.rtol, pid.atol);
+        let mut scaled = pid.clone();
+        scaled.rtol = rtol * rtol_scale;
+        scaled.atol = atol * rtol_scale;
+        sched.solve.control = StepControl::Pid(scaled);
+        let mut ws = prepared.workspace();
+        let kernels = self
+            .model
+            .src
+            .as_ref()
+            .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
+        let (sol, tape) =
+            solve_with_tape_kernels(prepared, &mut ws, prepared.y0(), &sched.solve, kernels);
+        if sol.status != Status::Success {
+            return Err(ModelError::StepGrid {
+                reason: format!("the adaptive solve did not succeed: {:?}", sol.status),
+            });
+        }
+        let grid = tape
+            .step_grid(&sched.solve, &sol)
+            .map_err(|reason| ModelError::StepGrid {
+                reason: reason.into(),
+            })?;
+        StepGrid::new(
+            grid.starts.to_vec(),
+            grid.ends.to_vec(),
+            grid.jump_ts.to_vec(),
+            rtol,
+            atol,
+        )
+        .map_err(|reason| ModelError::StepGrid {
+            reason: reason.into(),
+        })
     }
 
     /// Evaluate the save tape at every reached unique time of `sol` and hand each request its
@@ -394,6 +490,7 @@ impl SavedModel {
             status: sol.status,
             t_final: sol.t_final,
             y_final: sol.y_final,
+            max_err_norm: sol.max_err_norm,
         }
     }
 }

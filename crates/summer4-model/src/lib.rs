@@ -49,4 +49,5 @@ pub use save::{
     expand,
 };
 pub use split::{DynamicSplit, Proportions, SplitSpec, SplitValue};
+pub use summer4_solve::StepGrid;
 pub use topo::{CaptureInfo, collect_captures, flow_rate_refs, topo_sort};
