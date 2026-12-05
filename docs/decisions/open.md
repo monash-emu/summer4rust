@@ -212,3 +212,10 @@ D number when it lands on `main`.
   118 KB at P9), with no stored stage history and no user option.
 - **D-perf-7 (provisional id). Adopted 2026-12-05.** Hoists that change gradient summation order move to
   Phase C as opt-in `TapeOptions` flags; exact fusion of parameter adjustment factors joins C1.
+- **D-perf-8 (provisional id). Adopted by the maintainers on 2026-12-05.** `TapeOptions` gains
+  `activity_index`, `fuse_mul_chains` and `matvec_blocked`; the public tape gains `Instr::MulChain`, the
+  `#[non_exhaustive]` `ChainFactor` and `MAX_CHAIN_FACTORS` (`docs/specs/perf-phase-c.md`). A fused masked
+  factor's intermediate `Mul` output is no longer written to the workspace; every slot a layout names still is.
+- **D-perf-9 (provisional id). Adopted 2026-12-05.** No order-changing rewrite ships in Phase C: none reaches 2%
+  at P9. The deferred hoists, layout permutation and reassociated reductions keep the decision-0005 acceptance
+  protocol of `perf-phase-c.md` section 7.2 for if one returns.
