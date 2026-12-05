@@ -1,5 +1,5 @@
-//! Card B5 (performance track, `docs/specs/perf-phase-b.md`): Rust-only multi-arm A/B of Phase B
-//! against Phase A and the reference interpreter in the same process.
+//! Card C4a (performance track, `docs/specs/perf-phase-c.md`): Rust-only multi-arm A/B of Phase C
+//! against Phase B and the reference interpreter in the same process.
 //!
 //! All tests are `#[ignore]`: they are timings, not checks. They print parseable lines,
 //! `PERF <key> <values...>`, and skip with a message when `parity/refs` lacks the case.
@@ -7,12 +7,13 @@
 //! * `p9_scaling`: ms per gradient for P7 and P9 (linear n_age 4/8/16, smooth 16, linear 16 with
 //!   jumps), six arms interleaved, per-item gains, solver statistics, sweep counts (reference and
 //!   default formulas), step-tape instruction counts, and the log-log slope for `default` and
-//!   `phase_a`.
+//!   `phase_b`.
 //! * `p9_rhs`: ns per `rhs`, `rhs_vjp`, and reverse-alone (`rhs_vjp_after_rhs` after one `rhs`)
-//!   for the default arm, plus the Phase B tape-share estimate.
+//!   for the `phase_b` and `default` arms, plus `zero_active_adj` timing and the Phase B
+//!   tape-share estimate.
 //! * `p7_attr`: card A6 attribution (kept for re-checks).
 //!
-//! Run (perf-phase-b.md section 8): build with `scripts/laptop.sh test --release -p summer4-model
+//! Run (perf-phase-c.md section 9): build with `scripts/laptop.sh test --release -p summer4-model
 //! --test perf_p9 --no-run`, then `LAPTOP_BENCH=1 LAPTOP_BENCH_WAIT=1200 scripts/laptop.sh test
 //! --release -p summer4-model --test perf_p9 -- --ignored --nocapture <test>`.
 use std::hint::black_box;
@@ -21,6 +22,7 @@ use std::time::Instant;
 
 use indexmap::IndexMap;
 use summer4_expr::ExtraParams;
+use summer4_model::tape::Instr;
 use summer4_model::{
     CompileOptions, FlowModel, Jumps, PlanOptions, RunSpec, SavePlan, SavedModel, TapeOptions,
 };
@@ -38,8 +40,8 @@ const RHS_BATCHES: usize = 20;
 const RHS_BATCH: usize = 100;
 const REV_CALLS: usize = 2000;
 
-/// Arm order for interleaved timing (perf-phase-b.md section 8.1).
-const ARM_NAMES: [&str; 6] = ["reference", "phase_a", "no_b1", "no_b2", "no_b4", "default"];
+/// Arm order for interleaved timing (perf-phase-c.md section 9.1).
+const ARM_NAMES: [&str; 6] = ["reference", "phase_b", "no_c1", "no_c2", "no_c3", "default"];
 
 /// `(shape, n_age)` of the P9 cells (jumps-off export).
 const P9_CELLS: [(BetaShape, usize); 4] = [
@@ -75,32 +77,32 @@ fn opts(tape: TapeOptions) -> CompileOptions {
     }
 }
 
-/// Phase A only: Phase A switches on, Phase B switches off.
-fn phase_a_opts() -> TapeOptions {
+/// Phase B only: Phase B switches on, Phase C switches off.
+fn phase_b_opts() -> TapeOptions {
     let mut o = TapeOptions::default();
-    o.fold_constants = false;
-    o.solver_reuse_stages = false;
-    o.solver_vector_loops = false;
+    o.activity_index = false;
+    o.fuse_mul_chains = false;
+    o.matvec_blocked = false;
     o
 }
 
 fn arm_opts(name: &str) -> TapeOptions {
     match name {
         "reference" => TapeOptions::reference(),
-        "phase_a" => phase_a_opts(),
-        "no_b1" => {
+        "phase_b" => phase_b_opts(),
+        "no_c1" => {
             let mut o = TapeOptions::default();
-            o.solver_reuse_stages = false;
+            o.activity_index = false;
             o
         }
-        "no_b2" => {
+        "no_c2" => {
             let mut o = TapeOptions::default();
-            o.fold_constants = false;
+            o.fuse_mul_chains = false;
             o
         }
-        "no_b4" => {
+        "no_c3" => {
             let mut o = TapeOptions::default();
-            o.solver_vector_loops = false;
+            o.matvec_blocked = false;
             o
         }
         "default" => TapeOptions::default(),
@@ -114,21 +116,21 @@ struct Cell {
     p: Vec<f64>,
     spec: RunSpec,
     n_states: usize,
-    /// Step-tape instruction counts: (default, phase_a, reference).
+    /// Step-tape instruction counts: (default, phase_b, reference).
     step_instrs: (usize, usize, usize),
 }
 
 fn compile_arms(model: &FlowModel, plan: &SavePlan, p: Vec<f64>, spec: RunSpec) -> Cell {
     let mut arms = Vec::with_capacity(ARM_NAMES.len());
     let mut step_default = 0;
-    let mut step_phase_a = 0;
+    let mut step_phase_b = 0;
     let mut step_ref = 0;
     for &name in &ARM_NAMES {
         let cm = model.compile(&opts(arm_opts(name))).unwrap();
         let n_instr = cm.step_tape().instrs.len();
         match name {
             "default" => step_default = n_instr,
-            "phase_a" => step_phase_a = n_instr,
+            "phase_b" => step_phase_b = n_instr,
             "reference" => step_ref = n_instr,
             _ => {}
         }
@@ -149,7 +151,7 @@ fn compile_arms(model: &FlowModel, plan: &SavePlan, p: Vec<f64>, spec: RunSpec) 
         p,
         spec,
         n_states,
-        step_instrs: (step_default, step_phase_a, step_ref),
+        step_instrs: (step_default, step_phase_b, step_ref),
     }
 }
 
@@ -276,6 +278,17 @@ fn arm<'a>(c: &'a Cell, name: &str) -> &'a SavedModel {
         .unwrap_or_else(|| panic!("arm {name} missing"))
 }
 
+/// Count of `Instr::MulChain` on a step tape.
+///
+/// Card C2 adds the variant; until it lands, Debug never starts with `MulChain` and the count is
+/// 0. Matching the variant would not compile against this branch's sources.
+fn count_mul_chains(instrs: &[Instr]) -> usize {
+    instrs
+        .iter()
+        .filter(|i| format!("{i:?}").starts_with("MulChain"))
+        .count()
+}
+
 /// One gradient with all-ones save cotangents on `sm`.
 fn gradient(sm: &SavedModel, p: &[f64], spec: &RunSpec, s_bar: &SBar) {
     let prep = sm.prepare(p, None).unwrap();
@@ -338,10 +351,9 @@ fn time_gradient_ab(c: &Cell) -> ((f64, f64), (f64, f64), GradStats) {
     (times[0], times[1], st)
 }
 
-/// Interleaved median ns per `rhs` / `rhs_vjp` for every full-arm cell's default and reference,
-/// plus reverse-alone on the default arm.
-fn time_rhs_default(c: &Cell) -> (f64, f64, f64) {
-    let sm = arm(c, "default");
+/// Interleaved median ns per `rhs` / `rhs_vjp` / reverse-alone for one arm.
+fn time_rhs(c: &Cell, arm_name: &str) -> (f64, f64, f64) {
+    let sm = arm(c, arm_name);
     let prep = sm.prepare(&c.p, None).unwrap();
     let y = prep.y0().to_vec();
     let n = y.len();
@@ -398,6 +410,40 @@ fn time_rhs_default(c: &Cell) -> (f64, f64, f64) {
         rev_samples.push(t0.elapsed().as_secs_f64() * 1e9 / chunk as f64);
     }
     (median(&mut fwd), median(&mut vjp), median(&mut rev_samples))
+}
+
+/// Median ns per `zero_active_adj` on the default arm (after one `rhs`).
+fn time_zero_active(c: &Cell) -> (f64, usize, usize) {
+    let sm = arm(c, "default");
+    let prep = sm.prepare(&c.p, None).unwrap();
+    let y = prep.y0().to_vec();
+    let n = y.len();
+    let mut ws = prep.workspace();
+    let mut dy = vec![0.0; n];
+    prep.rhs(&mut ws, 50.0, &y, &mut dy);
+    black_box(&dy);
+    let tape = prep.model().step_tape();
+    let active_elems: usize = tape
+        .info
+        .active_ranges
+        .iter()
+        .map(|&(a, b)| (b - a) as usize)
+        .sum();
+    let active_ranges = tape.info.active_ranges.len();
+    for _ in 0..WARMUPS * RHS_BATCH {
+        tape.zero_active_adj(&mut ws.adj);
+        black_box(&ws.adj);
+    }
+    let mut samples = Vec::with_capacity(RHS_BATCHES);
+    for _ in 0..RHS_BATCHES {
+        let t0 = Instant::now();
+        for _ in 0..RHS_BATCH {
+            tape.zero_active_adj(&mut ws.adj);
+            black_box(&ws.adj);
+        }
+        samples.push(t0.elapsed().as_secs_f64() * 1e9 / RHS_BATCH as f64);
+    }
+    (median(&mut samples), active_elems, active_ranges)
 }
 
 /// Per-kind profile of 20 gradients, and the share of wall time inside the instruction timers.
@@ -491,18 +537,18 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
 
     if c.arms.len() == ARM_NAMES.len() {
         let m = |name: &str| med_of(&times, &c.arms, name);
-        let phase_a = m("phase_a");
-        let no_b1 = m("no_b1");
-        let no_b2 = m("no_b2");
-        let no_b4 = m("no_b4");
+        let phase_b = m("phase_b");
+        let no_c1 = m("no_c1");
+        let no_c2 = m("no_c2");
+        let no_c3 = m("no_c3");
         let def = m("default");
         let refr = m("reference");
         println!(
-            "PERF gain {key} phase_b {:.3} b1 {:.3} b2 {:.3} b4 {:.3} vs_ref {:.3}",
-            phase_a / def,
-            no_b1 / def,
-            no_b2 / def,
-            no_b4 / def,
+            "PERF gain {key} phase_c {:.3} c1 {:.3} c2 {:.3} c3 {:.3} vs_ref {:.3}",
+            phase_b / def,
+            no_c1 / def,
+            no_c2 / def,
+            no_c3 / def,
             refr / def
         );
     }
@@ -519,7 +565,7 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
         st.reverse()
     );
     println!(
-        "PERF step_instrs {key} default {} phase_a {} reference {}",
+        "PERF step_instrs {key} default {} phase_b {} reference {}",
         c.step_instrs.0, c.step_instrs.1, c.step_instrs.2
     );
     {
@@ -537,9 +583,10 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
             .iter()
             .map(|&(a, b)| (b - a) as usize)
             .sum();
+        let mul_chains = count_mul_chains(&t.instrs);
         println!(
             "PERF diag {key} ws_len {} active_ranges {} active_elems {active_elems} \
-             idx_runs {idx_runs}/{} code_runs {code_runs}/{} fast_kernels {}",
+             idx_runs {idx_runs}/{} code_runs {code_runs}/{} fast_kernels {} mul_chains {mul_chains}",
             t.layout.len,
             t.info.active_ranges.len(),
             t.pools.idx_runs.len(),
@@ -637,7 +684,7 @@ fn p7_attr() {
 #[ignore]
 fn p9_scaling() {
     let mut linear_default = Vec::new();
-    let mut linear_phase_a = Vec::new();
+    let mut linear_phase_b = Vec::new();
 
     match load_p7() {
         Some(c) => {
@@ -656,9 +703,9 @@ fn p9_scaling() {
             && shape == BetaShape::Linear
         {
             let def = meds.iter().find(|(n, _)| n == "default").unwrap().1;
-            let pa = meds.iter().find(|(n, _)| n == "phase_a").unwrap().1;
+            let pb = meds.iter().find(|(n, _)| n == "phase_b").unwrap().1;
             linear_default.push((c.n_states as f64, def));
-            linear_phase_a.push((c.n_states as f64, pa));
+            linear_phase_b.push((c.n_states as f64, pb));
         }
     }
 
@@ -676,29 +723,29 @@ fn p9_scaling() {
             loglog_slope(&linear_default)
         );
         println!(
-            "PERF slope phase_a linear n_age 4-8-16 {:.3}",
-            loglog_slope(&linear_phase_a)
+            "PERF slope phase_b linear n_age 4-8-16 {:.3}",
+            loglog_slope(&linear_phase_b)
         );
         println!(
             "PERF slope default linear n_age 8-16 {:.3}",
             loglog_slope(&linear_default[1..])
         );
         println!(
-            "PERF slope phase_a linear n_age 8-16 {:.3}",
-            loglog_slope(&linear_phase_a[1..])
+            "PERF slope phase_b linear n_age 8-16 {:.3}",
+            loglog_slope(&linear_phase_b[1..])
         );
         println!(
             "PERF slope default linear states 16-64 {:.3}",
             loglog_slope(&[linear_default[0], linear_default[2]])
         );
         println!(
-            "PERF slope phase_a linear states 16-64 {:.3}",
-            loglog_slope(&[linear_phase_a[0], linear_phase_a[2]])
+            "PERF slope phase_b linear states 16-64 {:.3}",
+            loglog_slope(&[linear_phase_b[0], linear_phase_b[2]])
         );
     }
 }
 
-/// ns per `rhs`, `rhs_vjp` and reverse-alone on the default arm, and the Phase B tape-share estimate.
+/// ns per `rhs`, `rhs_vjp` and reverse-alone on `phase_b` and `default`, plus `zero_active_adj`.
 #[test]
 #[ignore]
 fn p9_rhs() {
@@ -708,25 +755,39 @@ fn p9_rhs() {
             continue;
         };
         let key = format!("{}_{n_age}", label(shape));
-        let (fwd_ns, vjp_ns, rev_ns) = time_rhs_default(&c);
         let (times, st) = time_gradient_arms(&c);
-        let def_i = c.arms.iter().position(|(n, _)| n == "default").unwrap();
-        let grad_ms = times[def_i].0;
         let c_reuse = st.c();
         let a = st.accepted;
         let r = st.rhs_evals;
         let s = st.saves;
-        // Phase B formula: (fwd × (R + S + 7A − C) + vjp × S + rev × 7A) / grad_ns
-        let grad_ns = grad_ms * 1e6;
-        let share = (fwd_ns * (r + s + 7 * a - c_reuse) as f64
-            + vjp_ns * s as f64
-            + rev_ns * (7 * a) as f64)
-            / grad_ns;
+        let arm_grad_ms = |name: &str| {
+            let i = c.arms.iter().position(|(n, _)| n == name).expect(name);
+            times[i].0
+        };
+
+        for arm_name in ["phase_b", "default"] {
+            let (fwd_ns, vjp_ns, rev_ns) = time_rhs(&c, arm_name);
+            let grad_ms = arm_grad_ms(arm_name);
+            let grad_ns = grad_ms * 1e6;
+            // Phase B formula: (fwd × (R + S + 7A − C) + vjp × S + rev × 7A) / grad_ns
+            let share = (fwd_ns * (r + s + 7 * a - c_reuse) as f64
+                + vjp_ns * s as f64
+                + rev_ns * (7 * a) as f64)
+                / grad_ns;
+            println!(
+                "PERF rhs {key} {arm_name} fwd_ns {fwd_ns:.0} vjp_ns {vjp_ns:.0} rev_ns {rev_ns:.0} \
+                 grad_ms {grad_ms:.3} tape_share {share:.3} \
+                 R {r} A {a} S {s} C {c_reuse} jumps {}",
+                st.jumps
+            );
+        }
+
+        let def_grad_ns = arm_grad_ms("default") * 1e6;
+        let (zero_ns, active_elems, active_ranges) = time_zero_active(&c);
+        let zero_share = zero_ns * (7 * a + s) as f64 / def_grad_ns;
         println!(
-            "PERF rhs {key} fwd_ns {fwd_ns:.0} vjp_ns {vjp_ns:.0} rev_ns {rev_ns:.0} \
-             grad_ms {grad_ms:.3} tape_share {share:.3} \
-             R {r} A {a} S {s} C {c_reuse} jumps {}",
-            st.jumps
+            "PERF zero {key} zero_ns {zero_ns:.0} active_elems {active_elems} \
+             active_ranges {active_ranges} zero_share {zero_share:.3}"
         );
     }
 }

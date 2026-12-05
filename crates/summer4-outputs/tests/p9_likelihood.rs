@@ -10,8 +10,8 @@
 //!   asserted; accuracy and the FD check still bind;
 //! * Rust alone: 4-point Richardson finite differences of `log_likelihood` at rtol 1e-12 /
 //!   atol 1e-14, `h = 1e-4 max(1, |theta_i|)`, all 20 components at `truth` and `near`;
-//! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_a`
-//!   and `default` interleaved (card B5, `docs/specs/perf-phase-b.md` section 8.2).
+//! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_b`
+//!   and `default` interleaved (card C4a, `docs/specs/perf-phase-c.md` section 9.2).
 //!
 //! Run with `-- --nocapture` for the tables.
 
@@ -293,12 +293,12 @@ fn p9_smooth_gradient_matches_finite_differences() {
     fd_check("P9_smooth");
 }
 
-/// Phase A only: Phase A switches on, Phase B switches off.
-fn phase_a_compile() -> CompileOptions {
+/// Phase B only: Phase B switches on, Phase C switches off.
+fn phase_b_compile() -> CompileOptions {
     let mut tape = TapeOptions::default();
-    tape.fold_constants = false;
-    tape.solver_reuse_stages = false;
-    tape.solver_vector_loops = false;
+    tape.activity_index = false;
+    tape.fuse_mul_chains = false;
+    tape.matvec_blocked = false;
     CompileOptions {
         tape,
         ..Default::default()
@@ -306,7 +306,7 @@ fn phase_a_compile() -> CompileOptions {
 }
 
 /// Wall-clock three-arm timing of `log_likelihood` and `log_likelihood_and_grad`: `reference`,
-/// `phase_a`, `default` interleaved (card B5). Meaningful in release:
+/// `phase_b`, `default` interleaved (card C4a). Meaningful in release:
 /// `--release -- --ignored --nocapture timing_p9`.
 #[test]
 #[ignore]
@@ -315,28 +315,28 @@ fn timing_p9() {
         tape: TapeOptions::reference(),
         ..Default::default()
     };
-    let phase_a = phase_a_compile();
+    let phase_b = phase_b_compile();
     let def = CompileOptions::default();
     const N: usize = 15;
 
     // P7 through Problem (poisson targets, contact_rate free).
-    if let (Some(c_r), Some(c_a), Some(c_d)) = (
+    if let (Some(c_r), Some(c_b), Some(c_d)) = (
         common::load_p7_with(&refr),
-        common::load_p7_with(&phase_a),
+        common::load_p7_with(&phase_b),
         common::load_p7_with(&def),
     ) {
         let targets = c_d.poisson_targets();
         let problems = [
             c_r.problem(&targets, c_r.spec.clone()),
-            c_a.problem(&targets, c_a.spec.clone()),
+            c_b.problem(&targets, c_b.spec.clone()),
             c_d.problem(&targets, c_d.spec.clone()),
         ];
         let theta = vec![0.5];
         let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
-            "TIMING P7: reference_ll {:.3} ms; phase_a_ll {:.3} ms; default_ll {:.3} ms; \
-             phase_a/default {:.3}; reference_grad {:.3} ms; phase_a_grad {:.3} ms; \
-             default_grad {:.3} ms; phase_a/default {:.3}",
+            "TIMING P7: reference_ll {:.3} ms; phase_b_ll {:.3} ms; default_ll {:.3} ms; \
+             phase_b/default {:.3}; reference_grad {:.3} ms; phase_b_grad {:.3} ms; \
+             default_grad {:.3} ms; phase_b/default {:.3}",
             f_med[0],
             f_med[1],
             f_med[2],
@@ -349,24 +349,24 @@ fn timing_p9() {
     }
 
     for case in ["P9_linear", "P9_smooth"] {
-        let (Some(c_r), Some(c_a), Some(mut c_d)) = (
+        let (Some(c_r), Some(c_b), Some(mut c_d)) = (
             p9::load_with(case, &refr),
-            p9::load_with(case, &phase_a),
+            p9::load_with(case, &phase_b),
             p9::load_with(case, &def),
         ) else {
             continue;
         };
         let problems = [
             c_r.problem(c_r.spec.clone()),
-            c_a.problem(c_a.spec.clone()),
+            c_b.problem(c_b.spec.clone()),
             c_d.problem(c_d.spec.clone()),
         ];
         let theta = c_d.row("L5.theta", 0);
         let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
-            "TIMING {case}: reference_ll {:.3} ms; phase_a_ll {:.3} ms; default_ll {:.3} ms; \
-             phase_a/default {:.3}; reference_grad {:.3} ms; phase_a_grad {:.3} ms; \
-             default_grad {:.3} ms; phase_a/default {:.3}",
+            "TIMING {case}: reference_ll {:.3} ms; phase_b_ll {:.3} ms; default_ll {:.3} ms; \
+             phase_b/default {:.3}; reference_grad {:.3} ms; phase_b_grad {:.3} ms; \
+             default_grad {:.3} ms; phase_b/default {:.3}",
             f_med[0],
             f_med[1],
             f_med[2],
@@ -404,7 +404,7 @@ fn timing_p9() {
     }
 }
 
-/// Interleaved three-arm timing: warm up, then N rounds of (reference, phase_a, default).
+/// Interleaved three-arm timing: warm up, then N rounds of (reference, phase_b, default).
 fn time_arms(
     problems: &[summer4_outputs::Problem; 3],
     theta: &[f64],
