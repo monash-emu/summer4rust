@@ -223,6 +223,22 @@ pub struct Tape {
     pub(crate) matvec_blocked: bool,
     /// Activity and layout facts, computed when the tape is finished.
     pub info: TapeInfo,
+    /// Card C1: `active_prefix[i]` is the number of active elements in `[0, i)` of the
+    /// workspace (length `layout.len + 1`), built from `info.slot_active` whenever `info` is.
+    /// Must be rebuilt with `info`.
+    pub(crate) active_prefix: Box<[u32]>,
+}
+
+/// Prefix counts of an activity array: `out[0] = 0`, `out[i + 1] = out[i] + active[i] as u32`.
+fn active_prefix(active: &[bool]) -> Box<[u32]> {
+    let mut out = Vec::with_capacity(active.len() + 1);
+    let mut sum = 0u32;
+    out.push(0);
+    for &a in active {
+        sum += u32::from(a);
+        out.push(sum);
+    }
+    out.into_boxed_slice()
 }
 
 impl Tape {
@@ -231,6 +247,7 @@ impl Tape {
     /// with it.
     pub(crate) fn with_instrs(&self, instrs: Box<[Instr]>) -> Tape {
         let info = analyse(&instrs, &self.layout);
+        let active_prefix = active_prefix(&info.slot_active);
         Tape {
             instrs,
             layout: self.layout.clone(),
@@ -240,6 +257,7 @@ impl Tape {
             activity_index: self.activity_index,
             matvec_blocked: self.matvec_blocked,
             info,
+            active_prefix,
         }
     }
 
@@ -249,9 +267,15 @@ impl Tape {
     }
 
     /// Whether slot `s` is active (depends on an input region). Conservative: true when any of
-    /// its elements is active.
+    /// its elements is active. O(1) with `activity_index`.
     pub fn slot_active(&self, s: Slot) -> bool {
-        self.info.slot_active[s.range()].iter().any(|a| *a)
+        if self.activity_index {
+            debug_assert_eq!(self.active_prefix.len(), self.layout.len + 1);
+            let (a, b) = (s.off as usize, (s.off + s.len) as usize);
+            self.active_prefix[b] > self.active_prefix[a]
+        } else {
+            self.info.slot_active[s.range()].iter().any(|a| *a)
+        }
     }
 
     /// Zero the adjoint entries the reverse reads: the active ranges when the fast path is
@@ -420,6 +444,7 @@ impl TapeBuilder {
             consts: self.consts,
         };
         let info = analyse(&instrs, &layout);
+        let active_prefix = active_prefix(&info.slot_active);
         Tape {
             instrs,
             layout,
@@ -429,6 +454,95 @@ impl TapeBuilder {
             activity_index: true,
             matvec_blocked: true,
             info,
+            active_prefix,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use summer4_expr::{BinaryOp, UnaryOp};
+
+    use super::*;
+    use crate::tape::Instr;
+
+    /// Card C1: the O(1) index matches a scan for every sub-slot, and `prefix` keeps the table.
+    #[test]
+    fn slot_active_index_matches_scan() {
+        let mut b = TapeBuilder::new();
+        let _t = b.input(InputKind::Time, 1);
+        let y = b.input(InputKind::State, 6);
+        // Interleave constants with active outputs so `slot_active` has ≥4 runs of each value.
+        let _c1 = b.constant(&[1.0]);
+        let u = b.alloc(6);
+        b.push(Instr::Unary {
+            op: UnaryOp::Neg,
+            x: y,
+            out: u,
+        });
+        let c3 = b.constant(&[2.0, 3.0, 4.0]);
+        let bin = b.alloc(6);
+        b.push(Instr::Binary {
+            op: BinaryOp::Add,
+            a: y,
+            b: c3,
+            out: bin,
+        });
+        let _c8 = b.constant(&[0.0; 8]);
+        let s = b.alloc(1);
+        b.push(Instr::Sum { x: y, out: s });
+        let _c1b = b.constant(&[5.0]);
+        let idx = b.idx(vec![0u32, 2, 4, 1, 3, 5]);
+        let g = b.alloc(6);
+        b.push(Instr::Gather { x: y, idx, out: g });
+        let mut t = b.finish();
+
+        let n_true = t.info.slot_active.iter().filter(|a| **a).count() as u32;
+        assert_eq!(t.active_prefix[t.layout.len], n_true);
+
+        let runs = {
+            let mut n_t = 0u32;
+            let mut n_f = 0u32;
+            let mut prev: Option<bool> = None;
+            for &a in t.info.slot_active.iter() {
+                if prev != Some(a) {
+                    if a {
+                        n_t += 1;
+                    } else {
+                        n_f += 1;
+                    }
+                    prev = Some(a);
+                }
+            }
+            (n_t, n_f)
+        };
+        assert!(
+            runs.0 >= 4 && runs.1 >= 4,
+            "need ≥4 runs of each value, got true={}, false={}",
+            runs.0,
+            runs.1
+        );
+
+        for k in 0..=t.instrs.len() {
+            assert_eq!(t.prefix(k).active_prefix.len(), t.layout.len + 1);
+        }
+
+        let len = t.layout.len;
+        for off in 0..=len {
+            for l in 0..=12.min(len - off) {
+                let s = Slot {
+                    off: off as u32,
+                    len: l as u32,
+                };
+                t.activity_index = true;
+                let indexed = t.slot_active(s);
+                t.activity_index = false;
+                let scanned = t.slot_active(s);
+                assert_eq!(
+                    indexed, scanned,
+                    "mismatch at off={off} len={l}: index={indexed} scan={scanned}"
+                );
+            }
         }
     }
 }
