@@ -21,6 +21,7 @@ mod hermite_tests;
 mod init_kernel;
 mod instr;
 mod interp;
+mod matvec;
 mod plan;
 #[cfg(feature = "tape-profile")]
 pub mod profile;

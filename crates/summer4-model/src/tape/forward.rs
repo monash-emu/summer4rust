@@ -6,6 +6,7 @@ use summer4_expr::kernels::{apply_binary, apply_unary};
 use summer4_expr::{BinaryOp, Scalar, UnaryOp};
 
 use super::instr::{CmpOp, Instr};
+use super::matvec;
 use super::plan::{Run, Tape};
 use super::slices::{Arg, arg, arg_ro, split_out, split_rw};
 
@@ -487,6 +488,9 @@ impl Tape {
                 let k = *k as usize;
                 let (lo, o) = split_out(ws, *out);
                 let (mts, xs) = (&lo[mt.range()], &lo[x.range()]);
+                if self.matvec_blocked && matvec::matvec_t_fwd(mts, xs, o, k) {
+                    return;
+                }
                 o.fill(S::cst(0.0));
                 for (col, &xj) in mts.chunks_exact(k).zip(xs) {
                     for (o, &c) in o.iter_mut().zip(col) {

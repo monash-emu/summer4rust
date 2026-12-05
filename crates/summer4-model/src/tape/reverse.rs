@@ -18,6 +18,7 @@ use summer4_expr::kernels::{binary, unary};
 use summer4_expr::{BinaryOp, UnaryOp};
 
 use super::instr::Instr;
+use super::matvec;
 use super::plan::{IdxId, Run, Slot, Tape};
 use super::slices::{Arg, arg, partial_overlap, split_rw};
 
@@ -548,9 +549,11 @@ impl Tape {
                 if act(*x) {
                     let ms = &ws[m.range()];
                     let t = &mut lo[x.range()];
-                    for (row, &vi) in ms.chunks_exact(k).zip(v) {
-                        for (t, &mij) in t.iter_mut().zip(row) {
-                            *t += mij * vi;
+                    if !(self.matvec_blocked && matvec::matvec_rev_x(ms, v, t, k)) {
+                        for (row, &vi) in ms.chunks_exact(k).zip(v) {
+                            for (t, &mij) in t.iter_mut().zip(row) {
+                                *t += mij * vi;
+                            }
                         }
                     }
                 }
