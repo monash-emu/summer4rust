@@ -650,15 +650,27 @@ impl<'a> Walked<'a> {
             (full, l.n_step)
         };
         let (step, save) = if l.extras.is_some() {
-            // The step tape is the save tape's prefix: same layout and pools, so one workspace
-            // serves both.
+            // The step tape is taken before slicing so it is unchanged. Layout and pools stay
+            // shared, so one workspace serves both.
             let step = full.prefix(n_step);
             let width = l.saves.values().map(|s| s.width).sum();
+            let save_tape = if l.opts.slice_save_tape {
+                let keep: Vec<Slot> = l.saves.values().map(|s| s.slot).collect();
+                full.slice_to(&keep)
+            } else {
+                full
+            };
             let layout = SaveLayout {
                 requests: l.saves,
                 width,
             };
-            (step, Some(SaveTape { tape: full, layout }))
+            (
+                step,
+                Some(SaveTape {
+                    tape: save_tape,
+                    layout,
+                }),
+            )
         } else {
             (full, None)
         };

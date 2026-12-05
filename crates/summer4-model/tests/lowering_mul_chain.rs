@@ -175,11 +175,16 @@ fn p9_linear_has_mul_chain() {
 #[test]
 fn p9_save_prefix_matches_step() {
     let m = p9(BetaShape::Linear, 16);
-    let cm = m.compile(&CompileOptions::default()).unwrap();
     let plan = SavePlan::everything()
         .with("compartments", comp(None))
         .with("onset", flow_mass("onset"));
-    let sm = cm
+
+    // With slicing off, the Phase C save tape still has the step tape as its prefix.
+    let mut no_slice = TapeOptions::default();
+    no_slice.slice_save_tape = false;
+    let sm = m
+        .compile(&opts_with(no_slice))
+        .unwrap()
         .plan_saves(&plan, &PlanOptions::default())
         .unwrap_or_else(|e| panic!("{e}"));
     let cm = sm.model();
@@ -192,6 +197,20 @@ fn p9_save_prefix_matches_step() {
         .map(|i| format!("{i:?}"))
         .collect();
     assert_eq!(step_fmt, save_fmt);
+
+    // Default compile (slice on): P9 compartments + onset needs one FlowAccum (4.3).
+    let default = m
+        .compile(&CompileOptions::default())
+        .unwrap()
+        .plan_saves(&plan, &PlanOptions::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let save = default.model().save_tape().expect("save tape");
+    assert_eq!(
+        save.tape.instrs.len(),
+        1,
+        "default sliced save tape: {:#?}",
+        save.tape.instrs
+    );
 }
 
 #[test]
