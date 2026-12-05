@@ -219,3 +219,12 @@ D number when it lands on `main`.
 - **D-perf-9 (provisional id). Adopted 2026-12-05.** No order-changing rewrite ships in Phase C: none reaches 2%
   at P9. The deferred hoists, layout permutation and reassociated reductions keep the decision-0005 acceptance
   protocol of `perf-phase-c.md` section 7.2 for if one returns.
+- **D-perf-10 (provisional id). Adopted by the maintainers on 2026-12-05.** The sliced save tape (card D2,
+  `docs/specs/perf-phase-d.md`) is on by default and treated as exact. Edge case: where a branch no save reads
+  would turn a zero cotangent into NaN, the sliced gradient is finite where the full tape's was NaN (and refused).
+- **D-perf-11 (provisional id). Adopted 2026-12-05, as experimental.** The public step-grid API for the D1
+  experiment across the solve, model, outputs and Python crates; `StepControl` becomes `#[non_exhaustive]` and
+  `Problem` gains interior state for a frozen grid set between warmup and sampling.
+- **D-perf-12 to D-perf-14 (provisional ids). Deferred to their measurements, 2026-12-05.** D-perf-12 (frozen-grid
+  sampling protocol) only if the D1 divergence verdict is "supported"; D-perf-13 (accumulator outputs) stays closed
+  unless its probe shows at least 5%; D-perf-14 (ensemble lanes) does not start unless all three gates hold.
