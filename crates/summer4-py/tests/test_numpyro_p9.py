@@ -7,6 +7,10 @@ vectorized chains, dense mass, max tree depth 8, ``init_to_median(15)``, ``PRNGK
 also asserts that the reference JSON's settings are the same, so it fails while the reference is an
 earlier run with other settings. All assertion failures are collected and raised together after
 the tables are printed. ``P9_SMOKE=1`` runs 1 chain x 20 + 20 draws and asserts nothing.
+
+Card D1c (``docs/specs/perf-phase-d.md`` section 5.6 E4): ``P9_SPLIT=1`` runs warmup then sampling
+as two calls; ``P9_GRID=1`` implies the split and freezes a step grid between them (scale
+``P9_GRID_SCALE``, default 1.0) at the mean of the chains' final warmup positions.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 pytest.importorskip("numpyro")
+import numpyro.infer.util as infer_util  # noqa: E402
 import summer4rust as s4  # noqa: E402
 import summer4rust.jax  # noqa: E402,F401  (enables x64)
 from numpyro.diagnostics import effective_sample_size, split_gelman_rubin  # noqa: E402
@@ -36,6 +41,10 @@ SMOKE = bool(os.environ.get("P9_SMOKE"))
 #: without jump times. The defaults are the reference settings.
 SEED = int(os.environ.get("P9_SEED", "0"))
 JUMPS = os.environ.get("P9_JUMPS", "auto")
+#: Card D1c: split warmup/sampling; ``P9_GRID`` implies the split and freezes a step grid.
+GRID = bool(os.environ.get("P9_GRID"))
+SPLIT = bool(os.environ.get("P9_SPLIT")) or GRID
+GRID_SCALE = float(os.environ.get("P9_GRID_SCALE", "1.0"))
 
 #: The final settings of summer4's reference run (card X3b rerun), as in the JSON's ``settings``.
 SETTINGS = {
@@ -53,6 +62,32 @@ SETTINGS = {
 }
 
 
+def _freeze_grid_after_warmup(bm, mcmc, n_chains: int) -> int:
+    """Record a step grid at the mean of the chains' final warmup positions (spec 5.6 E4)."""
+    model = bm.numpyro_model()
+    z = mcmc.post_warmup_state.z
+    leaves = jax.tree_util.tree_leaves(z)
+    if not leaves:
+        raise RuntimeError("post_warmup_state.z is empty")
+    # Ensure a leading chain axis for vmap (smoke runs may omit it when num_chains == 1).
+    if leaves[0].ndim == 0 or leaves[0].shape[0] != n_chains:
+        z = jax.tree_util.tree_map(lambda x: x[None, ...], z)
+
+    def constrain_one(zc):
+        return infer_util.constrain_fn(model, (), {}, zc)
+
+    constrained = jax.vmap(constrain_one)(z)
+    names = bm.prior_names()
+    means = {}
+    for k in names:
+        v = np.asarray(constrained[k], dtype=np.float64)
+        means[k] = float(v.mean(axis=0)) if v.ndim >= 1 else float(v)
+    theta_c = np.ascontiguousarray(bm._theta(bm.merge_params(means), np), dtype=np.float64)
+    n = bm.problem.freeze_step_grid(theta_c, GRID_SCALE)
+    print(f"freeze_step_grid: {n} steps at scale {GRID_SCALE}")
+    return int(n)
+
+
 def run_nuts(bm, st):
     mcmc = MCMC(
         NUTS(
@@ -68,9 +103,18 @@ def run_nuts(bm, st):
         chain_method=st["chain_method"],
         progress_bar=False,
     )
+    key = jax.random.PRNGKey(SEED)
+    extra = ("diverging", "num_steps")
     t0 = time.perf_counter()
-    mcmc.run(jax.random.PRNGKey(SEED), extra_fields=("diverging", "num_steps"))
-    return mcmc, time.perf_counter() - t0
+    grid_steps = None
+    if SPLIT:
+        mcmc.warmup(key, extra_fields=extra)
+        if GRID:
+            grid_steps = _freeze_grid_after_warmup(bm, mcmc, st["num_chains"])
+        mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=extra)
+    else:
+        mcmc.run(key, extra_fields=extra)
+    return mcmc, time.perf_counter() - t0, grid_steps
 
 
 def site_stats(by_chain):
@@ -140,7 +184,7 @@ def test_numpyro_p9(refs, variant):
         if not ok:
             failures.append(msg)
 
-    mcmc, wall = run_nuts(bm, st)
+    mcmc, wall, grid_steps = run_nuts(bm, st)
     by_chain = mcmc.get_samples(group_by_chain=True)
     extra = mcmc.get_extra_fields(group_by_chain=True)
     div = int(np.asarray(extra["diverging"]).sum())
@@ -180,7 +224,8 @@ def test_numpyro_p9(refs, variant):
     # P9-linear: 2% (maintainer decision). summer4 itself misses 1% on this model (1.25%): the 14
     # interior kinks make the log-density non-smooth at the 1e-5 level, which triggers divergences.
     div_bound = 0.02 if variant == "linear" else 0.01
-    print(f"seed {SEED}, jumps {JUMPS}")
+    print(f"seed {SEED}, jumps {JUMPS}, split: {int(SPLIT)}, grid: {int(GRID)}, "
+          f"grid steps: {grid_steps}")
     print("divergences per chain:", np.asarray(extra["diverging"]).sum(axis=1).tolist())
     print("max-depth hits per chain:",
           (steps >= 2 ** st["max_tree_depth"] - 1).sum(axis=1).tolist())
@@ -192,6 +237,14 @@ def test_numpyro_p9(refs, variant):
     print(f"divergence rate: summer4rust {div}/{n_draws} = {div / n_draws:.2%}, summer4 "
           f"{ref['divergences']}/{ref['num_draws']} = {ref['divergences'] / ref['num_draws']:.2%}")
     check(div <= div_bound * n_draws, f"{div} divergences of {n_draws} (bound {div_bound:.0%})")
+
+    if GRID:
+        gs = bm.problem.step_grid_stats()
+        print(f"step_grid_stats: {gs}")
+        calls = gs["calls"]
+        frac = (gs["calls_over_tol"] / calls) if calls else float("nan")
+        print(f"calls_over_tol / calls = {frac}")
+        bm.problem.clear_step_grid()
 
     ess = np.array([stats[n]["ess"] for n in SITES])
     comp = dict(

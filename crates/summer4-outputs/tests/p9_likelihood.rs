@@ -10,9 +10,9 @@
 //!   asserted; accuracy and the FD check still bind;
 //! * Rust alone: 4-point Richardson finite differences of `log_likelihood` at rtol 1e-12 /
 //!   atol 1e-14, `h = 1e-4 max(1, |theta_i|)`, all 20 components at `truth` and `near`;
-//! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_c`
-//!   and `default` interleaved (card D4a, `docs/specs/perf-phase-d.md` section 6). The `grid`
-//!   arm is added by card D1c.
+//! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_c`,
+//!   `default` and `grid` interleaved (card D1c, `docs/specs/perf-phase-d.md` sections 5.6 E2
+//!   and 6).
 //!
 //! Run with `-- --nocapture` for the tables.
 
@@ -304,10 +304,9 @@ fn phase_c_compile() -> CompileOptions {
     }
 }
 
-/// Wall-clock three-arm timing of `log_likelihood` and `log_likelihood_and_grad`: `reference`,
-/// `phase_c`, `default` interleaved (card D4a, `docs/specs/perf-phase-d.md` section 6). The
-/// `grid` arm is added by card D1c. Meaningful in release:
-/// `--release -- --ignored --nocapture timing_p9`.
+/// Wall-clock four-arm timing of `log_likelihood` and `log_likelihood_and_grad`: `reference`,
+/// `phase_c`, `default`, `grid` interleaved (card D1c, `docs/specs/perf-phase-d.md` section
+/// 5.6 E2 / 6). Meaningful in release: `--release -- --ignored --nocapture timing_p9`.
 #[test]
 #[ignore]
 fn timing_p9() {
@@ -326,25 +325,32 @@ fn timing_p9() {
         common::load_p7_with(&def),
     ) {
         let targets = c_d.poisson_targets();
-        let problems = [
-            c_r.problem(&targets, c_r.spec.clone()),
-            c_c.problem(&targets, c_c.spec.clone()),
-            c_d.problem(&targets, c_d.spec.clone()),
-        ];
+        let p_r = c_r.problem(&targets, c_r.spec.clone());
+        let p_c = c_c.problem(&targets, c_c.spec.clone());
+        let p_d = c_d.problem(&targets, c_d.spec.clone());
+        let p_g = c_d.problem(&targets, c_d.spec.clone());
         let theta = vec![0.5];
+        let grid = p_g.record_step_grid(&theta, 1.0).unwrap();
+        p_g.set_step_grid(Some(grid));
+        let problems = [p_r, p_c, p_d, p_g];
         let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
             "TIMING P7: reference_ll {:.3} ms; phase_c_ll {:.3} ms; default_ll {:.3} ms; \
-             phase_c/default {:.3}; reference_grad {:.3} ms; phase_c_grad {:.3} ms; \
-             default_grad {:.3} ms; phase_c/default {:.3}",
+             grid_ll {:.3} ms; phase_c/default {:.3}; default/grid {:.3}; \
+             reference_grad {:.3} ms; phase_c_grad {:.3} ms; default_grad {:.3} ms; \
+             grid_grad {:.3} ms; phase_c/default {:.3}; default/grid {:.3}",
             f_med[0],
             f_med[1],
             f_med[2],
+            f_med[3],
             f_med[1] / f_med[2],
+            f_med[2] / f_med[3],
             g_med[0],
             g_med[1],
             g_med[2],
-            g_med[1] / g_med[2]
+            g_med[3],
+            g_med[1] / g_med[2],
+            g_med[2] / g_med[3]
         );
     }
 
@@ -356,25 +362,37 @@ fn timing_p9() {
         ) else {
             continue;
         };
-        let problems = [
-            c_r.problem(c_r.spec.clone()),
-            c_c.problem(c_c.spec.clone()),
-            c_d.problem(c_d.spec.clone()),
-        ];
-        let theta = c_d.row("L5.theta", 0);
+        let i_truth = c_d
+            .points
+            .iter()
+            .position(|p| p == "truth")
+            .expect("L5 truth point");
+        let theta = c_d.row("L5.theta", i_truth);
+        let p_r = c_r.problem(c_r.spec.clone());
+        let p_c = c_c.problem(c_c.spec.clone());
+        let p_d = c_d.problem(c_d.spec.clone());
+        let p_g = c_d.problem(c_d.spec.clone());
+        let grid = p_g.record_step_grid(&theta, 1.0).unwrap();
+        p_g.set_step_grid(Some(grid));
+        let problems = [p_r, p_c, p_d, p_g];
         let (f_med, g_med) = time_arms(&problems, &theta, N);
         println!(
             "TIMING {case}: reference_ll {:.3} ms; phase_c_ll {:.3} ms; default_ll {:.3} ms; \
-             phase_c/default {:.3}; reference_grad {:.3} ms; phase_c_grad {:.3} ms; \
-             default_grad {:.3} ms; phase_c/default {:.3}",
+             grid_ll {:.3} ms; phase_c/default {:.3}; default/grid {:.3}; \
+             reference_grad {:.3} ms; phase_c_grad {:.3} ms; default_grad {:.3} ms; \
+             grid_grad {:.3} ms; phase_c/default {:.3}; default/grid {:.3}",
             f_med[0],
             f_med[1],
             f_med[2],
+            f_med[3],
             f_med[1] / f_med[2],
+            f_med[2] / f_med[3],
             g_med[0],
             g_med[1],
             g_med[2],
-            g_med[1] / g_med[2]
+            g_med[3],
+            g_med[1] / g_med[2],
+            g_med[2] / g_med[3]
         );
         #[cfg(feature = "tape-profile")]
         {
@@ -404,18 +422,19 @@ fn timing_p9() {
     }
 }
 
-/// Interleaved three-arm timing: warm up, then N rounds of (reference, phase_c, default).
+/// Interleaved arm timing: warm up, then N rounds of every problem in order.
 fn time_arms(
-    problems: &[summer4_outputs::Problem; 3],
+    problems: &[summer4_outputs::Problem],
     theta: &[f64],
     n: usize,
-) -> ([f64; 3], [f64; 3]) {
+) -> (Vec<f64>, Vec<f64>) {
+    let n_arms = problems.len();
     for _ in 0..3 {
         for p in problems {
             std::hint::black_box(p.log_likelihood(theta).unwrap());
         }
     }
-    let mut f_samples: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut f_samples: Vec<Vec<f64>> = (0..n_arms).map(|_| Vec::with_capacity(n)).collect();
     for _ in 0..n {
         for (i, p) in problems.iter().enumerate() {
             let t0 = std::time::Instant::now();
@@ -428,7 +447,7 @@ fn time_arms(
             std::hint::black_box(p.log_likelihood_and_grad(theta).unwrap());
         }
     }
-    let mut g_samples: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut g_samples: Vec<Vec<f64>> = (0..n_arms).map(|_| Vec::with_capacity(n)).collect();
     for _ in 0..n {
         for (i, p) in problems.iter().enumerate() {
             let t0 = std::time::Instant::now();
@@ -446,15 +465,7 @@ fn time_arms(
         }
     };
     (
-        [
-            med(&mut f_samples[0]),
-            med(&mut f_samples[1]),
-            med(&mut f_samples[2]),
-        ],
-        [
-            med(&mut g_samples[0]),
-            med(&mut g_samples[1]),
-            med(&mut g_samples[2]),
-        ],
+        f_samples.iter_mut().map(|v| med(v)).collect(),
+        g_samples.iter_mut().map(|v| med(v)).collect(),
     )
 }

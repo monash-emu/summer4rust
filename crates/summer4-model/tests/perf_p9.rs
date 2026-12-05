@@ -5,15 +5,13 @@
 //! `PERF <key> <values...>`, and skip with a message when `parity/refs` lacks the case.
 //!
 //! * `p9_scaling`: ms per gradient for P7 and P9 (linear n_age 4/8/16, smooth 16, linear 16 with
-//!   jumps); arms `reference`, `phase_c`, `default`, and on P9 the D2 probe arms `obs_cot` /
-//!   `obs_saves`; Phase D gains, solver statistics, sweep counts, save-tape instruction counts,
-//!   and the log-log slope for `default` and `phase_c`.
+//!   jumps); arms `reference`, `phase_c`, `default`, `grid`, and on P9 the D2 probe arms
+//!   `obs_cot` / `obs_saves`; Phase D gains, solver statistics, sweep counts, save-tape
+//!   instruction counts, and the log-log slope for `default` and `phase_c`.
 //! * `p9_rhs`: ns per `rhs`, `rhs_vjp`, reverse-alone, `save` and `save_vjp` for `phase_c` and
 //!   `default`, with tape-share and save-share estimates.
 //! * `p9_lanes_probe`: D3 gate — quadratic fit of per-sweep fixed cost (section 7.1).
 //! * `p7_attr`: card A6 attribution (kept for re-checks).
-//!
-//! The `grid` arm is added by card D1c.
 //!
 //! Run (perf-phase-d.md section 8 / 9.1): build with `scripts/laptop.sh test --release -p
 //! summer4-model --test perf_p9 --no-run`, then `LAPTOP_BENCH=1 LAPTOP_BENCH_WAIT=1200
@@ -26,7 +24,8 @@ use std::time::Instant;
 use indexmap::IndexMap;
 use summer4_expr::ExtraParams;
 use summer4_model::{
-    CompileOptions, FlowModel, Jumps, PlanOptions, RunSpec, SavePlan, SavedModel, TapeOptions,
+    CompileOptions, FlowModel, Grad, Jumps, PlanOptions, RawResult, RunSpec, SavePlan, SavedModel,
+    StepGrid, TapeOptions,
 };
 use summer4_parity::models::p7;
 use summer4_parity::npz::open_case;
@@ -44,8 +43,37 @@ const REV_CALLS: usize = 2000;
 
 /// Core arms shared by every cell (perf-phase-d.md section 6).
 const CORE_ARMS: [&str; 3] = ["reference", "phase_c", "default"];
-/// P9-only D2 probe arms; card D1c appends `"grid"`.
+/// P9-only D2 probe arms.
 const OBS_ARMS: [&str; 2] = ["obs_cot", "obs_saves"];
+/// Frozen step-grid arm (card D1c, section 5.6 E2); same compile as `default`.
+const GRID_ARM: &str = "grid";
+
+fn same_bits(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+fn same_bits_slice(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_bits(*x, *y))
+}
+
+fn same_bits_raw(a: &RawResult, b: &RawResult) -> bool {
+    same_bits(a.t_final, b.t_final)
+        && same_bits(a.max_err_norm, b.max_err_norm)
+        && same_bits_slice(&a.y_final, &b.y_final)
+        && a.saves.len() == b.saves.len()
+        && a.saves.iter().zip(&b.saves).all(|((ka, sa), (kb, sb))| {
+            ka == kb && same_bits_slice(&sa.ts, &sb.ts) && same_bits_slice(&sa.values, &sb.values)
+        })
+}
+
+fn same_bits_grad(a: &Grad, b: &Grad) -> bool {
+    same_bits_slice(&a.p_bar, &b.p_bar)
+        && match (&a.y0_bar, &b.y0_bar) {
+            (None, None) => true,
+            (Some(x), Some(y)) => same_bits_slice(x, y),
+            _ => false,
+        }
+}
 
 /// `(shape, n_age)` of the P9 cells (jumps-off export).
 const P9_CELLS: [(BetaShape, usize); 4] = [
@@ -92,7 +120,7 @@ fn arm_opts(name: &str) -> TapeOptions {
     match name {
         "reference" => TapeOptions::reference(),
         "phase_c" => phase_c_opts(),
-        "default" | "obs_cot" | "obs_saves" => TapeOptions::default(),
+        "default" | "obs_cot" | "obs_saves" | "grid" => TapeOptions::default(),
         _ => panic!("unknown arm {name}"),
     }
 }
@@ -155,6 +183,11 @@ fn compile_arms(
             plan_saves(arm_opts("obs_saves"), model, obs_plan),
         ));
     }
+    // Same compile as default; timed with a recorded step grid (section 5.6 E2).
+    arms.push((
+        GRID_ARM.to_string(),
+        plan_saves(arm_opts(GRID_ARM), model, daily),
+    ));
     let n_states = arms
         .iter()
         .find(|(n, _)| n == "default")
@@ -318,10 +351,16 @@ fn make_s_bar(raw: &summer4_model::RawResult, obs_only: bool) -> SBar {
         .collect()
 }
 
-/// One gradient with the given save cotangents on `sm`.
-fn gradient(sm: &SavedModel, p: &[f64], spec: &RunSpec, s_bar: &SBar) {
+/// One gradient with the given save cotangents on `sm` (`grid`: replay on that recorded grid).
+fn gradient(
+    sm: &SavedModel,
+    p: &[f64],
+    spec: &RunSpec,
+    s_bar: &SBar,
+    grid: Option<&Arc<StepGrid>>,
+) {
     let prep = sm.prepare(p, None).unwrap();
-    let (raw, rt) = sm.run_with_tape(prep, spec).unwrap();
+    let (raw, rt) = sm.run_with_tape_on(prep, spec, grid).unwrap();
     black_box(&raw);
     black_box(sm.vjp(&rt, s_bar, &[]).unwrap());
 }
@@ -331,6 +370,7 @@ fn probe(c: &Cell) -> (Vec<SBar>, GradStats) {
     let mut s_bars = Vec::with_capacity(c.arms.len());
     let mut st = None;
     for (name, sm) in &c.arms {
+        // Probe every arm adaptively (the grid arm's tape matches default's).
         let prep = sm.prepare(&c.p, None).unwrap();
         let (raw, _rt) = sm.run_with_tape(prep, &c.spec).unwrap();
         if name == "default" {
@@ -347,20 +387,52 @@ fn probe(c: &Cell) -> (Vec<SBar>, GradStats) {
     (s_bars, st.expect("default arm present"))
 }
 
+/// Record the cell's step grid at its parameters and assert a grid gradient matches default.
+fn record_cell_grid(c: &Cell, s_bars: &[SBar]) -> Arc<StepGrid> {
+    let sm = arm(c, "default");
+    let prep = sm.prepare(&c.p, None).unwrap();
+    let grid = Arc::new(sm.record_step_grid(&prep, &c.spec, 1.0).unwrap());
+
+    let i_def = c.arms.iter().position(|(n, _)| n == "default").unwrap();
+    let i_grid = c.arms.iter().position(|(n, _)| n == GRID_ARM).unwrap();
+    let prep0 = sm.prepare(&c.p, None).unwrap();
+    let (raw0, rt0) = sm.run_with_tape(prep0, &c.spec).unwrap();
+    let g0 = sm.vjp(&rt0, &s_bars[i_def], &[]).unwrap();
+
+    let sm_g = arm(c, GRID_ARM);
+    let prep1 = sm_g.prepare(&c.p, None).unwrap();
+    let (raw1, rt1) = sm_g.run_with_tape_on(prep1, &c.spec, Some(&grid)).unwrap();
+    let g1 = sm_g.vjp(&rt1, &s_bars[i_grid], &[]).unwrap();
+    assert!(
+        same_bits_raw(&raw0, &raw1),
+        "grid arm raw result differs from default at the recording point"
+    );
+    assert!(
+        same_bits_grad(&g0, &g1),
+        "grid arm gradient differs from default at the recording point"
+    );
+    assert_eq!(raw1.stats.rejected, 0);
+    grid
+}
+
 /// Median and min ms per arm, interleaved in `c.arms` order.
 fn time_gradient_arms(c: &Cell) -> (Vec<(f64, f64)>, GradStats) {
     let (s_bars, st) = probe(c);
+    let grid = record_cell_grid(c, &s_bars);
+    let arm_grid = |name: &str| -> Option<&Arc<StepGrid>> {
+        if name == GRID_ARM { Some(&grid) } else { None }
+    };
     for _ in 0..WARMUPS {
-        for ((_, sm), s_bar) in c.arms.iter().zip(&s_bars) {
-            gradient(sm, &c.p, &c.spec, s_bar);
+        for ((name, sm), s_bar) in c.arms.iter().zip(&s_bars) {
+            gradient(sm, &c.p, &c.spec, s_bar, arm_grid(name));
         }
     }
     let n_arms = c.arms.len();
     let mut samples: Vec<Vec<f64>> = (0..n_arms).map(|_| Vec::with_capacity(TIMED)).collect();
     for _ in 0..TIMED {
-        for (i, ((_, sm), s_bar)) in c.arms.iter().zip(&s_bars).enumerate() {
+        for (i, ((name, sm), s_bar)) in c.arms.iter().zip(&s_bars).enumerate() {
             let t0 = Instant::now();
-            gradient(sm, &c.p, &c.spec, s_bar);
+            gradient(sm, &c.p, &c.spec, s_bar, arm_grid(name));
             samples[i].push(t0.elapsed().as_secs_f64() * 1e3);
         }
     }
@@ -494,13 +566,13 @@ fn profile_gradient(c: &Cell, key: &str, st: &GradStats) {
     let (s_bars, _) = probe(c);
     let s_bar = &s_bars[c.arms.iter().position(|(n, _)| n == "default").unwrap()];
     for _ in 0..WARMUPS {
-        gradient(sm, &c.p, &c.spec, s_bar);
+        gradient(sm, &c.p, &c.spec, s_bar, None);
     }
     let reps = 20u64;
     profile::reset();
     let t0 = Instant::now();
     for _ in 0..reps {
-        gradient(sm, &c.p, &c.spec, s_bar);
+        gradient(sm, &c.p, &c.spec, s_bar, None);
     }
     let wall_ns = t0.elapsed().as_secs_f64() * 1e9 / reps as f64;
     let mut rows = profile::snapshot();
@@ -593,22 +665,25 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
         let phase_c = m("phase_c");
         let def = m("default");
         let refr = m("reference");
+        let grid = m(GRID_ARM);
         let has_obs = OBS_ARMS.iter().all(|n| c.arms.iter().any(|(a, _)| a == n));
         if has_obs {
             let obs_cot = m("obs_cot");
             let obs_saves = m("obs_saves");
             println!(
-                "PERF gain {key} phase_d {:.3} obs_cot {:.3} obs_saves {:.3} vs_ref {:.3}",
+                "PERF gain {key} phase_d {:.3} obs_cot {:.3} obs_saves {:.3} vs_ref {:.3} grid {:.3}",
                 phase_c / def,
                 def / obs_cot,
                 def / obs_saves,
-                refr / def
+                refr / def,
+                def / grid
             );
         } else {
             println!(
-                "PERF gain {key} phase_d {:.3} obs_cot n/a obs_saves n/a vs_ref {:.3}",
+                "PERF gain {key} phase_d {:.3} obs_cot n/a obs_saves n/a vs_ref {:.3} grid {:.3}",
                 phase_c / def,
-                refr / def
+                refr / def,
+                def / grid
             );
         }
     }
