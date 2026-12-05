@@ -279,13 +279,10 @@ fn arm<'a>(c: &'a Cell, name: &str) -> &'a SavedModel {
 }
 
 /// Count of `Instr::MulChain` on a step tape.
-///
-/// Card C2 adds the variant; until it lands, Debug never starts with `MulChain` and the count is
-/// 0. Matching the variant would not compile against this branch's sources.
 fn count_mul_chains(instrs: &[Instr]) -> usize {
     instrs
         .iter()
-        .filter(|i| format!("{i:?}").starts_with("MulChain"))
+        .filter(|i| matches!(i, Instr::MulChain { .. }))
         .count()
 }
 
