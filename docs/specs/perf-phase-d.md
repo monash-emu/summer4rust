@@ -1149,6 +1149,8 @@ Provisional ids; real numbers are taken on `main` when they land.
   5%; if the maintainers want exact integrals for accuracy, specify them as a new feature (hidden
   accumulator states, an increments post op, an error norm over the model's own states) with its own
   0005 assessment.
+  *Resolved by the maintainers on 2026-12-07: adopt, on by default* (probe 1.084); specified in
+  [cumulative-outputs.md](cumulative-outputs.md).
 - **D-perf-14: ensemble lanes.** Gated by section 7.1; if it goes, it adds public
   `OdeSystemLanes`/`OdeVjpLanes`, `solve_lanes_with_tape`, `adjoint_lanes`, `PreparedLanes`,
   `SavedModel::run_lanes_with_tape`, `Problem::log_likelihood_and_grad_lanes` and a bridge option.

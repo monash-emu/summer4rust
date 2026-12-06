@@ -228,3 +228,22 @@ D number when it lands on `main`.
 - **D-perf-12 to D-perf-14 (provisional ids). Deferred to their measurements, 2026-12-05.** D-perf-12 (frozen-grid
   sampling protocol) only if the D1 divergence verdict is "supported"; D-perf-13 (accumulator outputs) stays closed
   unless its probe shows at least 5%; D-perf-14 (ensemble lanes) does not start unless all three gates hold.
+
+## From Phase 5 (`docs/specs/cumulative-outputs.md`)
+
+- **D-perf-13 (provisional id). Resolved by the maintainers on 2026-12-07: adopt, on by default.** The
+  D2 probe measured `default / obs_saves = 1.084` on P9-linear 64 states, above the 5% gate. Observation
+  outputs that summer4 computes as a quadrature of instantaneous flow rates (P9's weekly cases from daily
+  `onset`) become exact integrals from hidden accumulator states, with summer4's rule kept behind a switch
+  for parity. Carried forward as D-phase5-1.
+- **D-phase5-1 (provisional id; takes the next D number on main). Exact observation integrals on by
+  default.** `summer4_outputs::Observation { Exact, Trapezoid }` (default `Exact`) on the `OutputSet`,
+  `ProblemBuilder::observation` and `narrow_saves`, Python `observation="exact" | "trapezoid"` on
+  `CompiledModel.run` and `build_problem`. Accumulators are excluded from the error norm
+  (`OdeSystem::error_dim`), so step sequences and model states are bitwise those of the trapezoid run; a
+  `Problem` whose targets are all accumulator increments saves them only at the times the targets read.
+  Decision 0005 gains "Modelling choices summer4 lacks" (parity runs with `Trapezoid`; accuracy against an
+  exact-integral truth; inference reported). *Needs sign-off:* the breaks B1 to B6 of the spec's section
+  2.3 (`Quantity`, `PostOpKind`, `InputKind` and `plan::Kernel` gain variants and become
+  `#[non_exhaustive]`; `StepLayout` gains a field; default outputs change) and questions Q1 to Q6 of its
+  section 9. *Recommendation:* accept all as written in the spec.

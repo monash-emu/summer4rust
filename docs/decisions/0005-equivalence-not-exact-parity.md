@@ -55,6 +55,24 @@ summer4rust and summer4 are **equivalent** when each of the following holds.
    - An end-to-end NUTS run through summer4rust must match summer4's run within MCSE-based bands
      for the means and 15% for the sds.
 
+## Modelling choices summer4 lacks
+
+- **Exact observation integrals (D-phase5-1, 2026-12-07).** summer4rust computes a quadrature of
+  a flow mass in an `OutputSet` (`integrate_intervals`, `integrate`, `cumulative_integral`) as an
+  exact integral by default, from hidden accumulator states; summer4 applies the trapezoid or
+  Simpson rule to saved rates. Every comparison with a summer4 reference (items 3 to 5) runs
+  summer4rust with `Observation::Trapezoid` (Python `observation="trapezoid"`), as comparisons
+  pass exactly the jump times summer4 used. Accuracy (item 2) for exact outputs is scored against a
+  truth for the exact-integral model: a tight solve (rtol 1e-12, atol 1e-14) with each integral
+  taken by composite Simpson on a 1/64-day save grid. Exact outputs must lie within item 3's
+  envelope of that truth; summer4's trapezoid error against it is reported. Inference with exact
+  observations is reported (item 5's IS efficiency and mean shifts between the two observation
+  models), not asserted: they are different likelihoods. Spec:
+  `docs/specs/cumulative-outputs.md`.
+- The same rule covers jump times (D-sj-1) and applies to any later default-on choice summer4
+  lacks: parity runs with the switch that restores summer4's behaviour; accuracy binds against a
+  truth for the model summer4rust actually solves.
+
 ## Consequences
 
 - The exporter adds high-accuracy reference solves and mpmath special-function values. Existing
