@@ -9,21 +9,32 @@
 //! vector, cards O4 and Y4b); [`Problem::run_taped`] keeps the solve's tapes so a forward value and
 //! its reverse pass share one solve.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
-use summer4_expr::{ExtraParams, NdArray, NodeRef, ParamPath, ParamValues};
+use summer4_expr::post::{IncRow, PostOpKind, Quantity};
+use summer4_expr::stage::{StageKind, StageMemo, stage_with};
+use summer4_expr::{
+    BinaryOp, Expr, ExtraParams, F64Bits, NdArray, Node, NodeRef, ParamPath, ParamValues, Post,
+};
 use summer4_model::{
-    CompiledModel, PlanOptions, RawResult, RunSpec, RunTape, SavePlan, SavedModel, StepGrid,
+    CompiledModel, PlanOptions, RawResult, RunSpec, RunTape, SavePlan, SaveSchedule, SavedModel,
+    StepGrid,
 };
 use summer4_solve::Status;
 
 use crate::error::{OutputError, Result};
+use crate::index;
+use crate::kernels::{ROW_NAN, ROW_ZERO};
 use crate::likelihood::{LogLikStatus, Scale, apply_failure_rule};
-use crate::output::Output;
+use crate::observation::Observation;
+use crate::output::{OutMeta, Output};
 use crate::outputset::OutputSet;
+use crate::plan::{Kernel, plan_op};
 use crate::post_tape::{PostTape, PostWs, closed_lens, dedup_closed};
+use crate::raw::save_meta;
 use crate::targets::{Target, TargetSet};
 
 /// What [`Problem::forward`] writes.
@@ -67,6 +78,8 @@ pub struct ProblemBuilder<'a> {
     y0: Option<Vec<f64>>,
     export: Export,
     drop_unused: bool,
+    observation: Option<Observation>,
+    narrow_saves: bool,
 }
 
 impl<'a> ProblemBuilder<'a> {
@@ -84,6 +97,8 @@ impl<'a> ProblemBuilder<'a> {
             y0: None,
             export: Export::LogLik,
             drop_unused: false,
+            observation: None,
+            narrow_saves: true,
         }
     }
 
@@ -137,11 +152,31 @@ impl<'a> ProblemBuilder<'a> {
         self
     }
 
+    /// Override the output set's [`Observation`] mode for this problem. Not called: the set's
+    /// own mode.
+    pub fn observation(mut self, o: Observation) -> Self {
+        self.observation = Some(o);
+        self
+    }
+
+    /// Whether `build` may add a second, narrow save path for the likelihood (spec
+    /// cumulative-outputs.md section 3.5). Default `true`; it takes effect only with
+    /// `Observation::Exact` and targets that name exact-increment outputs.
+    pub fn narrow_saves(mut self, on: bool) -> Self {
+        self.narrow_saves = on;
+        self
+    }
+
     /// Plan the saves, bind the parameters and compile.
     pub fn build(self) -> Result<Problem> {
+        let owned: Option<OutputSet> = self.outputs.map(|o| match self.observation {
+            Some(m) if m != o.observation() => o.clone().with_observation(m),
+            _ => o.clone(),
+        });
+        let outs = owned.as_ref();
         let empty = TargetSet::default();
         let targets = self.targets.unwrap_or(&empty);
-        let plan = match self.outputs {
+        let plan = match outs {
             None => targets.plan(&self.base)?,
             Some(outs) => {
                 let mut plan = outs.plan(&self.base)?;
@@ -163,15 +198,19 @@ impl<'a> ProblemBuilder<'a> {
                 plan
             }
         };
-        let mut roots: Vec<NodeRef> = match self.outputs {
+        let scale_roots: Vec<NodeRef> = targets
+            .targets
+            .iter()
+            .filter_map(|t| match t.likelihood.as_ref().and_then(|l| l.scale()) {
+                Some(Scale::Expr(e)) => Some(e.node().clone()),
+                _ => None,
+            })
+            .collect();
+        let mut roots: Vec<NodeRef> = match outs {
             Some(outs) => outs.closed_roots(&outs.keys())?,
             None => Vec::new(),
         };
-        for t in &targets.targets {
-            if let Some(Scale::Expr(e)) = t.likelihood.as_ref().and_then(|l| l.scale()) {
-                roots.push(e.node().clone());
-            }
-        }
+        roots.extend(scale_roots.iter().cloned());
         let closed = dedup_closed(&roots);
         let saved = self
             .model
@@ -183,7 +222,7 @@ impl<'a> ProblemBuilder<'a> {
                 },
             )
             .map_err(|e| OutputError::Model(e.to_string()))?;
-        let tape = match self.outputs {
+        let tape = match outs {
             Some(outs) => Some(PostTape::compile(
                 outs,
                 &outs.keys(),
@@ -227,30 +266,311 @@ impl<'a> ProblemBuilder<'a> {
             free.push(FreeParam {
                 path: p.clone(),
                 theta_at: at,
-                p_at: e.offset,
                 len: e.len,
             });
             at += e.len;
         }
-        let p_template = layout
-            .flatten(&values, ExtraParams::Ignore)
-            .map_err(|e| OutputError::Model(e.to_string()))?;
+        let mode = owned.as_ref().map(|o| o.observation()).unwrap_or_default();
+        let obs = match &owned {
+            Some(o) if self.narrow_saves => observation_path(
+                o,
+                targets,
+                self.model,
+                &saved,
+                &self.run,
+                &scale_roots,
+                &wanted,
+                &values,
+            )?,
+            _ => None,
+        };
+        let full = make_path(saved, owned, closed, tape, &wanted, &values)?;
         Ok(Problem {
-            saved,
+            full,
+            obs,
+            mode,
             run: self.run,
-            outputs: self.outputs.cloned(),
-            closed,
-            tape,
             targets: targets.clone(),
             free,
             n_theta: at,
-            p_template,
             y0: self.y0,
             export: self.export,
             grid: RwLock::new(None),
             grid_counters: GridCounters::default(),
         })
     }
+}
+
+/// One compiled route from `theta` to outputs: a planned model, its post tape and the parameter
+/// layout. A problem has the full path and, under spec section 3.5, an observation path.
+struct Path {
+    saved: SavedModel,
+    outputs: Option<OutputSet>,
+    closed: Vec<NodeRef>,
+    tape: Option<PostTape>,
+    p_template: Vec<f64>,
+    /// Per free parameter, its offset in this path's layout (`None`: the path never reads it).
+    p_at: Vec<Option<usize>>,
+}
+
+fn make_path(
+    saved: SavedModel,
+    outputs: Option<OutputSet>,
+    closed: Vec<NodeRef>,
+    tape: Option<PostTape>,
+    wanted: &[ParamPath],
+    values: &ParamValues,
+) -> Result<Path> {
+    let layout = saved.params();
+    let p_template = layout
+        .flatten(values, ExtraParams::Ignore)
+        .map_err(|e| OutputError::Model(e.to_string()))?;
+    let p_at = wanted
+        .iter()
+        .map(|p| layout.get(p).ok().map(|e| e.offset))
+        .collect();
+    Ok(Path {
+        saved,
+        outputs,
+        closed,
+        tape,
+        p_template,
+        p_at,
+    })
+}
+
+/// Rebuild the spine (spec section 3.5) of `node`: time-free `*` and `/` factors over one
+/// `PostOp { IntervalIncrements | CumulativeIncrement, L(Saved(FlowCumulative q)) }` with `L` a
+/// chain of selects and sums. `leaf(op, q, chain)` gives the node that replaces the post op.
+/// `None`: not such a spine.
+fn walk_spine(
+    set: &OutputSet,
+    node: &NodeRef,
+    depth: usize,
+    stages: &mut StageMemo,
+    leaf: &mut dyn FnMut(&PostOpKind, &Quantity, &[PostOpKind]) -> NodeRef,
+) -> Option<NodeRef> {
+    if depth > 64 {
+        return None;
+    }
+    match &**node {
+        Node::Binary { op, lhs, rhs } if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
+            let lf = stage_with(lhs, stages) != StageKind::Post;
+            let rf = stage_with(rhs, stages) != StageKind::Post;
+            let mul = matches!(op, BinaryOp::Mul);
+            if rf && !lf {
+                let l = walk_spine(set, lhs, depth + 1, stages, leaf)?;
+                Some(Arc::new(Node::Binary {
+                    op: *op,
+                    lhs: l,
+                    rhs: rhs.clone(),
+                }))
+            } else if mul && lf && !rf {
+                let r = walk_spine(set, rhs, depth + 1, stages, leaf)?;
+                Some(Arc::new(Node::Binary {
+                    op: *op,
+                    lhs: lhs.clone(),
+                    rhs: r,
+                }))
+            } else {
+                None
+            }
+        }
+        Node::OutputRef(n) => {
+            let e = set.exprs.get(n)?;
+            walk_spine(set, e.node(), depth + 1, stages, leaf)
+        }
+        Node::PostOp {
+            op:
+                op @ (PostOpKind::IntervalIncrements { .. } | PostOpKind::CumulativeIncrement { .. }),
+            arg,
+        } => {
+            let (q, chain) = l_chain(set, arg, 0)?;
+            Some(leaf(op, &q, &chain))
+        }
+        _ => None,
+    }
+}
+
+/// `L`: a chain of selects and sums over a `Saved(FlowCumulative)` leaf, in application order.
+fn l_chain(set: &OutputSet, node: &NodeRef, depth: usize) -> Option<(Quantity, Vec<PostOpKind>)> {
+    if depth > 64 {
+        return None;
+    }
+    match &**node {
+        Node::Saved(q @ Quantity::FlowCumulative { .. }) => Some((q.clone(), Vec::new())),
+        Node::OutputRef(n) => l_chain(set, set.exprs.get(n)?.node(), depth + 1),
+        Node::PostOp { op, arg }
+            if matches!(
+                op,
+                PostOpKind::Select(_) | PostOpKind::SumBy { .. } | PostOpKind::Total
+            ) =>
+        {
+            let (q, mut chain) = l_chain(set, arg, depth + 1)?;
+            chain.push(op.clone());
+            Some((q, chain))
+        }
+        _ => None,
+    }
+}
+
+/// What the observation path needs of one target key.
+struct KeyPlan {
+    inc_times: Vec<f64>,
+    l_times: Vec<f64>,
+    hi: Vec<u32>,
+    lo: Vec<u32>,
+    rows: BTreeSet<usize>,
+}
+
+/// The observation path of spec section 3.5, or `None` when its conditions do not hold.
+#[allow(clippy::too_many_arguments)]
+fn observation_path(
+    outs: &OutputSet,
+    targets: &TargetSet,
+    model: &CompiledModel,
+    full: &SavedModel,
+    run: &RunSpec,
+    scale_roots: &[NodeRef],
+    wanted: &[ParamPath],
+    values: &ParamValues,
+) -> Result<Option<Path>> {
+    if !matches!(outs.observation(), Observation::Exact) || targets.targets.is_empty() {
+        return Ok(None);
+    }
+    let eff = outs.effective();
+    let eff: &OutputSet = &eff;
+    let bindings = eff.bindings();
+    let sched =
+        SaveSchedule::new(full.plan(), run).map_err(|e| OutputError::Model(e.to_string()))?;
+    let mut times: HashMap<&str, &Arc<[f64]>> = HashMap::new();
+    for g in &sched.groups {
+        for k in &g.keys {
+            times.insert(&**k, &g.ts);
+        }
+    }
+    let layout = full.layout();
+    let mut stages = StageMemo::new();
+    let mut plans: IndexMap<Arc<str>, KeyPlan> = IndexMap::new();
+    for t in &targets.targets {
+        if !plans.contains_key(&t.key) {
+            let Some(expr) = eff.exprs.get(&t.key) else {
+                return Ok(None);
+            };
+            let mut found: Option<(PostOpKind, Quantity, Vec<PostOpKind>)> = None;
+            let ok = walk_spine(eff, expr.node(), 0, &mut stages, &mut |op, q, chain| {
+                found = Some((op.clone(), q.clone(), chain.to_vec()));
+                Arc::new(Node::Saved(q.clone()))
+            });
+            let (Some(_), Some((op, q, chain))) = (ok, found) else {
+                return Ok(None);
+            };
+            let Some(key) = bindings
+                .iter()
+                .find(|(e, _)| *e == q)
+                .map(|(_, k)| k.clone())
+            else {
+                return Ok(None);
+            };
+            let (Some(slot), Some(ts)) = (layout.requests.get(&key), times.get(&*key)) else {
+                return Ok(None);
+            };
+            let mut meta_l: OutMeta = save_meta(ts, slot.width, &slot.axis, model)?;
+            for o in &chain {
+                meta_l = plan_op(&meta_l, o)?.0;
+            }
+            let (meta_inc, ins) = plan_op(&meta_l, &op)?;
+            let Kernel::RowDiff { hi, lo } = ins.kernel else {
+                return Ok(None);
+            };
+            plans.insert(
+                t.key.clone(),
+                KeyPlan {
+                    inc_times: meta_inc.times.values.to_vec(),
+                    l_times: meta_l.times.values.to_vec(),
+                    hi: hi.to_vec(),
+                    lo: lo.to_vec(),
+                    rows: BTreeSet::new(),
+                },
+            );
+        }
+        let kp = plans.get_mut(&t.key).expect("inserted above");
+        let (idx, _) = index::weights_for(&kp.inc_times, &t.times)?;
+        for pair in idx {
+            kp.rows.insert(pair[0] as usize);
+            kp.rows.insert(pair[1] as usize);
+        }
+    }
+    // Rows per key, and the needed save times of `q` (bitwise-sorted union).
+    let mut needed: Vec<f64> = Vec::new();
+    let mut inc_rows: IndexMap<Arc<str>, Arc<[IncRow]>> = IndexMap::new();
+    for (key, kp) in &plans {
+        let mut rows = Vec::with_capacity(kp.rows.len());
+        let at = |r: u32| (r != ROW_ZERO && r != ROW_NAN).then(|| F64Bits(kp.l_times[r as usize]));
+        for &r in &kp.rows {
+            let (hi, lo) = (at(kp.hi[r]), at(kp.lo[r]));
+            needed.extend(hi.iter().chain(lo.iter()).map(|b| b.0));
+            rows.push(IncRow {
+                t: F64Bits(kp.inc_times[r]),
+                hi,
+                lo,
+            });
+        }
+        inc_rows.insert(key.clone(), rows.into());
+    }
+    needed.sort_by(|a, b| a.total_cmp(b));
+    needed.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    let needed: Arc<[f64]> = needed.into();
+    let mut set = OutputSet::new();
+    for key in plans.keys() {
+        let rows = inc_rows[key].clone();
+        let expr = eff.exprs.get(key).expect("checked above");
+        let node = walk_spine(eff, expr.node(), 0, &mut stages, &mut |_, q, chain| {
+            let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
+            for o in chain {
+                n = Arc::new(Node::PostOp {
+                    op: o.clone(),
+                    arg: n,
+                });
+            }
+            Arc::new(Node::PostOp {
+                op: PostOpKind::IncrementsAt(rows.clone()),
+                arg: n,
+            })
+        })
+        .expect("analysed above");
+        let e = Expr::<Post>::from_node(node).map_err(|e| OutputError::value(e.to_string()))?;
+        set.set(key, e, true)?;
+    }
+    set.observation = Observation::Exact;
+    set.rewritten = true;
+    let mut plan = set.plan(&SavePlan::default())?;
+    for r in plan.requests.values_mut() {
+        if matches!(r.what, Quantity::FlowCumulative { .. }) {
+            r.ts = Some(needed.clone());
+        }
+    }
+    let mut roots = set.closed_roots(&set.keys())?;
+    roots.extend(scale_roots.iter().cloned());
+    let closed = dedup_closed(&roots);
+    let saved = model
+        .plan_saves(
+            &plan,
+            &PlanOptions {
+                closed: closed.clone(),
+                ..PlanOptions::default()
+            },
+        )
+        .map_err(|e| OutputError::Model(e.to_string()))?;
+    let tape = PostTape::compile(&set, &set.keys(), &saved, run, &closed)?;
+    Ok(Some(make_path(
+        saved,
+        Some(set),
+        closed,
+        Some(tape),
+        wanted,
+        values,
+    )?))
 }
 
 /// Counters of solves made on the current step grid (card D1b).
@@ -280,21 +600,19 @@ type Scored = (f64, Vec<(Vec<f64>, f64)>);
 struct FreeParam {
     path: ParamPath,
     theta_at: usize,
-    p_at: usize,
     len: usize,
 }
 
 /// A compiled calibration unit: forward evaluation of outputs, targets and the log-likelihood.
 pub struct Problem {
-    saved: SavedModel,
+    full: Path,
+    /// The observation path (spec cumulative-outputs.md section 3.5), if its conditions held.
+    obs: Option<Path>,
+    mode: Observation,
     run: RunSpec,
-    outputs: Option<OutputSet>,
-    closed: Vec<NodeRef>,
-    tape: Option<PostTape>,
     targets: TargetSet,
     free: Vec<FreeParam>,
     n_theta: usize,
-    p_template: Vec<f64>,
     y0: Option<Vec<f64>>,
     export: Export,
     /// Card D1b: the recorded step grid every solve of this problem uses, if any.
@@ -317,9 +635,38 @@ impl Problem {
             .collect()
     }
 
-    /// The planned model.
+    /// The planned model (the full path's).
     pub fn saved(&self) -> &SavedModel {
-        &self.saved
+        &self.full.saved
+    }
+
+    /// The observation mode the problem was built with.
+    pub fn observation(&self) -> Observation {
+        self.mode
+    }
+
+    /// Whether the likelihood runs on the narrow observation path (spec section 3.5).
+    pub fn has_observation_path(&self) -> bool {
+        self.obs.is_some()
+    }
+
+    /// The observation path's planned model, if it has one.
+    pub fn observation_saved(&self) -> Option<&SavedModel> {
+        self.obs.as_ref().map(|p| &p.saved)
+    }
+
+    /// The path the likelihood runs on.
+    fn lik_path(&self) -> &Path {
+        self.obs.as_ref().unwrap_or(&self.full)
+    }
+
+    /// The path the export vector runs on.
+    fn export_path(&self) -> &Path {
+        if matches!(self.export, Export::LogLik) {
+            self.lik_path()
+        } else {
+            &self.full
+        }
     }
 
     /// Length of the export vector.
@@ -354,7 +701,7 @@ impl Problem {
         vec![0.0; self.n_theta]
     }
 
-    fn bind(&self, theta: &[f64]) -> Result<Vec<f64>> {
+    fn bind(&self, path: &Path, theta: &[f64]) -> Result<Vec<f64>> {
         if theta.len() != self.n_theta {
             return Err(OutputError::value(format!(
                 "theta has {} values, but the problem has {} free parameter values.",
@@ -362,9 +709,11 @@ impl Problem {
                 self.n_theta
             )));
         }
-        let mut p = self.p_template.clone();
-        for f in &self.free {
-            p[f.p_at..f.p_at + f.len].copy_from_slice(&theta[f.theta_at..f.theta_at + f.len]);
+        let mut p = path.p_template.clone();
+        for (f, at) in self.free.iter().zip(&path.p_at) {
+            if let Some(at) = at {
+                p[*at..*at + f.len].copy_from_slice(&theta[f.theta_at..f.theta_at + f.len]);
+            }
         }
         Ok(p)
     }
@@ -378,13 +727,17 @@ impl Problem {
     /// [`Problem::run_raw`] and the closed roots' values (concatenated, in [`Problem::closed_roots`]
     /// order).
     pub fn run_full(&self, theta: &[f64]) -> Result<(RawResult, Vec<f64>)> {
+        self.run_on(&self.full, theta)
+    }
+
+    fn run_on(&self, path: &Path, theta: &[f64]) -> Result<(RawResult, Vec<f64>)> {
         let grid = self.grid.read().expect("step grid lock").clone();
-        let p = self.bind(theta)?;
-        let prepared = self
+        let p = self.bind(path, theta)?;
+        let prepared = path
             .saved
             .prepare(&p, self.y0.as_deref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
-        let raw = self
+        let raw = path
             .saved
             .run_on(&prepared, &self.run, grid.as_ref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
@@ -397,12 +750,14 @@ impl Problem {
     /// Record a grid from the adaptive solve at `theta` (the current grid is ignored), with
     /// tolerances scaled by `rtol_scale` (see [`SavedModel::record_step_grid`]).
     pub fn record_step_grid(&self, theta: &[f64], rtol_scale: f64) -> Result<StepGrid> {
-        let p = self.bind(theta)?;
+        let p = self.bind(&self.full, theta)?;
         let prepared = self
+            .full
             .saved
             .prepare(&p, self.y0.as_deref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
-        self.saved
+        self.full
+            .saved
             .record_step_grid(&prepared, &self.run, rtol_scale)
             .map_err(|e| OutputError::Model(e.to_string()))
     }
@@ -454,16 +809,21 @@ impl Problem {
     /// The closed roots (run-stage expressions the outputs and likelihood scales read), in the
     /// order of the model's run layout.
     pub fn closed_roots(&self) -> &[NodeRef] {
-        &self.closed
+        &self.full.closed
     }
 
     /// The compiled post tape of the output set, if the problem has one.
     pub fn post_tape(&self) -> Option<&PostTape> {
-        self.tape.as_ref()
+        self.full.tape.as_ref()
     }
 
-    fn outputs_of(&self, raw: &RawResult, closed: &[f64]) -> Result<IndexMap<Arc<str>, Output>> {
-        let (Some(o), Some(tape)) = (&self.outputs, &self.tape) else {
+    fn outputs_of(
+        &self,
+        path: &Path,
+        raw: &RawResult,
+        closed: &[f64],
+    ) -> Result<IndexMap<Arc<str>, Output>> {
+        let (Some(o), Some(tape)) = (&path.outputs, &path.tape) else {
             return Ok(IndexMap::new());
         };
         let saves: Vec<&[f64]> = tape
@@ -487,23 +847,23 @@ impl Problem {
     /// The named outputs (all names, hidden included) and the raw result at `theta`.
     pub fn evaluate(&self, theta: &[f64]) -> Result<Evaluated> {
         let (raw, closed) = self.run_full(theta)?;
-        let outputs = self.outputs_of(&raw, &closed)?;
+        let outputs = self.outputs_of(&self.full, &raw, &closed)?;
         Ok(Evaluated { outputs, raw })
     }
 
-    fn resolve_scale(&self, scale: Option<&Scale>, closed: &[f64]) -> Result<f64> {
+    fn resolve_scale(&self, path: &Path, scale: Option<&Scale>, closed: &[f64]) -> Result<f64> {
         match scale {
             None => Ok(0.0),
             Some(Scale::Fixed(v)) => Ok(*v),
             Some(Scale::Expr(e)) => {
-                let i = self
+                let i = path
                     .closed
                     .iter()
                     .position(|c| **c == **e.node())
                     .ok_or_else(|| {
                         OutputError::Model("a likelihood scale is not a closed root.".into())
                     })?;
-                let lens = closed_lens(self.saved.model());
+                let lens = closed_lens(path.saved.model());
                 let at: usize = lens[..i].iter().sum();
                 if lens[i] != 1 {
                     return Err(OutputError::value(format!(
@@ -527,7 +887,7 @@ impl Problem {
             return Ok(o.clone());
         }
         if let Some(s) = raw.saves.get(key) {
-            return Output::from_raw(s, self.saved.model());
+            return Output::from_raw(s, self.full.saved.model());
         }
         let mut known: Vec<String> = outputs.keys().map(|k| format!("'{k}'")).collect();
         known.extend(raw.saves.keys().map(|k| format!("'{k}'")));
@@ -539,6 +899,7 @@ impl Problem {
 
     fn score_with(
         &self,
+        path: &Path,
         outputs: &IndexMap<Arc<str>, Output>,
         raw: &RawResult,
         closed: &[f64],
@@ -547,7 +908,7 @@ impl Problem {
         let mut parts = Vec::with_capacity(self.targets.targets.len());
         for t in &self.targets.targets {
             let scale =
-                self.resolve_scale(t.likelihood.as_ref().and_then(|l| l.scale()), closed)?;
+                self.resolve_scale(path, t.likelihood.as_ref().and_then(|l| l.scale()), closed)?;
             let src = self.source_of(&t.key, outputs, raw)?;
             let lp = t.log_prob(&src, scale)?;
             total += lp.ll;
@@ -559,16 +920,17 @@ impl Problem {
     /// The target log-likelihood at `theta` with summer4's failure rule: a failed solve or a
     /// non-finite density gives `-1e30` and a status saying why.
     pub fn log_likelihood(&self, theta: &[f64]) -> Result<LogLik> {
-        let (raw, closed) = self.run_full(theta)?;
-        self.log_likelihood_of(&raw, &closed)
+        let path = self.lik_path();
+        let (raw, closed) = self.run_on(path, theta)?;
+        self.log_likelihood_of(path, &raw, &closed)
     }
 
-    fn log_likelihood_of(&self, raw: &RawResult, closed: &[f64]) -> Result<LogLik> {
+    fn log_likelihood_of(&self, path: &Path, raw: &RawResult, closed: &[f64]) -> Result<LogLik> {
         if raw.status != Status::Success {
             return Ok(Self::failed_loglik(raw.status));
         }
-        let outputs = self.outputs_of(raw, closed)?;
-        self.log_likelihood_with(&outputs, raw, closed)
+        let outputs = self.outputs_of(path, raw, closed)?;
+        self.log_likelihood_with(path, &outputs, raw, closed)
     }
 
     fn failed_loglik(status: Status) -> LogLik {
@@ -578,6 +940,7 @@ impl Problem {
 
     fn log_likelihood_with(
         &self,
+        path: &Path,
         outputs: &IndexMap<Arc<str>, Output>,
         raw: &RawResult,
         closed: &[f64],
@@ -585,7 +948,7 @@ impl Problem {
         if raw.status != Status::Success {
             return Ok(Self::failed_loglik(raw.status));
         }
-        let (ll, _) = self.score_with(outputs, raw, closed)?;
+        let (ll, _) = self.score_with(path, outputs, raw, closed)?;
         let (value, status) = apply_failure_rule(ll, Some(raw.status), &mut []);
         Ok(LogLik { value, status })
     }
@@ -597,7 +960,8 @@ impl Problem {
     /// without `allow_hard_conditions`). A failed solve or a non-finite density gives
     /// `-1e30`, the status, and an exactly zero gradient.
     pub fn log_likelihood_and_grad(&self, theta: &[f64]) -> Result<(f64, Vec<f64>, LogLikStatus)> {
-        self.run_taped(theta)?.log_likelihood_and_grad()
+        self.run_taped_on(self.lik_path(), theta)?
+            .log_likelihood_and_grad()
     }
 
     /// Solve at `theta` keeping everything the reverse pass needs: the solver's step record,
@@ -609,18 +973,22 @@ impl Problem {
     /// ([`Taped::vjp`]) without a second solve. It is a pure function of `theta` and the current
     /// step grid, so it can be cached by `theta` while the grid is unchanged.
     pub fn run_taped(&self, theta: &[f64]) -> Result<Taped<'_>> {
-        self.saved
+        self.run_taped_on(self.export_path(), theta)
+    }
+
+    fn run_taped_on<'p>(&'p self, path: &'p Path, theta: &[f64]) -> Result<Taped<'p>> {
+        path.saved
             .model()
             .check_calibratable()
             .map_err(|e| OutputError::Model(e.to_string()))?;
         let grid = self.grid.read().expect("step grid lock").clone();
-        let p = self.bind(theta)?;
-        let prepared = self
+        let p = self.bind(path, theta)?;
+        let prepared = path
             .saved
             .prepare(&p, self.y0.as_deref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
         let closed: Vec<f64> = prepared.closed().to_vec();
-        let (raw, rt) = self
+        let (raw, rt) = path
             .saved
             .run_with_tape_on(prepared, &self.run, grid.as_ref())
             .map_err(|e| OutputError::Model(e.to_string()))?;
@@ -630,7 +998,7 @@ impl Problem {
         let mut ws = None;
         let mut outputs = IndexMap::new();
         if raw.status == Status::Success
-            && let (Some(o), Some(tape)) = (&self.outputs, &self.tape)
+            && let (Some(o), Some(tape)) = (&path.outputs, &path.tape)
         {
             let mut w = tape.new_ws();
             let saves: Vec<&[f64]> = tape
@@ -652,6 +1020,7 @@ impl Problem {
         }
         Ok(Taped {
             problem: self,
+            path,
             raw,
             closed,
             rt,
@@ -676,18 +1045,20 @@ impl Problem {
     /// Fill `out` (length [`Problem::export_len`]) with the export vector at `theta`. Returns
     /// whether the solve succeeded; on failure the values are still written (`+inf` rows).
     pub fn forward(&self, theta: &[f64], out: &mut [f64]) -> Result<bool> {
-        let (raw, closed) = self.run_full(theta)?;
+        let path = self.export_path();
+        let (raw, closed) = self.run_on(path, theta)?;
         let ok = raw.status == Status::Success;
         let outputs = match &self.export {
             Export::LogLik => IndexMap::new(),
-            _ => self.outputs_of(&raw, &closed)?,
+            _ => self.outputs_of(path, &raw, &closed)?,
         };
-        self.write_export(&outputs, &raw, &closed, out)?;
+        self.write_export(path, &outputs, &raw, &closed, out)?;
         Ok(ok)
     }
 
     fn write_export(
         &self,
+        path: &Path,
         outputs: &IndexMap<Arc<str>, Output>,
         raw: &RawResult,
         closed: &[f64],
@@ -697,14 +1068,14 @@ impl Problem {
         match &self.export {
             Export::LogLik => {
                 let ll = if outputs.is_empty() {
-                    self.log_likelihood_of(raw, closed)?
+                    self.log_likelihood_of(path, raw, closed)?
                 } else {
-                    self.log_likelihood_with(outputs, raw, closed)?
+                    self.log_likelihood_with(path, outputs, raw, closed)?
                 };
                 w.push(ll.value)
             }
             Export::Targets => {
-                let (_, parts) = self.score_with(outputs, raw, closed)?;
+                let (_, parts) = self.score_with(path, outputs, raw, closed)?;
                 for (t, (pred, scale)) in self.targets.targets.iter().zip(parts) {
                     w.extend(pred);
                     if t.likelihood.as_ref().is_some_and(|l| l.scale().is_some()) {
@@ -731,8 +1102,13 @@ impl Problem {
     }
 
     /// Offset of a closed scale expression in the concatenated closed vector.
-    fn closed_offset(&self, e: &summer4_expr::Expr<summer4_expr::Run>, lens: &[usize]) -> usize {
-        let i = self
+    fn closed_offset(
+        &self,
+        path: &Path,
+        e: &summer4_expr::Expr<summer4_expr::Run>,
+        lens: &[usize],
+    ) -> usize {
+        let i = path
             .closed
             .iter()
             .position(|c| **c == **e.node())
@@ -747,6 +1123,7 @@ impl Problem {
 /// `theta`.
 pub struct Taped<'p> {
     problem: &'p Problem,
+    path: &'p Path,
     raw: RawResult,
     closed: Vec<f64>,
     rt: RunTape<'p>,
@@ -770,13 +1147,15 @@ impl Taped<'_> {
     pub fn export(&self, out: &mut [f64]) -> Result<()> {
         if !self.ok() && !matches!(self.problem.export, Export::LogLik) {
             // The post tape did not run on a failed solve: evaluate the outputs the slow way.
-            let outputs = self.problem.outputs_of(&self.raw, &self.closed)?;
+            let outputs = self
+                .problem
+                .outputs_of(self.path, &self.raw, &self.closed)?;
             return self
                 .problem
-                .write_export(&outputs, &self.raw, &self.closed, out);
+                .write_export(self.path, &outputs, &self.raw, &self.closed, out);
         }
         self.problem
-            .write_export(&self.outputs, &self.raw, &self.closed, out)
+            .write_export(self.path, &self.outputs, &self.raw, &self.closed, out)
     }
 
     /// The log-likelihood, its gradient and status (see [`Problem::log_likelihood_and_grad`]).
@@ -787,7 +1166,7 @@ impl Taped<'_> {
             let (v, st) = apply_failure_rule(0.0, Some(self.raw.status), &mut [&mut zero]);
             return Ok((v, zero, st));
         }
-        let lens = closed_lens(pb.saved.model());
+        let lens = closed_lens(self.path.saved.model());
         let mut closed_bar = vec![0.0; lens.iter().sum()];
         let mut total = 0.0;
         // Cotangents on named outputs and on raw saves, summed over targets.
@@ -795,13 +1174,13 @@ impl Taped<'_> {
         let mut s_bar: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
         for t in &pb.targets.targets {
             let scale_expr = t.likelihood.as_ref().and_then(|l| l.scale());
-            let scale = pb.resolve_scale(scale_expr, &self.closed)?;
+            let scale = pb.resolve_scale(self.path, scale_expr, &self.closed)?;
             let src = pb.source_of(&t.key, &self.outputs, &self.raw)?;
             let lp = t.log_prob(&src, scale)?;
             total += lp.ll;
             self.seed_prediction(t, &src, &lp.pred_bar, &mut out_bars, &mut s_bar)?;
             if let Some(Scale::Expr(e)) = scale_expr {
-                closed_bar[pb.closed_offset(e, &lens)] += lp.scale_bar;
+                closed_bar[pb.closed_offset(self.path, e, &lens)] += lp.scale_bar;
             }
         }
         let (value, status) = apply_failure_rule(total, Some(self.raw.status), &mut [&mut zero]);
@@ -854,7 +1233,7 @@ impl Taped<'_> {
             theta_bar.fill(0.0);
             return Ok(());
         }
-        let lens = closed_lens(pb.saved.model());
+        let lens = closed_lens(self.path.saved.model());
         let mut closed_bar = vec![0.0; lens.iter().sum()];
         let mut out_bars: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
         let mut s_bar: IndexMap<Arc<str>, Vec<f64>> = IndexMap::new();
@@ -878,7 +1257,7 @@ impl Taped<'_> {
                     at += n;
                     if let Some(sc) = t.likelihood.as_ref().and_then(|l| l.scale()) {
                         if let Scale::Expr(e) = sc {
-                            closed_bar[pb.closed_offset(e, &lens)] += cot[at];
+                            closed_bar[pb.closed_offset(self.path, e, &lens)] += cot[at];
                         }
                         at += 1;
                     }
@@ -917,7 +1296,7 @@ impl Taped<'_> {
         mut closed_bar: Vec<f64>,
     ) -> Result<Vec<f64>> {
         let pb = self.problem;
-        if let (Some(tape), Some(ws)) = (&pb.tape, &self.ws) {
+        if let (Some(tape), Some(ws)) = (&self.path.tape, &self.ws) {
             let mut ws = ws.clone();
             let bars: Vec<(&str, &[f64])> =
                 out_bars.iter().map(|(k, v)| (&**k, v.as_slice())).collect();
@@ -931,13 +1310,16 @@ impl Taped<'_> {
                 .zip(&post.closed)
                 .for_each(|(a, b)| *a += b);
         }
-        let g = pb
+        let g = self
+            .path
             .saved
             .vjp(&self.rt, &s_bar, &closed_bar)
             .map_err(|e| OutputError::Model(e.to_string()))?;
         let mut grad = vec![0.0; pb.n_theta];
-        for f in &pb.free {
-            grad[f.theta_at..f.theta_at + f.len].copy_from_slice(&g.p_bar[f.p_at..f.p_at + f.len]);
+        for (f, at) in pb.free.iter().zip(&self.path.p_at) {
+            if let Some(at) = at {
+                grad[f.theta_at..f.theta_at + f.len].copy_from_slice(&g.p_bar[*at..*at + f.len]);
+            }
         }
         Ok(grad)
     }
