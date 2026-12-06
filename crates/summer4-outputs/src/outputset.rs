@@ -5,6 +5,7 @@
 //! quantity the expressions read; [`OutputSet::evaluate`] computes outputs from a
 //! [`RawResult`] by running each expression eagerly (see [`crate::postexpr`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -16,6 +17,8 @@ use summer4_model::{CompiledModel, RawResult, SavePlan, SaveRequest};
 use summer4_taxonomy::{EdgeSelector, Property, Selector, Side, Trait};
 
 use crate::error::{OutputError, Result};
+use crate::exact::ExactReport;
+use crate::observation::Observation;
 use crate::output::Output;
 use crate::post_tape::{ClosedRoot, PostTape, closed_lens, dedup_closed};
 use crate::raw::save_meta;
@@ -119,9 +122,11 @@ fn stratum_name(naming: &Naming, name: &str, traits: &[Trait]) -> Result<String>
 /// Named outputs over a run's saves.
 #[derive(Clone, Debug, Default)]
 pub struct OutputSet {
-    order: Vec<Arc<str>>,
-    exprs: HashMap<Arc<str>, Expr<Post>>,
+    pub(crate) order: Vec<Arc<str>>,
+    pub(crate) exprs: HashMap<Arc<str>, Expr<Post>>,
     hidden: HashSet<Arc<str>>,
+    pub(crate) observation: Observation,
+    pub(crate) rewritten: bool,
     /// Default values of flow requests.
     pub flow_values: FlowValues,
     /// Default naming of fan-out strata.
@@ -132,6 +137,44 @@ impl OutputSet {
     /// An empty set.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How this set computes quadratures of flow masses.
+    pub fn observation(&self) -> Observation {
+        self.observation
+    }
+
+    /// Set how this set computes quadratures of flow masses.
+    pub fn set_observation(&mut self, o: Observation) {
+        self.observation = o;
+        self.rewritten = false;
+    }
+
+    /// [`OutputSet::set_observation`], by value.
+    pub fn with_observation(mut self, o: Observation) -> Self {
+        self.set_observation(o);
+        self
+    }
+
+    /// Which outputs went exact and which quadratures kept summer4's rule (empty with
+    /// `Observation::Trapezoid`).
+    pub fn exact_report(&self) -> ExactReport {
+        if matches!(self.observation, Observation::Exact) {
+            crate::exact::rewrite_set(self).1
+        } else {
+            ExactReport::default()
+        }
+    }
+
+    /// The set the plan, bindings, closure and post tape work on: `self` with `Trapezoid` (or
+    /// once rewritten), else the rewritten set (spec cumulative-outputs.md section 3.4).
+    #[doc(hidden)]
+    pub fn effective(&self) -> Cow<'_, OutputSet> {
+        if matches!(self.observation, Observation::Exact) && !self.rewritten {
+            Cow::Owned(crate::exact::rewrite_set(self).0)
+        } else {
+            Cow::Borrowed(self)
+        }
     }
 
     /// Assign `value` to `name` (`outputs[name] = value`), kept (visible) unless `keep` is false.
@@ -158,6 +201,7 @@ impl OutputSet {
                  or flows."
             )));
         }
+        self.rewritten = false;
         let key: Arc<str> = name.into();
         if !self.exprs.contains_key(&key) {
             self.order.push(key.clone());
@@ -222,6 +266,7 @@ impl OutputSet {
         let mut out = OutputSet {
             flow_values: self.flow_values,
             naming: self.naming.clone(),
+            observation: self.observation,
             ..Default::default()
         };
         for n in names {
@@ -412,18 +457,30 @@ impl OutputSet {
     /// Distinct saved quantities with their save keys (`bindings`): per name in assignment order,
     /// each leaf in pre-order, deduplicated by equality; the key is the name, then `name__2`,
     /// `name__3`, ... while taken.
+    ///
+    /// With `Observation::Exact` the bindings are those of the rewritten set: a
+    /// `FlowCumulative` leaf takes the key `"{name}__cumulative"` (then `__cumulative__2`, ...),
+    /// so a hidden key never shadows an output name.
     pub fn bindings(&self) -> Vec<(Quantity, Arc<str>)> {
+        let eff = self.effective();
+        let set: &OutputSet = &eff;
         let mut bound: Vec<(Quantity, Arc<str>)> = Vec::new();
         let mut used: HashSet<Arc<str>> = HashSet::new();
-        for name in &self.order {
-            for q in self.exprs[name].leaves() {
+        for name in &set.order {
+            for q in set.exprs[name].leaves() {
                 if bound.iter().any(|(e, _)| *e == q) {
                     continue;
                 }
-                let mut key: Arc<str> = name.clone();
+                let cumulative = matches!(q, Quantity::FlowCumulative { .. });
+                let base: Arc<str> = if cumulative {
+                    format!("{name}__cumulative").into()
+                } else {
+                    name.clone()
+                };
+                let mut key: Arc<str> = base.clone();
                 let mut n = 2;
-                while used.contains(&key) {
-                    key = format!("{name}__{n}").into();
+                while used.contains(&key) || (cumulative && set.exprs.contains_key(&key)) {
+                    key = format!("{base}__{n}").into();
                     n += 1;
                 }
                 used.insert(key.clone());
@@ -508,11 +565,12 @@ impl OutputSet {
 
     /// `wanted` and every output they read, transitively.
     pub fn closure(&self, wanted: &[Arc<str>]) -> Result<HashSet<Arc<str>>> {
+        let eff = self.effective();
         let mut needed: HashSet<Arc<str>> = HashSet::new();
         let mut stack: Vec<Arc<str>> = wanted.to_vec();
         while let Some(n) = stack.pop() {
             if needed.insert(n.clone()) {
-                stack.extend(self.get(&n)?.refs());
+                stack.extend(eff.get(&n)?.refs());
             }
         }
         Ok(needed)
@@ -534,11 +592,12 @@ impl OutputSet {
                 walk(c, out);
             }
         }
-        let needed = self.closure(wanted)?;
+        let eff = self.effective();
+        let needed = eff.closure(wanted)?;
         let mut roots = Vec::new();
-        for name in self.topo()? {
+        for name in eff.topo()? {
             if needed.contains(&name) {
-                walk(self.get(&name)?.node(), &mut roots);
+                walk(eff.get(&name)?.node(), &mut roots);
             }
         }
         Ok(dedup_closed(&roots))

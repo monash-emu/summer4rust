@@ -9,19 +9,21 @@
 
 use std::sync::Arc;
 
+use summer4_expr::F64Bits;
 use summer4_expr::UnaryOp;
-use summer4_expr::post::{IntegrateRule, OutputSelector, PostOpKind, RollingHow};
+use summer4_expr::post::{IncRow, IntegrateRule, OutputSelector, PostOpKind, RollingHow};
 use summer4_taxonomy::{EdgeSelector, PropRef, Selector, Side, TaxonomyError, product_map};
 
 use crate::axes::{AxisName, Labels, Strata, TimeAxis};
 use crate::error::{OutputError, Result};
 use crate::index::{self, WindowBounds};
-use crate::kernels::{self, Bcast};
+use crate::kernels::{self, Bcast, ROW_NAN, ROW_ZERO};
 use crate::output::OutMeta;
 use crate::repr::{dims_repr, float_list_repr, float_repr, shape_repr};
 
 /// The kernel of an [`Op1`] and its host-side tables.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Kernel {
     /// `gather_cols(idx)`.
     Gather(Arc<[u32]>),
@@ -82,6 +84,14 @@ pub enum Kernel {
     SimpsonTotal(f64),
     /// A pointwise unary function.
     Unary(UnaryOp),
+    /// `out[j] = x[hi[j]] - x[lo[j]]` per column; `hi[j] == ROW_ZERO`: 0.0; `lo[j] == ROW_NAN`:
+    /// NaN.
+    RowDiff {
+        /// Row read for each output row.
+        hi: Arc<[u32]>,
+        /// Row subtracted for each output row.
+        lo: Arc<[u32]>,
+    },
 }
 
 /// One unary post instruction: a kernel and the `t × d` shape of its input.
@@ -121,6 +131,7 @@ impl Op1 {
             Kernel::TrapzPanels(_) => (t - 1) * d,
             Kernel::SimpsonPanels(_) => (t - 1) / 2 * d,
             Kernel::TrapzTotal(_) | Kernel::SimpsonTotal(_) => d,
+            Kernel::RowDiff { hi, .. } => hi.len() * d,
         }
     }
 
@@ -145,6 +156,7 @@ impl Op1 {
             Kernel::TrapzTotal(dt) => kernels::trapz_total_fwd(x, t, d, dt, out),
             Kernel::SimpsonTotal(dt0) => kernels::simpson_total_fwd(x, t, d, *dt0, out),
             Kernel::Unary(op) => kernels::unary_fwd(*op, x, out),
+            Kernel::RowDiff { hi, lo } => kernels::row_diff_fwd(x, d, hi, lo, out),
         }
     }
 
@@ -171,6 +183,7 @@ impl Op1 {
             Kernel::TrapzTotal(dt) => kernels::trapz_total_vjp(v, t, d, dt, x_bar),
             Kernel::SimpsonTotal(dt0) => kernels::simpson_total_vjp(v, t, d, *dt0, x_bar),
             Kernel::Unary(op) => kernels::unary_vjp(*op, x, v, x_bar),
+            Kernel::RowDiff { hi, lo } => kernels::row_diff_vjp(v, d, hi, lo, x_bar),
         }
     }
 }
@@ -549,6 +562,144 @@ pub fn plan_unary(m: &OutMeta, op: UnaryOp) -> (OutMeta, Op1) {
     same_shape(m, Kernel::Unary(op), m.clone())
 }
 
+fn row_diff(m: &OutMeta, hi: Vec<u32>, lo: Vec<u32>, meta: OutMeta) -> (OutMeta, Op1) {
+    same_shape(
+        m,
+        Kernel::RowDiff {
+            hi: hi.into(),
+            lo: lo.into(),
+        },
+        meta,
+    )
+}
+
+/// Exact `integrate_intervals(rule)` of a cumulative input `m`, telescoped over `window` panels
+/// (spec cumulative-outputs.md section 3.4): row `r` reads `C` at panel ends; NaN where fewer
+/// than `min_periods` panels exist.
+pub fn plan_interval_increments(
+    m: &OutMeta,
+    rule: IntegrateRule,
+    window: usize,
+    min_periods: usize,
+) -> Result<(OutMeta, Op1)> {
+    require_time(m)?;
+    if min_periods < 1 || min_periods > window {
+        return Err(OutputError::value(
+            "rolling() min_periods must be between 1 and window.",
+        ));
+    }
+    let t = m.rows();
+    let times = &m.times.values;
+    let (rows, lag) = match rule {
+        IntegrateRule::Trapezoid => {
+            if t < 2 {
+                return Err(OutputError::value(
+                    "integrate_intervals() needs at least 2 time points.",
+                ));
+            }
+            (t - 1, 1)
+        }
+        IntegrateRule::Simpson => {
+            index::simpson_dt(times, "integrate_intervals")?;
+            ((t - 1) / 2, 2)
+        }
+    };
+    let mut hi = Vec::with_capacity(rows);
+    let mut lo = Vec::with_capacity(rows);
+    for r in 0..rows {
+        hi.push(((r + 1) * lag) as u32);
+        let n = (r + 1).min(window);
+        lo.push(if n < min_periods {
+            ROW_NAN
+        } else {
+            ((r + 1 - n) * lag) as u32
+        });
+    }
+    let new_t: Vec<f64> = hi.iter().map(|&h| times[h as usize]).collect();
+    let meta = OutMeta {
+        times: TimeAxis::new(new_t),
+        ..m.clone()
+    };
+    Ok(row_diff(m, hi, lo, meta))
+}
+
+/// Exact `integrate(rule)` of a cumulative input: `C(last) - C(first)`, time-free.
+pub fn plan_total_increment(m: &OutMeta, rule: IntegrateRule) -> Result<(OutMeta, Op1)> {
+    require_time(m)?;
+    let t = m.rows();
+    let times = &m.times.values;
+    match rule {
+        IntegrateRule::Trapezoid => {
+            if t < 2 {
+                return Err(OutputError::value(
+                    "integrate() needs at least 2 time points.",
+                ));
+            }
+        }
+        IntegrateRule::Simpson => {
+            index::simpson_dt(times, "integrate")?;
+        }
+    }
+    let meta = OutMeta {
+        times: TimeAxis::new(vec![times[t - 1]]),
+        timed: false,
+        strata: m.strata.clone(),
+    };
+    Ok(row_diff(m, vec![(t - 1) as u32], vec![0], meta))
+}
+
+/// Exact `cumulative_integral(start, end)` of a cumulative input: `C(t_k) - C(t_i0)` on
+/// `[i0, i1]`, zero elsewhere.
+pub fn plan_cumulative_increment(
+    m: &OutMeta,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> Result<(OutMeta, Op1)> {
+    require_time(m)?;
+    let (i0, i1) = index::save_window(&m.times.values, start, end, "cumulative_integral")?;
+    let t = m.rows();
+    let hi: Vec<u32> = (0..t)
+        .map(|k| {
+            if (i0..=i1).contains(&k) {
+                k as u32
+            } else {
+                ROW_ZERO
+            }
+        })
+        .collect();
+    let lo = vec![i0 as u32; t];
+    Ok(row_diff(m, hi, lo, m.clone()))
+}
+
+/// The observation path's exact increments: one row per [`IncRow`].
+pub fn plan_increments_at(m: &OutMeta, rows: &[IncRow]) -> Result<(OutMeta, Op1)> {
+    require_time(m)?;
+    let times = &m.times.values;
+    let find = |x: F64Bits| -> Result<u32> {
+        times
+            .iter()
+            .position(|t| t.to_bits() == x.0.to_bits())
+            .map(|i| i as u32)
+            .ok_or_else(|| {
+                OutputError::value(format!(
+                    "increments_at: time {} is not a save time of its input.",
+                    float_repr(x.0)
+                ))
+            })
+    };
+    let mut hi = Vec::with_capacity(rows.len());
+    let mut lo = Vec::with_capacity(rows.len());
+    for r in rows {
+        hi.push(r.hi.map_or(Ok(ROW_ZERO), find)?);
+        lo.push(r.lo.map_or(Ok(ROW_NAN), find)?);
+    }
+    let meta = OutMeta {
+        times: TimeAxis::new(rows.iter().map(|r| r.t.0).collect::<Vec<_>>()),
+        ..m.clone()
+    };
+    Ok(row_diff(m, hi, lo, meta))
+}
+
 /// Plan one [`PostOpKind`] on an input of axes `m`.
 pub fn plan_op(m: &OutMeta, op: &PostOpKind) -> Result<(OutMeta, Op1)> {
     match op {
@@ -578,11 +729,18 @@ pub fn plan_op(m: &OutMeta, op: &PostOpKind) -> Result<(OutMeta, Op1)> {
             plan_at_times(m, &ts)
         }
         PostOpKind::At(t) => plan_at(m, t.0),
-        PostOpKind::IntervalIncrements { .. }
-        | PostOpKind::TotalIncrement(_)
-        | PostOpKind::CumulativeIncrement { .. }
-        | PostOpKind::IncrementsAt(_) => unimplemented!("card X2"),
-        _ => unimplemented!("unknown post op"),
+        PostOpKind::IntervalIncrements {
+            rule,
+            window,
+            min_periods,
+        } => plan_interval_increments(m, *rule, *window, *min_periods),
+        PostOpKind::TotalIncrement(r) => plan_total_increment(m, *r),
+        PostOpKind::CumulativeIncrement { start, end } => {
+            plan_cumulative_increment(m, start.map(|b| b.0), end.map(|b| b.0))
+        }
+        PostOpKind::IncrementsAt(rows) => plan_increments_at(m, rows),
+        // `PostOpKind` is `#[non_exhaustive]`; a new kind is planned here when it lands.
+        _ => unreachable!("every PostOpKind is planned above"),
     }
 }
 

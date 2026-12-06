@@ -4,7 +4,7 @@
 
 use summer4_expr::post::{IntegrateRule, RollingHow};
 use summer4_expr::{flow_mass, output_ref, param};
-use summer4_outputs::OutputSet;
+use summer4_outputs::{Observation, OutputSet};
 use summer4_parity::p9::{GROUP_NAMES, age_traits, groups};
 use summer4_parity::prop;
 use summer4_taxonomy::EdgeSelector;
@@ -34,7 +34,12 @@ pub fn output_set(n_age: usize) -> OutputSet {
         o.set(&format!("cases_{name}"), cases, true).unwrap();
     }
     debug_assert_eq!(GROUP_NAMES.len(), 3);
-    o
+    o.with_observation(Observation::Trapezoid)
+}
+
+/// [`output_set`] with `Observation::Exact` (spec cumulative-outputs.md section 6.3).
+pub fn output_set_exact(n_age: usize) -> OutputSet {
+    output_set(n_age).with_observation(Observation::Exact)
 }
 
 // ---- the P9 likelihood problem (card R9b) --------------------------------------------------
