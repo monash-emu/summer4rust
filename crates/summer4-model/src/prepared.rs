@@ -115,6 +115,11 @@ impl<'m> Prepared<'m> {
 
     /// Copy `y` (model states, then accumulators) into the step workspace's input regions.
     fn write_y(&self, ws: &mut StepWs, y: &[f64]) {
+        assert_eq!(
+            y.len(),
+            self.dim(),
+            "y must have solver length dim() (model states, then accumulators; see solve_y0)"
+        );
         let l = self.model.step_layout();
         let n = l.y.n();
         ws.vals[l.y.range()].copy_from_slice(&y[..n]);
@@ -131,8 +136,11 @@ impl<'m> Prepared<'m> {
     /// Write `t` and `y`, run the save tape and copy every request's slot into `s`
     /// (length `layout.width`). Does not allocate.
     ///
+    /// `y` has solver length `dim()` (model states, then accumulators; see `solve_y0`).
+    ///
     /// # Panics
-    /// If the model has no save tape (build one with `CompiledModel::plan_saves`).
+    /// If the model has no save tape (build one with `CompiledModel::plan_saves`), or `y` is
+    /// not of length `dim()`.
     pub fn save(&self, ws: &mut StepWs, t: f64, y: &[f64], s: &mut [f64]) {
         let st = self.model.save.as_ref().expect("model has no save tape");
         let l = self.model.step_layout();
@@ -149,8 +157,11 @@ impl<'m> Prepared<'m> {
     /// request slot with its part of `s_bar` (`+=`, since two requests can share a slot),
     /// reverse the whole save tape, then **accumulate** `y_bar += d/dy` and `h_bar += d/dH`.
     ///
+    /// `y` and `y_bar` have solver length `dim()` (model states, then accumulators; see
+    /// `solve_y0`).
+    ///
     /// # Panics
-    /// If the model has no save tape.
+    /// If the model has no save tape, or `y` is not of length `dim()`.
     pub fn save_vjp(
         &self,
         ws: &mut StepWs,
@@ -193,6 +204,9 @@ impl<'m> Prepared<'m> {
 
     /// Write `t` and `y` into `ws` and run the step tape forward. Read `dy`, the flow masses
     /// (`CompiledModel::flow_mass_slot`) and the captures from `ws.vals` afterwards.
+    ///
+    /// `y` has solver length `dim()` (model states, then accumulators; see `solve_y0`); panics
+    /// otherwise.
     pub fn eval_step(&self, ws: &mut StepWs, t: f64, y: &[f64]) {
         let l = self.model.step_layout();
         ws.vals[l.t.at(0)] = t;
@@ -210,8 +224,16 @@ impl<'m> Prepared<'m> {
         let n = l.y.n();
         ws.adj[l.dy.range()].copy_from_slice(&v[..n]);
         if let Some(a) = &l.acc {
+            // Two blocks can share one `dacc` slot (CSE interns identical segment sums), so
+            // zero every slot first, then accumulate each block's seed.
+            for (s, _) in &a.blocks {
+                ws.adj[s.range()].fill(0.0);
+            }
             for (s, off) in &a.blocks {
-                ws.adj[s.range()].copy_from_slice(&v[n + off..n + off + s.n()]);
+                let seed = &v[n + off..n + off + s.n()];
+                for (d, x) in ws.adj[s.range()].iter_mut().zip(seed) {
+                    *d += x;
+                }
             }
         }
         step.reverse(&ws.vals, &mut ws.adj);

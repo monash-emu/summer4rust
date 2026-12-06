@@ -120,6 +120,15 @@ pub(crate) fn plan_accumulators(am: &ActualizedModel, plan: &SavePlan) -> Result
             }
             per_flow.push((pos, ids));
         }
+        if n_out == 0 {
+            return Err(ModelError::EmptyCumulative {
+                flows: flows
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
         let axis = axis.expect("a FlowCumulative names at least one flow");
         // Merge into an open single-flow block with disjoint kept edges, else open a block.
         let mut target = None;

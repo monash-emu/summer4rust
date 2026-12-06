@@ -559,3 +559,86 @@ fn total_over_flow(flow: &str) -> Quantity {
         total: true,
     }
 }
+
+fn cum_total_where(flow: &str, where_: Option<EdgeSelector>) -> Quantity {
+    Quantity::FlowCumulative {
+        flows: [Arc::<str>::from(flow)].into_iter().collect(),
+        where_,
+        group_by: None,
+        total: true,
+    }
+}
+
+#[test]
+fn shared_dacc_slot_accumulates_cotangents() {
+    let state = prop("state", &["Y"]);
+    let all = || Some(EdgeSelector::Source(sel(&state, "Y")));
+    let single = |name: &str, q: Quantity| {
+        let plan = SavePlan::everything().with(name, q).grid(&[8.0]);
+        decay_model(constant(0.0).up::<Step>())
+            .plan_saves(&plan, &PlanOptions::default())
+            .unwrap()
+    };
+    let run = |sm: &SavedModel, seeds: &[(&str, f64)]| {
+        let p = sm
+            .params()
+            .flatten(&values(&[("k", 0.5)]), ExtraParams::Ignore)
+            .unwrap();
+        let prep = sm.prepare(&p, Some(&[1.0])).unwrap();
+        let (raw, tape) = sm
+            .run_with_tape(prep, &spec(8.0, 0.1, tol(1e-10, 1e-12), Jumps::Auto))
+            .unwrap();
+        let mut s_bar = IndexMap::new();
+        for (n, w) in seeds {
+            s_bar.insert(Arc::<str>::from(*n), vec![*w]);
+        }
+        let g = sm.vjp(&tape, &s_bar, &[]).unwrap().p_bar;
+        (raw, g)
+    };
+    let both = decay_model(constant(0.0).up::<Step>())
+        .plan_saves(
+            &SavePlan::everything()
+                .with("a", cum_total_where("out", None))
+                .with("b", cum_total_where("out", all()))
+                .grid(&[8.0]),
+            &PlanOptions::default(),
+        )
+        .unwrap();
+    // Overlapping kept edges: two blocks, not one.
+    assert_eq!(both.model().n_acc(), 2);
+    let (raw, g_both) = run(&both, &[("a", 1.0), ("b", 1.0)]);
+    let truth = 1.0 - (-0.5f64 * 8.0).exp();
+    for n in ["a", "b"] {
+        let v = raw.saves[n].values[0];
+        assert!((v - truth).abs() <= 1e-8 * truth, "{n}: {v} vs {truth}");
+    }
+    let (_, ga) = run(&single("a", cum_total_where("out", None)), &[("a", 1.0)]);
+    let (_, gb) = run(&single("b", cum_total_where("out", all())), &[("b", 1.0)]);
+    for i in 0..g_both.len() {
+        let want = ga[i] + gb[i];
+        assert!(
+            (g_both[i] - want).abs() <= 1e-12 * want.abs().max(1e-300),
+            "{i}: {} vs {want}",
+            g_both[i]
+        );
+    }
+}
+
+#[test]
+fn empty_cumulative_selection_is_an_error() {
+    let state = prop("state", &["Y"]);
+    let q = Quantity::FlowCumulative {
+        flows: [Arc::<str>::from("in")].into_iter().collect(),
+        where_: Some(EdgeSelector::Source(sel(&state, "Y"))),
+        group_by: None,
+        total: false,
+    };
+    match decay_model(constant(0.0).up::<Step>()).plan_saves(
+        &SavePlan::everything().with("x", q),
+        &PlanOptions::default(),
+    ) {
+        Err(ModelError::EmptyCumulative { .. }) => {}
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("expected an error"),
+    }
+}
