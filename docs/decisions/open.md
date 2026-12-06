@@ -246,4 +246,4 @@ D number when it lands on `main`.
   exact-integral truth; inference reported). *Needs sign-off:* the breaks B1 to B6 of the spec's section
   2.3 (`Quantity`, `PostOpKind`, `InputKind` and `plan::Kernel` gain variants and become
   `#[non_exhaustive]`; `StepLayout` gains a field; default outputs change) and questions Q1 to Q6 of its
-  section 9. *Recommendation:* accept all as written in the spec.
+  section 9. *Recommendation:* accept all as written in the spec. **Resolved (maintainers, 2026-12-07):** B1 to B6 accepted, with the four enums made `#[non_exhaustive]`; Q1 to Q6 adopted as written (Q3: the error norm covers model states only).
