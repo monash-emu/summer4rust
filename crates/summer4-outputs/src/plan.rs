@@ -578,6 +578,11 @@ pub fn plan_op(m: &OutMeta, op: &PostOpKind) -> Result<(OutMeta, Op1)> {
             plan_at_times(m, &ts)
         }
         PostOpKind::At(t) => plan_at(m, t.0),
+        PostOpKind::IntervalIncrements { .. }
+        | PostOpKind::TotalIncrement(_)
+        | PostOpKind::CumulativeIncrement { .. }
+        | PostOpKind::IncrementsAt(_) => unimplemented!("card X2"),
+        _ => unimplemented!("unknown post op"),
     }
 }
 

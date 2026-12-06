@@ -74,8 +74,9 @@ fn inputs_for(tape: &Tape, p: &[f64], t: f64, y: &[f64], h: &[f64]) -> Vec<(Slot
             let v: Vec<f64> = match kind {
                 InputKind::Params => p.to_vec(),
                 InputKind::Time => vec![t],
-                InputKind::State => y.to_vec(),
+                InputKind::State | InputKind::Accumulator => y.to_vec(),
                 InputKind::Hoisted => h.to_vec(),
+                _ => unimplemented!("unknown input kind"),
             };
             assert_eq!(v.len(), slot.n(), "input {kind:?}: length");
             (*slot, v)

@@ -28,6 +28,7 @@ impl Lowerer<'_> {
                 where_,
                 group_by,
             } => self.save_flow_mass(flows, where_.as_ref(), group_by.as_ref())?,
+            Quantity::FlowCumulative { .. } => unimplemented!("card X1"),
             Quantity::GroupedOutput(name) => {
                 let Some((kind, slot)) = self.captures.get(name) else {
                     let mut known: Vec<&str> = self.captures.keys().map(|k| &**k).collect();
@@ -77,6 +78,7 @@ impl Lowerer<'_> {
                 };
                 (slot, axis)
             }
+            _ => unimplemented!("unknown save quantity"),
         };
         Ok(SaveSlot {
             slot,

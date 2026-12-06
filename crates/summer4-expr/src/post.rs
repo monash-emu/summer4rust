@@ -11,6 +11,7 @@ use crate::node::{F64Bits, NodeRef};
 
 /// What a `Saved` node reads from the solution.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Quantity {
     /// Compartment values, optionally filtered and summed by a property.
     Compartments {
@@ -27,6 +28,19 @@ pub enum Quantity {
         where_: Option<EdgeSelector>,
         /// Sum by a property on one side of the edges.
         group_by: Option<(Property, Side)>,
+    },
+    /// The integral from `t0` of a flow mass (spec cumulative-outputs.md): `FlowMass` with the same
+    /// `flows`, `where_` and `group_by`, then summed over the kept columns when `total`. Solved as
+    /// hidden accumulator states; never visible to Python results.
+    FlowCumulative {
+        /// Flow names.
+        flows: SmallVec<[Arc<str>; 1]>,
+        /// Edge filter.
+        where_: Option<EdgeSelector>,
+        /// Sum by a property on one side of the edges.
+        group_by: Option<(Property, Side)>,
+        /// Sum every kept column into one value (`group_by` must be `None`).
+        total: bool,
     },
     /// A grouped value captured during the solve (`Capture`).
     GroupedOutput(Arc<str>),
@@ -68,8 +82,21 @@ pub enum OutputSelector {
     Mask(Arc<[bool]>),
 }
 
+/// One row of `IncrementsAt`: the row's time, the save time to read (`None`: the row is 0.0) and
+/// the save time to subtract (`None`: the row is NaN).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct IncRow {
+    /// The row's time.
+    pub t: F64Bits,
+    /// The save time to read (`None`: the row is 0.0).
+    pub hi: Option<F64Bits>,
+    /// The save time to subtract (`None`: the row is NaN).
+    pub lo: Option<F64Bits>,
+}
+
 /// Post-stage operations (`results/output.py` semantics; spec §6.1).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum PostOpKind {
     /// Keep some columns of the strata axis.
     Select(OutputSelector),
@@ -117,6 +144,27 @@ pub enum PostOpKind {
     AtTimes(Arc<[F64Bits]>),
     /// The value at the nearest save time (time-free result).
     At(F64Bits),
+    /// Exact `integrate_intervals(rule)` over a cumulative input, telescoped over `window` panels:
+    /// row m reads C at panel ends; NaN where fewer than `min_periods` panels exist.
+    IntervalIncrements {
+        /// Quadrature rule.
+        rule: IntegrateRule,
+        /// Panels per row.
+        window: usize,
+        /// Panels needed before a row is not NaN.
+        min_periods: usize,
+    },
+    /// Exact `integrate(rule)`: C(last) - C(first), time-free.
+    TotalIncrement(IntegrateRule),
+    /// Exact `cumulative_integral(start, end)`: C(t_k) - C(t_i0) on [i0, i1], zero elsewhere.
+    CumulativeIncrement {
+        /// First model time.
+        start: Option<F64Bits>,
+        /// Last model time.
+        end: Option<F64Bits>,
+    },
+    /// The observation path's form (section 3.5): one row per `IncRow`.
+    IncrementsAt(Arc<[IncRow]>),
 }
 
 impl PostOpKind {
@@ -134,6 +182,10 @@ impl PostOpKind {
             PostOpKind::Integrate(_) => "integrate",
             PostOpKind::AtTimes(_) => "at_times",
             PostOpKind::At(_) => "at",
+            PostOpKind::IntervalIncrements { .. } => "integrate_intervals",
+            PostOpKind::TotalIncrement(_) => "integrate",
+            PostOpKind::CumulativeIncrement { .. } => "cumulative_integral",
+            PostOpKind::IncrementsAt(_) => "increments_at",
         }
     }
 }

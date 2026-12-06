@@ -84,7 +84,9 @@ impl SavePlan {
         let mut out = BTreeSet::new();
         for r in self.requests.values() {
             match &r.what {
-                Quantity::FlowMass { flows, .. } => out.extend(flows.iter().cloned()),
+                Quantity::FlowMass { flows, .. } | Quantity::FlowCumulative { flows, .. } => {
+                    out.extend(flows.iter().cloned())
+                }
                 Quantity::SavedExpr { expr, .. } => out.extend(expr.flow_refs()),
                 _ => {}
             }
