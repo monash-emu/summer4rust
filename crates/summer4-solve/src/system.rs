@@ -9,6 +9,12 @@ pub trait OdeSystem {
     type Workspace;
     /// Number of state variables.
     fn dim(&self) -> usize;
+    /// Leading components that enter the error norm (spec cumulative-outputs.md section 3.3).
+    /// Must not exceed [`OdeSystem::dim`] (a larger value makes the solve return an invalid-input
+    /// `Solution`); the default is every component.
+    fn error_dim(&self) -> usize {
+        self.dim()
+    }
     /// Create a workspace. Called once per solve (or by the caller); never inside the step loop.
     fn workspace(&self) -> Self::Workspace;
     /// Write `f(t, y)` into `dy` (`dy.len() == y.len() == self.dim()`); `dy` is overwritten.
