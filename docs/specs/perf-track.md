@@ -1,13 +1,15 @@
 # Plan: the performance track (tape vectorisation, hoisting, XLA-style rewrites)
 
-Status: plan, 2026-12-04; Phase C measured 2026-12-05; Phase D specified 2026-12-05. Phase A has a full implementation
+Status: plan, 2026-12-04; Phase C measured 2026-12-05; Phase D measured 2026-12-05 (D2 keep on;
+divergence hypothesis refuted; D3 gated off). Phase A has a full implementation
 spec in [perf-phase-a.md](perf-phase-a.md) and is measured in
 [perf-phase-a.md (results)](../results/perf-phase-a.md); Phase B has a full implementation spec in
 [perf-phase-b.md](perf-phase-b.md) and is measured in
 [perf-phase-b.md (results)](../results/perf-phase-b.md); Phase C has a full implementation spec in
 [perf-phase-c.md](perf-phase-c.md) and is measured in
 [perf-phase-c.md (results)](../results/perf-phase-c.md); Phase D (gradients through adaptive
-solves) has a full implementation spec in [perf-phase-d.md](perf-phase-d.md). Numerics are judged by decision
+solves) has a full implementation spec in [perf-phase-d.md](perf-phase-d.md) and is measured in
+[perf-phase-d.md (results)](../results/perf-phase-d.md). Numerics are judged by decision
 [0005](../decisions/0005-equivalence-not-exact-parity.md); this track adds a stricter internal bar
 (section 4).
 

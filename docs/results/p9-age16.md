@@ -202,6 +202,18 @@ the remaining suspects are the non-smooth log-density at the kinks (a calibrated
 observation time) and the chain-to-chain variation of the adapted step size. A longer
 multi-seed study is needed to separate them.
 
+### Frozen step grid (Phase D)
+
+Card D1 / write-up D5 ([perf-phase-d.md](perf-phase-d.md)): a roughness scan (E3) finds adaptive
+step flips along posterior directions, but the largest log-density second-difference is about
+0.002 — far below numpyro's divergence threshold of 1000. Split-run NUTS control reproduces the
+SJ6 counts (seed 0: 48; seed 1: 27). Freezing a step grid after warmup does **not** reduce
+divergences: at `P9_GRID_SCALE=0.5`, seeds 0+1 give 29+38 = 67 of 6400 against the control's 75
+(**verdict: refuted**; `Dg ≥ 0.8 Dc`). At scale 1.0, seed 1 blew up (258 divergences, one chain
+235). Almost every sampling solve on the grid is over the recording tolerances
+(`calls_over_tol/calls ≈ 1`). D-perf-12 (recommend the frozen-grid protocol for P9-linear) is
+therefore not adopted; the API stays opt-in.
+
 ## Not asserted / informational
 
 - Largest distance between the two libraries' thinned draws: about 20 (the nb_phi scale), as expected
