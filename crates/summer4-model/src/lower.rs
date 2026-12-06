@@ -46,6 +46,8 @@ use crate::tape::{
     Slot, TableId, Tape, TapeBuilder,
 };
 
+#[path = "lower_acc.rs"]
+mod lower_acc;
 #[path = "lower_epi.rs"]
 mod lower_epi;
 #[path = "lower_save.rs"]
@@ -516,6 +518,17 @@ pub struct StepLayout {
     pub captures: IndexMap<Arc<str>, (Kind, Slot)>,
     /// Mixing matrices with `check_reciprocal` (checked host-side, break N10).
     pub mixing_checks: Vec<MixingCheck>,
+    /// The hidden accumulator states (spec cumulative-outputs.md), when the plan has any.
+    pub acc: Option<AccLayout>,
+}
+
+/// The accumulator input region of a step tape and the outputs that drive it.
+#[derive(Clone, Debug)]
+pub struct AccLayout {
+    /// The accumulator input region (length `n_acc`).
+    pub y: Slot,
+    /// Per block: its `dacc` output slot and its offset in the accumulator vector.
+    pub blocks: Vec<(Slot, usize)>,
 }
 
 /// The result of lowering.
@@ -553,9 +566,13 @@ pub(crate) fn lower_model(
         opts.matvec_transpose = false;
         opts.fuse_mul_chains = false;
     }
-    let first = Lowerer::new(am, params, init, extras, None, opts).walk()?;
+    let acc_plan = extras
+        .map(|ex| lower_acc::plan_accumulators(am, ex.saves))
+        .transpose()?;
+    let acc_plan = acc_plan.as_ref();
+    let first = Lowerer::new(am, params, init, extras, acc_plan, None, opts).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
-    let second = Lowerer::new(am, params, init, extras, Some(n_h), opts).walk()?;
+    let second = Lowerer::new(am, params, init, extras, acc_plan, Some(n_h), opts).walk()?;
     debug_assert_eq!(first.h_slots, second.h_slots);
     Ok(second.into_lowered())
 }
@@ -570,6 +587,11 @@ struct Lowerer<'a> {
     p_slot: Slot,
     t_slot: Slot,
     y_slot: Slot,
+    acc_plan: Option<&'a lower_acc::AccPlan>,
+    /// The accumulator input region (`None` without accumulators).
+    acc: Option<Slot>,
+    /// Per block: the `dacc` output slot (filled by `walk`).
+    dacc: Vec<Slot>,
     h_region: Option<Slot>,
     h_slots: Vec<Slot>,
     h_map: HashMap<Slot, Slot>,
@@ -617,6 +639,16 @@ impl<'a> Walked<'a> {
             mass: l.mass,
             captures,
             mixing_checks: l.mixing_checks,
+            acc: l.acc.map(|y| AccLayout {
+                y,
+                blocks: l
+                    .dacc
+                    .iter()
+                    .copied()
+                    .zip(l.acc_plan.expect("accumulators have a plan").blocks.iter())
+                    .map(|(s, b)| (s, b.offset))
+                    .collect(),
+            }),
         };
         let run_layout = RunLayout {
             p: l.p_slot,
@@ -698,6 +730,9 @@ fn protected_step_slots(step: &StepLayout, saves: &IndexMap<Arc<str>, SaveSlot>)
         out.push(c.population);
     }
     out.extend(saves.values().map(|s| s.slot));
+    if let Some(a) = &step.acc {
+        out.extend(a.blocks.iter().map(|(s, _)| *s));
+    }
     out
 }
 
@@ -729,6 +764,7 @@ impl<'a> Lowerer<'a> {
         params: &'a ParamLayout,
         init: Option<&'a InitialPopulation>,
         extras: Option<&'a LowerExtras<'a>>,
+        acc_plan: Option<&'a lower_acc::AccPlan>,
         h_total: Option<usize>,
         opts: TapeOptions,
     ) -> Self {
@@ -739,6 +775,9 @@ impl<'a> Lowerer<'a> {
         let p_slot = run.tb.input(InputKind::Params, params.len());
         let t_slot = step.tb.input(InputKind::Time, 1);
         let y_slot = step.tb.input(InputKind::State, am.pmap.size());
+        let acc = acc_plan
+            .filter(|a| a.n_acc > 0)
+            .map(|a| step.tb.input(InputKind::Accumulator, a.n_acc));
         let h_region = h_total.map(|n| step.tb.input(InputKind::Hoisted, n));
         Lowerer {
             am,
@@ -748,6 +787,9 @@ impl<'a> Lowerer<'a> {
             p_slot,
             t_slot,
             y_slot,
+            acc_plan,
+            acc,
+            dacc: Vec::new(),
             h_region,
             h_slots: Vec::new(),
             h_map: HashMap::new(),
@@ -1401,6 +1443,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.dy = dy;
+        // Accumulator derivatives: per block, a `SegmentSum` of each flow's mass.
+        if let (Some(plan), Some(_)) = (self.acc_plan, self.acc) {
+            for b in &plan.blocks {
+                let mut sum: Option<Slot> = None;
+                for (pos, ids) in &b.flows {
+                    let codes = self.step.codes_pool(ids);
+                    let piece = self.step.segment_sum(self.mass[*pos], codes, b.n_out);
+                    sum = Some(match sum {
+                        None => piece,
+                        Some(a) => self.step.binary(BinaryOp::Add, a, piece),
+                    });
+                }
+                self.dacc.push(sum.expect("a block has a flow"));
+            }
+        }
         // Card M5a: closed roots (run tape, not hoisted), then the save requests, appended to
         // the step tape after the `dy` block.
         self.n_step = self.step.tb.n_instrs();

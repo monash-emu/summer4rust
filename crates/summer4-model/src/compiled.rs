@@ -96,6 +96,11 @@ impl CompiledModel {
         self.pmap.size()
     }
 
+    /// Number of hidden accumulator states (0 without cumulative save requests).
+    pub fn n_acc(&self) -> usize {
+        self.step_layout.acc.as_ref().map_or(0, |a| a.y.n())
+    }
+
     /// The flat parameter layout.
     pub fn params(&self) -> &ParamLayout {
         &self.params
@@ -224,8 +229,10 @@ impl CompiledModel {
         }
         let prep = self.prepare_with_y0(p, y)?;
         let mut ws = prep.workspace();
-        let mut dy = vec![0.0; self.n_states()];
-        prep.rhs(&mut ws, t, y, &mut dy);
+        // The solver length: `y` then zero accumulators (a planned model may have some).
+        let y_full = prep.solve_y0();
+        let mut dy = vec![0.0; prep.dim()];
+        prep.rhs(&mut ws, t, &y_full, &mut dy);
         for c in &self.step_layout.mixing_checks {
             let k = c.population.n();
             let (m, n) = (&ws.vals[c.matrix.range()], &ws.vals[c.population.range()]);

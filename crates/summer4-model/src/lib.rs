@@ -40,7 +40,7 @@ pub use join::{
     ChainRate, EdgeArrays, Pairing, TraitChain, TraitMatrix, check_strict_pairing, identity_join,
     join_with_pairing,
 };
-pub use lower::{MixingCheck, RunLayout, StepLayout};
+pub use lower::{AccLayout, MixingCheck, RunLayout, StepLayout};
 pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel, TapeOptions};
 pub use prepared::{Prepared, StepWs};
 pub use run::{End, Jumps, RawResult, RawSave, RunSpec, SaveGroup, SaveSchedule, SolverChoice};

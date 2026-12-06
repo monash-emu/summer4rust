@@ -185,6 +185,11 @@ pub enum ModelError {
     GroupedOutputUnknown { name: String, known: String },
     #[error("Flow {name} not in SaveContext.flows.")]
     FlowNotSaved { name: String },
+    #[error("FlowCumulative over several flows ({flows}) needs group_by or total.")]
+    CumulativeFlows { flows: String },
+    /// A `FlowCumulative` request selects no output at all (an empty `where_` selection).
+    #[error("FlowCumulative over {flows} selects no outputs (empty where_ selection).")]
+    EmptyCumulative { flows: String },
     #[error("FlowMass flows {a} and {b} do not share selected dims after where/group_by.")]
     FlowMassDims { a: String, b: String },
     #[error(
