@@ -38,13 +38,10 @@ fn p9_rewrite_shape() {
         assert_eq!(*name, full);
         let sel = EdgeSelector::Dest(age.isin(&bands).unwrap());
         let node = eff.get(name).unwrap().node().clone();
-        let Node::Binary { op, lhs, rhs } = &*node else {
-            panic!("{name}: not a binary node: {node:?}");
-        };
-        assert_eq!(*op, summer4_expr::BinaryOp::Mul);
-        assert!(matches!(&**rhs, Node::Param(_)), "{name}: rhs");
-        let Node::PostOp { op, arg } = &**lhs else {
-            panic!("{name}: lhs is not a post op");
+        // The time-free factor sits on the cumulative series, under the row difference, so the
+        // difference alone makes the warm-up NaN rows.
+        let Node::PostOp { op, arg: scaled } = &*node else {
+            panic!("{name}: not an increment op: {node:?}");
         };
         assert_eq!(
             *op,
@@ -54,6 +51,11 @@ fn p9_rewrite_shape() {
                 min_periods: 7
             }
         );
+        let Node::Binary { op, lhs: arg, rhs } = &**scaled else {
+            panic!("{name}: increments do not scale a binary node: {scaled:?}");
+        };
+        assert_eq!(*op, summer4_expr::BinaryOp::Mul);
+        assert!(matches!(&**rhs, Node::Param(_)), "{name}: rhs");
         let Node::Saved(Quantity::FlowCumulative {
             flows,
             where_,
@@ -281,8 +283,12 @@ fn rolling_rules() {
     let (node, _) = effective_of(e);
     assert!(!is_rolling(&node));
     assert_eq!(inc_params(&node), Some((7, 7)));
-    let Node::Binary { lhs, .. } = &*node else {
+    // The factors (`/ 2`, `* rho`) are applied to the cumulative series under the increments.
+    let Node::PostOp { arg, .. } = &*node else {
         panic!("{node:?}");
+    };
+    let Node::Binary { lhs, .. } = &**arg else {
+        panic!("{arg:?}");
     };
     assert!(matches!(&**lhs, Node::Binary { .. }));
     // through an output reference

@@ -348,7 +348,7 @@ fn walk_spine(
     node: &NodeRef,
     depth: usize,
     stages: &mut StageMemo,
-    leaf: &mut dyn FnMut(&PostOpKind, &Quantity, &[PostOpKind]) -> NodeRef,
+    leaf: &mut dyn FnMut(&PostOpKind, &Quantity, &[PostOpKind], &[Factor]) -> NodeRef,
 ) -> Option<NodeRef> {
     if depth > 64 {
         return None;
@@ -385,10 +385,44 @@ fn walk_spine(
                 op @ (PostOpKind::IntervalIncrements { .. } | PostOpKind::CumulativeIncrement { .. }),
             arg,
         } => {
-            let (q, chain) = l_chain(set, arg, 0)?;
-            Some(leaf(op, &q, &chain))
+            // The exact rewrite puts the time-free factors of a telescoped rolling sum on the
+            // cumulative series, under the increment op (so only the row difference makes NaN
+            // rows); peel them off the `L` chain.
+            let (factors, inner) = peel_factors(arg, 0, stages)?;
+            let (q, chain) = l_chain(set, &inner, 0)?;
+            Some(leaf(op, &q, &chain, &factors))
         }
         _ => None,
+    }
+}
+
+/// A time-free factor over a series: (op, factor, factor is the left operand).
+type Factor = (BinaryOp, NodeRef, bool);
+
+/// The time-free `*` and `/` factors above `node`, outermost first, and what they scale.
+fn peel_factors(
+    node: &NodeRef,
+    depth: usize,
+    stages: &mut StageMemo,
+) -> Option<(Vec<Factor>, NodeRef)> {
+    if depth > 64 {
+        return None;
+    }
+    match &**node {
+        Node::Binary { op, lhs, rhs } if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
+            let lf = stage_with(lhs, stages) != StageKind::Post;
+            let rf = stage_with(rhs, stages) != StageKind::Post;
+            let (factor, inner, factor_lhs) = match op {
+                BinaryOp::Mul if rf && !lf => (rhs, lhs, false),
+                BinaryOp::Mul if lf && !rf => (lhs, rhs, true),
+                BinaryOp::Div if rf && !lf => (rhs, lhs, false),
+                _ => return None,
+            };
+            let (mut fs, base) = peel_factors(inner, depth + 1, stages)?;
+            fs.insert(0, (*op, factor.clone(), factor_lhs));
+            Some((fs, base))
+        }
+        _ => Some((Vec::new(), node.clone())),
     }
 }
 
@@ -458,7 +492,7 @@ fn observation_path(
                 return Ok(None);
             };
             let mut found: Option<(PostOpKind, Quantity, Vec<PostOpKind>)> = None;
-            let ok = walk_spine(eff, expr.node(), 0, &mut stages, &mut |op, q, chain| {
+            let ok = walk_spine(eff, expr.node(), 0, &mut stages, &mut |op, q, chain, _| {
                 found = Some((op.clone(), q.clone(), chain.to_vec()));
                 Arc::new(Node::Saved(q.clone()))
             });
@@ -525,13 +559,21 @@ fn observation_path(
     for key in plans.keys() {
         let rows = inc_rows[key].clone();
         let expr = eff.exprs.get(key).expect("checked above");
-        let node = walk_spine(eff, expr.node(), 0, &mut stages, &mut |_, q, chain| {
+        let node = walk_spine(eff, expr.node(), 0, &mut stages, &mut |_, q, chain, factors| {
             let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
             for o in chain {
                 n = Arc::new(Node::PostOp {
                     op: o.clone(),
                     arg: n,
                 });
+            }
+            for (op, factor, factor_lhs) in factors.iter().rev() {
+                let (lhs, rhs) = if *factor_lhs {
+                    (factor.clone(), n)
+                } else {
+                    (n, factor.clone())
+                };
+                n = Arc::new(Node::Binary { op: *op, lhs, rhs });
             }
             Arc::new(Node::PostOp {
                 op: PostOpKind::IncrementsAt(rows.clone()),
