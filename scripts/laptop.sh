@@ -8,7 +8,9 @@
 # Environment: LAPTOP_HOST (default "laptop"), LAPTOP_DIR (relative to the remote home; default
 # "dev/EMU/summer4rust-builds/<name of this checkout's folder>", so every checkout or worktree gets
 # its own folder and parallel lanes never overwrite each other). Build output and the pixi env
-# stay on the laptop.
+# stay on the laptop. LAPTOP_ENV: space-separated variable names; each one that is set here is
+# exported on the laptop before the command runs (unset names are skipped), e.g.
+# LAPTOP_ENV="P9_SEED P9_SMOKE" P9_SEED=1 scripts/laptop.sh ... (the local fallback inherits them).
 #
 # Fallback (maintainers' decision, 2026-12-03): when the laptop doesn't answer SSH, the same pixi
 # task runs here, through this machine's devq queue, in this working tree. LAPTOP_NO_FALLBACK=1
@@ -43,8 +45,12 @@ if [[ -n "${LAPTOP_BENCH:-}" ]]; then
 else
   runner="devq build --"
 fi
+exports=""
+for name in ${LAPTOP_ENV:-}; do
+  if [[ -n "${!name+x}" ]]; then exports+="export $name=$(printf %q "${!name}"); "; fi
+done
 status=0
-ssh "$host" "export PATH=\$HOME/.pixi/bin:\$HOME/.devq/bin:\$PATH; cd $dir && $runner pixi run $quoted" || status=$?
+ssh "$host" "export PATH=\$HOME/.pixi/bin:\$HOME/.devq/bin:\$PATH; ${exports}cd $dir && $runner pixi run $quoted" || status=$?
 
 # Lockfiles are resolved on the laptop; bring them back so they get committed.
 for f in pixi.lock Cargo.lock; do

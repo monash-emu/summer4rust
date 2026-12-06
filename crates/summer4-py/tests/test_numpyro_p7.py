@@ -8,6 +8,7 @@ Same settings as ``tools/export_posterior.py``: 4 chains, vectorized, 500 warmup
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -37,7 +38,15 @@ def run_nuts(bm, *, chains=4, warmup=500, draws=1000, method="vectorized", seed=
         progress_bar=False,
     )
     t0 = time.perf_counter()
-    mcmc.run(jax.random.PRNGKey(seed), extra_fields=("diverging",))
+    if os.environ.get("SUMMER4_PROFILE"):  # card N0: warmup and sampling timed separately
+        key = jax.random.PRNGKey(seed)
+        mcmc.warmup(key, extra_fields=("diverging",))
+        t1 = time.perf_counter()
+        mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=("diverging",))
+        t2 = time.perf_counter()
+        s4.jax.profile_report(bm.problem, t2 - t0, t1 - t0, t2 - t1)
+    else:
+        mcmc.run(jax.random.PRNGKey(seed), extra_fields=("diverging",))
     wall = time.perf_counter() - t0
     return mcmc, wall
 
@@ -52,7 +61,10 @@ def test_numpyro_p7_matches_summer4(refs):
     bm = build(s4, arrays)
 
     mcmc, wall = run_nuts(
-        bm, chains=st["num_chains"], warmup=st["num_warmup"], draws=st["num_samples"]
+        bm,
+        chains=st["num_chains"],
+        warmup=int(os.environ.get("P7_WARMUP", st["num_warmup"])),
+        draws=int(os.environ.get("P7_SAMPLES", st["num_samples"])),
     )
     by_chain = mcmc.get_samples(group_by_chain=True)
     div = int(np.asarray(mcmc.get_extra_fields(group_by_chain=True)["diverging"]).sum())

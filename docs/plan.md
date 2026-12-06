@@ -117,6 +117,8 @@ ROCK4 and implicit solvers for stiff models (Kiribati), XLA FFI fast path, a nat
 posterior with nuts-rs, prebuilt wheels, a per-model codegen backend if the interpreter's
 overhead ever matters.
 
+Measured overhead of the numpyro/JAX route (card N0, indicative): the Rust gradient is about 92% of NUTS wall time on P9, so a native sampler buys under 10% on speed; see `docs/results/nuts-profile.md`.
+
 **Revisit step-grid reuse once the native Rust NUTS exists** (maintainers, 2026-12-05). Phase D's
 frozen grid (one grid per sampling run, recorded after warmup) is shaped by numpyro: it runs whole
 trajectories inside a jitted loop, so Rust sees only parameter rows and cannot tell where a trajectory

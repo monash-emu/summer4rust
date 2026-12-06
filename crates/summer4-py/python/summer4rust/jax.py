@@ -6,13 +6,30 @@
 
 from __future__ import annotations
 
+import os
+import time
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
-__all__ = ["problem", "rust_function"]
+__all__ = ["problem", "rust_function", "profile_reset", "profile_snapshot", "profile_report"]
+
+#: Opt-in profiling (card N0): ``SUMMER4_PROFILE=1`` read when ``rust_function`` builds the bridge.
+#: Off, the host functions are the plain ones and nothing is timed. On, every host callback adds to
+#: these counters: invocations, rows, seconds from entry to return (``callback_s``, includes the
+#: numpy conversion) and seconds inside the native batched call alone (``native_s``).
+_PROF = {"calls": 0, "rows": 0, "callback_s": 0.0, "native_s": 0.0, "last_theta": None}
+
+
+def profile_reset():
+    _PROF.update(calls=0, rows=0, callback_s=0.0, native_s=0.0, last_theta=None)
+
+
+def profile_snapshot():
+    return dict(_PROF)
 
 
 def problem(
@@ -43,6 +60,23 @@ def problem(
     )
 
 
+def profile_report(problem, wall_s, warmup_s=None, sampling_s=None, reps=30):
+    """One-line JSON of the profile counters plus a single-row gradient time (card N0)."""
+    import json
+
+    snap = profile_snapshot()
+    th = snap.pop("last_theta")
+    one = None
+    if th is not None:
+        problem.forward_grad_batch(th)
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            problem.forward_grad_batch(th)
+        one = (time.perf_counter() - t0) / reps
+    snap.update(wall_s=wall_s, warmup_s=warmup_s, sampling_s=sampling_s, single_row_s=one)
+    print("NUTS_PROFILE " + json.dumps(snap))
+
+
 def rust_function(problem):
     """``theta (n_free,) float64 -> (values (export_len,), ok ())`` with a Rust VJP.
 
@@ -70,6 +104,8 @@ def rust_function(problem):
         jax.ShapeDtypeStruct((), jnp.float64),
     )
 
+    prof = bool(os.environ.get("SUMMER4_PROFILE"))
+
     def _flat(theta):
         th = np.asarray(theta, dtype=np.float64)
         return th.shape[:-1], np.ascontiguousarray(th.reshape(-1, n_theta))
@@ -93,6 +129,43 @@ def rust_function(problem):
         batch, th = _flat(theta)
         g = problem.vjp_batch(th, np.ascontiguousarray(np.asarray(cot, np.float64).reshape(-1, n_out)))
         return g.reshape(*batch, n_theta)
+
+    if prof:
+        # Wrap each native batched method so its own time is counted, and each host function so the
+        # time from entry to return is counted.
+        class _Timed:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                fn = getattr(self._inner, name)
+                if not name.endswith("_batch"):
+                    return fn
+
+                def timed(*a):
+                    t0 = time.perf_counter()
+                    out = fn(*a)
+                    _PROF["native_s"] += time.perf_counter() - t0
+                    _PROF["rows"] += a[0].shape[0]
+                    _PROF["last_theta"] = a[0][:1].copy()
+                    return out
+
+                return timed
+
+        def _wrap(host):
+            def h(*args):
+                t0 = time.perf_counter()
+                out = host(*args)
+                _PROF["callback_s"] += time.perf_counter() - t0
+                _PROF["calls"] += 1
+                return out
+
+            return h
+
+        _real = problem
+        problem = _Timed(_real)  # noqa: F841  (closed over by the host functions below)
+        _fwd_host, _fwd_taped_host = _wrap(_fwd_host), _wrap(_fwd_taped_host)
+        _fwd_grad_host, _bwd_host = _wrap(_fwd_grad_host), _wrap(_bwd_host)
 
     def _check(theta):
         if theta.dtype != jnp.float64:

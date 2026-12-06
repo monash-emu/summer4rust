@@ -43,7 +43,10 @@ SEED = int(os.environ.get("P9_SEED", "0"))
 JUMPS = os.environ.get("P9_JUMPS", "auto")
 #: Card D1c: split warmup/sampling; ``P9_GRID`` implies the split and freezes a step grid.
 GRID = bool(os.environ.get("P9_GRID"))
-SPLIT = bool(os.environ.get("P9_SPLIT")) or GRID
+PROFILE = bool(os.environ.get("SUMMER4_PROFILE"))
+SPLIT = bool(os.environ.get("P9_SPLIT")) or GRID or PROFILE
+#: Card N0: ``P9_WARMUP``/``P9_SAMPLES`` shorten the run; ``SUMMER4_PROFILE=1`` (read when the JAX bridge
+#: is built) prints a ``NUTS_PROFILE`` line and splits warmup from sampling.
 GRID_SCALE = float(os.environ.get("P9_GRID_SCALE", "1.0"))
 
 #: The final settings of summer4's reference run (card X3b rerun), as in the JSON's ``settings``.
@@ -109,9 +112,13 @@ def run_nuts(bm, st):
     grid_steps = None
     if SPLIT:
         mcmc.warmup(key, extra_fields=extra)
+        t1 = time.perf_counter()
         if GRID:
             grid_steps = _freeze_grid_after_warmup(bm, mcmc, st["num_chains"])
         mcmc.run(mcmc.post_warmup_state.rng_key, extra_fields=extra)
+        if PROFILE:
+            t2 = time.perf_counter()
+            s4.jax.profile_report(bm.problem, t2 - t0, t1 - t0, t2 - t1)
     else:
         mcmc.run(key, extra_fields=extra)
     return mcmc, time.perf_counter() - t0, grid_steps
@@ -177,6 +184,8 @@ def test_numpyro_p9(refs, variant):
     st = dict(SETTINGS)
     if SMOKE:
         st.update(num_chains=1, num_warmup=20, num_samples=20)
+    st["num_warmup"] = int(os.environ.get("P9_WARMUP", st["num_warmup"]))
+    st["num_samples"] = int(os.environ.get("P9_SAMPLES", st["num_samples"]))
 
     failures: list[str] = []
 
