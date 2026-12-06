@@ -105,8 +105,13 @@ impl SavedModel {
             .as_ref()
             // A model compiled without a source (no TapeOptions recorded) uses the default kernels.
             .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
-        let (sol, solve) =
-            solve_with_tape_kernels(&prepared, &mut ws, prepared.y0(), &schedule.solve, kernels);
+        let (sol, solve) = solve_with_tape_kernels(
+            &prepared,
+            &mut ws,
+            &prepared.solve_y0(),
+            &schedule.solve,
+            kernels,
+        );
         let raw = self.assemble(&prepared, &mut ws, &schedule, sol.clone());
         Ok((
             raw,
@@ -135,7 +140,8 @@ impl SavedModel {
         let prepared = &tape.prepared;
         let sched = &tape.schedule;
         let layout = self.layout();
-        let n = prepared.y0().len();
+        let n = prepared.dim();
+        let n_model = prepared.y0().len();
         let width = layout.width;
         let bad = |key: &str, reason: String| ModelError::BadSaveTimes {
             key: key.to_string(),
@@ -218,10 +224,11 @@ impl SavedModel {
         for (b, a) in h_bar.iter_mut().zip(&h_step) {
             *b += a;
         }
-        let p_bar = prepared.run_vjp_full(&h_bar, &y0_bar, closed_bar);
+        let y0_bar = &y0_bar[..n_model];
+        let p_bar = prepared.run_vjp_full(&h_bar, y0_bar, closed_bar);
         Ok(Grad {
             p_bar,
-            y0_bar: prepared.y0_is_explicit().then_some(y0_bar),
+            y0_bar: prepared.y0_is_explicit().then(|| y0_bar.to_vec()),
         })
     }
 }

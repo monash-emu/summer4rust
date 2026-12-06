@@ -106,6 +106,23 @@ impl<'m> Prepared<'m> {
         &self.y0
     }
 
+    /// The initial state of the solver: `y0` followed by one zero per accumulator state.
+    pub fn solve_y0(&self) -> Vec<f64> {
+        let mut v = self.y0.clone();
+        v.resize(self.model.n_states() + self.model.n_acc(), 0.0);
+        v
+    }
+
+    /// Copy `y` (model states, then accumulators) into the step workspace's input regions.
+    fn write_y(&self, ws: &mut StepWs, y: &[f64]) {
+        let l = self.model.step_layout();
+        let n = l.y.n();
+        ws.vals[l.y.range()].copy_from_slice(&y[..n]);
+        if let Some(a) = &l.acc {
+            ws.vals[a.y.range()].copy_from_slice(&y[n..]);
+        }
+    }
+
     /// The closed roots' values (`PlanOptions::closed`), concatenated, in order.
     pub fn closed(&self) -> &[f64] {
         &self.closed
@@ -120,7 +137,7 @@ impl<'m> Prepared<'m> {
         let st = self.model.save.as_ref().expect("model has no save tape");
         let l = self.model.step_layout();
         ws.vals[l.t.at(0)] = t;
-        ws.vals[l.y.range()].copy_from_slice(y);
+        self.write_y(ws, y);
         st.tape.forward(&mut ws.vals);
         debug_assert_eq!(s.len(), st.layout.width);
         for r in st.layout.requests.values() {
@@ -146,9 +163,13 @@ impl<'m> Prepared<'m> {
         let st = self.model.save.as_ref().expect("model has no save tape");
         let l = self.model.step_layout();
         ws.vals[l.t.at(0)] = t;
-        ws.vals[l.y.range()].copy_from_slice(y);
+        self.write_y(ws, y);
         st.tape.forward(&mut ws.vals);
         st.tape.zero_active_adj(&mut ws.adj);
+        if let Some(a) = &l.acc {
+            // No instruction reads `acc`, so a stale seed would survive `zero_active_adj`.
+            ws.adj[a.y.range()].fill(0.0);
+        }
         debug_assert_eq!(s_bar.len(), st.layout.width);
         for r in st.layout.requests.values() {
             for i in 0..r.width {
@@ -156,8 +177,14 @@ impl<'m> Prepared<'m> {
             }
         }
         st.tape.reverse(&ws.vals, &mut ws.adj);
-        for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
+        let n = l.y.n();
+        for (b, a) in y_bar[..n].iter_mut().zip(&ws.adj[l.y.range()]) {
             *b += a;
+        }
+        if let Some(acc) = &l.acc {
+            for (b, a) in y_bar[n..].iter_mut().zip(&ws.adj[acc.y.range()]) {
+                *b += a;
+            }
         }
         for (b, a) in h_bar.iter_mut().zip(&ws.adj[l.h.range()]) {
             *b += a;
@@ -169,7 +196,7 @@ impl<'m> Prepared<'m> {
     pub fn eval_step(&self, ws: &mut StepWs, t: f64, y: &[f64]) {
         let l = self.model.step_layout();
         ws.vals[l.t.at(0)] = t;
-        ws.vals[l.y.range()].copy_from_slice(y);
+        self.write_y(ws, y);
         self.model.step_tape().forward(&mut ws.vals);
     }
 
@@ -180,9 +207,16 @@ impl<'m> Prepared<'m> {
         let l = self.model.step_layout();
         let step = self.model.step_tape();
         step.zero_active_adj(&mut ws.adj);
-        ws.adj[l.dy.range()].copy_from_slice(v);
+        let n = l.y.n();
+        ws.adj[l.dy.range()].copy_from_slice(&v[..n]);
+        if let Some(a) = &l.acc {
+            for (s, off) in &a.blocks {
+                ws.adj[s.range()].copy_from_slice(&v[n + off..n + off + s.n()]);
+            }
+        }
         step.reverse(&ws.vals, &mut ws.adj);
-        for (b, a) in y_bar.iter_mut().zip(&ws.adj[l.y.range()]) {
+        // `y_bar[n..]` is not touched: no step instruction reads `acc`.
+        for (b, a) in y_bar[..n].iter_mut().zip(&ws.adj[l.y.range()]) {
             *b += a;
         }
         for (b, a) in p_bar.iter_mut().zip(&ws.adj[l.h.range()]) {
@@ -251,6 +285,10 @@ impl OdeSystem for Prepared<'_> {
     type Workspace = StepWs;
 
     fn dim(&self) -> usize {
+        self.model.n_states() + self.model.n_acc()
+    }
+
+    fn error_dim(&self) -> usize {
         self.model.n_states()
     }
 
@@ -266,7 +304,14 @@ impl OdeSystem for Prepared<'_> {
 
     fn rhs(&self, ws: &mut StepWs, t: f64, y: &[f64], dy: &mut [f64]) {
         self.eval_step(ws, t, y);
-        dy.copy_from_slice(&ws.vals[self.model.step_layout().dy.range()]);
+        let l = self.model.step_layout();
+        let n = l.y.n();
+        dy[..n].copy_from_slice(&ws.vals[l.dy.range()]);
+        if let Some(a) = &l.acc {
+            for (s, off) in &a.blocks {
+                dy[n + off..n + off + s.n()].copy_from_slice(&ws.vals[s.range()]);
+            }
+        }
     }
 }
 
@@ -308,10 +353,10 @@ impl OdeVjp for Prepared<'_> {
         );
         debug_assert_eq!(
             y.len(),
-            l.y.n(),
+            self.dim(),
             "rhs_vjp_after_rhs: y length mismatch: {} vs {}",
             y.len(),
-            l.y.n()
+            self.dim()
         );
         for (i, (&a, &b)) in ws.vals[l.y.range()].iter().zip(y).enumerate() {
             debug_assert_eq!(

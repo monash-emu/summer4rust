@@ -324,7 +324,8 @@ impl RawSave {
 /// The result of one run (summer4's `RawResult`).
 #[derive(Clone, Debug)]
 pub struct RawResult {
-    /// Every request, in plan order.
+    /// Every request, in plan order. This includes the hidden `FlowCumulative` requests
+    /// (keyed `"{output}__cumulative"`); a front end that shows results skips them.
     pub saves: IndexMap<Arc<str>, RawSave>,
     /// The times of requests that gave none of their own.
     pub default_ts: Arc<[f64]>,
@@ -334,7 +335,7 @@ pub struct RawResult {
     pub status: Status,
     /// The time reached.
     pub t_final: f64,
-    /// The solver's state at `t_final`.
+    /// The model states at `t_final` (accumulators excluded).
     pub y_final: Vec<f64>,
     /// Largest RMS error norm over the accepted steps ([`Solution::max_err_norm`]).
     pub max_err_norm: f64,
@@ -368,7 +369,13 @@ impl SavedModel {
             .as_ref()
             // A model compiled without a source (no TapeOptions recorded) uses the default kernels.
             .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
-        let sol = solve_with_kernels(prepared, &mut ws, prepared.y0(), &sched.solve, kernels);
+        let sol = solve_with_kernels(
+            prepared,
+            &mut ws,
+            &prepared.solve_y0(),
+            &sched.solve,
+            kernels,
+        );
         Ok(self.assemble(prepared, &mut ws, &sched, sol))
     }
 
@@ -413,8 +420,13 @@ impl SavedModel {
             .src
             .as_ref()
             .map_or_else(SolverKernels::default, |s| s.opts.tape.solver_kernels());
-        let (sol, tape) =
-            solve_with_tape_kernels(prepared, &mut ws, prepared.y0(), &sched.solve, kernels);
+        let (sol, tape) = solve_with_tape_kernels(
+            prepared,
+            &mut ws,
+            &prepared.solve_y0(),
+            &sched.solve,
+            kernels,
+        );
         if sol.status != Status::Success {
             return Err(ModelError::StepGrid {
                 reason: format!("the adaptive solve did not succeed: {:?}", sol.status),
@@ -483,13 +495,15 @@ impl SavedModel {
             .keys()
             .filter_map(|k| saves.shift_remove(k).map(|v| (k.clone(), v)))
             .collect();
+        let mut y_final = sol.y_final;
+        y_final.truncate(self.model.n_states());
         RawResult {
             saves: ordered,
             default_ts: sched.default_ts.clone(),
             stats: sol.stats,
             status: sol.status,
             t_final: sol.t_final,
-            y_final: sol.y_final,
+            y_final,
             max_err_norm: sol.max_err_norm,
         }
     }
