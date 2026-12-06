@@ -21,6 +21,17 @@ use crate::error::ModelError;
 use crate::init::{InitError, InitialPopulation, Lowered as InitLowered};
 use crate::tape::{Instr, MaskId, Slot, TableId, TapeBuilder};
 
+/// `t[j*k + i] = m[i*k + j]`.
+fn transpose_data(m: &[f64], k: usize) -> Vec<f64> {
+    let mut t = vec![0.0; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            t[j * k + i] = m[i * k + j];
+        }
+    }
+    t
+}
+
 /// A mixing matrix whose reciprocity [`CompiledModel::check_reciprocity`] checks on the host
 /// (break N10): slots of the step workspace.
 ///
@@ -189,6 +200,40 @@ impl Em {
             let out = tb.alloc(k);
             tb.push(Instr::MatVec {
                 m,
+                x,
+                k: k as u32,
+                out,
+            });
+            out
+        })
+    }
+
+    /// `t[j*k + i] = m[i*k + j]` (interned).
+    pub(super) fn transpose(&mut self, m: Slot, k: usize) -> Slot {
+        let mut key = vec![39, k as u64];
+        key_slot(&mut key, m);
+        self.one(key, |tb| {
+            let out = tb.alloc(k * k);
+            tb.push(Instr::Transpose {
+                m,
+                k: k as u32,
+                out,
+            });
+            out
+        })
+    }
+
+    /// `MatVecT` over `m` and its transpose `mt` (interned).
+    pub(super) fn mat_vec_t(&mut self, m: Slot, mt: Slot, x: Slot, k: usize) -> Slot {
+        let mut key = vec![40, k as u64];
+        key_slot(&mut key, m);
+        key_slot(&mut key, mt);
+        key_slot(&mut key, x);
+        self.one(key, |tb| {
+            let out = tb.alloc(k);
+            tb.push(Instr::MatVecT {
+                m,
+                mt,
                 x,
                 k: k as u32,
                 out,
@@ -573,8 +618,15 @@ impl<'a> Lowerer<'a> {
         // Mixing: `mat @ shedding`.
         if let Some(m) = &f.mixing {
             let k = n_groups;
+            let mut mat_t: Option<Slot> = None;
+            let want_t = self.opts.matvec_transpose;
             let mat = match &m.matrix {
-                MixingSource::Static(a) => self.step.tb.constant(&a.data),
+                MixingSource::Static(a) => {
+                    if want_t {
+                        mat_t = Some(self.step.tb.constant(&transpose_data(&a.data, k)));
+                    }
+                    self.step.tb.constant(&a.data)
+                }
                 MixingSource::Expr(node) => {
                     let v = self.lower(node)?;
                     if v.kind != Kind::array(&[k, k]) {
@@ -593,7 +645,18 @@ impl<'a> Lowerer<'a> {
                     let s = self.step_slot(&v);
                     match m.normalize {
                         MixingNormalize::Rows => self.step.row_normalize(s, k),
-                        MixingNormalize::None => s,
+                        MixingNormalize::None => {
+                            if want_t {
+                                if let Some(kv) = &v.konst {
+                                    mat_t = Some(self.step.tb.constant(&transpose_data(kv, k)));
+                                } else if v.stage == StageKind::Run {
+                                    let rs = self.run_slot(&v);
+                                    let t = self.run.transpose(rs, k);
+                                    mat_t = Some(self.hoist(t));
+                                }
+                            }
+                            s
+                        }
                     }
                 }
             };
@@ -604,7 +667,10 @@ impl<'a> Lowerer<'a> {
                     population: nn,
                 });
             }
-            shed = self.step.mat_vec(mat, shed, k);
+            shed = match mat_t {
+                Some(mt) => self.step.mat_vec_t(mat, mt, shed, k),
+                None => self.step.mat_vec(mat, shed, k),
+            };
         }
 
         // shedding * contact; one group is a scalar (length-1 slot).

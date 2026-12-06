@@ -25,7 +25,10 @@ pub mod topo;
 pub use actualize::{CHAIN_RATE_PRECEDENCE, actualize, entry_group_property};
 pub use adjust::{Adjustment, canonical_adjustments};
 pub use compiled::CompiledModel;
-pub use diagnostics::{Diagnostic, DiscontinuityOn, HardSource, JumpSource, RootLoc, Severity};
+pub use diagnostics::{
+    Diagnostic, DiscontinuityOn, HardSource, JUMP_MERGE_REL, JumpGroup, JumpOrigin, JumpPlan,
+    JumpSource, MAX_JUMPS_PER_GROUP, RootLoc, Severity,
+};
 pub use error::ModelError;
 pub use flow::{EntryFlow, ExitFlow, Flow, FlowEdges, FlowKind, PairCodes, TransitionFlow};
 pub use grad::{Grad, RunTape};
@@ -38,12 +41,13 @@ pub use join::{
     join_with_pairing,
 };
 pub use lower::{MixingCheck, RunLayout, StepLayout};
-pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel};
+pub use model::{ActualizedModel, CompileOptions, FlowHandle, FlowModel, TapeOptions};
 pub use prepared::{Prepared, StepWs};
-pub use run::{End, RawResult, RawSave, RunSpec, SaveGroup, SaveSchedule, SolverChoice};
+pub use run::{End, Jumps, RawResult, RawSave, RunSpec, SaveGroup, SaveSchedule, SolverChoice};
 pub use save::{
     PlanOptions, SaveAxis, SaveLayout, SavePlan, SaveRequest, SaveSlot, SaveTape, SavedModel,
     expand,
 };
 pub use split::{DynamicSplit, Proportions, SplitSpec, SplitValue};
+pub use summer4_solve::StepGrid;
 pub use topo::{CaptureInfo, collect_captures, flow_rate_refs, topo_sort};

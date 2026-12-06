@@ -6,6 +6,14 @@
 //! named by id. No slot is reused, so the reverse sweep can read every forward value
 //! (recompute-then-reverse).
 
+mod analysis;
+mod chain;
+#[cfg(test)]
+mod chain_tests;
+#[cfg(test)]
+mod fast_fwd_tests;
+#[cfg(test)]
+mod fast_rev_tests;
 mod forward;
 mod hermite;
 #[cfg(test)]
@@ -13,17 +21,24 @@ mod hermite_tests;
 mod init_kernel;
 mod instr;
 mod interp;
+mod matvec;
 mod plan;
 #[cfg(feature = "tape-profile")]
 pub mod profile;
+mod reference;
 mod reverse;
+mod slice;
+mod slices;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod tests;
 
+pub use analysis::TapeInfo;
+pub(crate) use chain::fuse_mul_chains;
 pub use init_kernel::{InitPlan, InitSplitPlan};
-pub use instr::{CmpOp, Instr, MAX_CALL_ARGS};
+pub use instr::{ChainFactor, CmpOp, Instr, MAX_CALL_ARGS, MAX_CHAIN_FACTORS};
 pub use plan::{
-    CodeId, IdxId, InitId, InputKind, Layout, MaskId, Pools, Slot, TableId, Tape, TapeBuilder,
+    CodeId, IdxId, InitId, InputKind, Layout, MaskId, Pools, Run, Slot, TableId, Tape, TapeBuilder,
 };
+pub(crate) use plan::{FAST_KERNELS_MIN_LEN, FAST_KERNELS_MIN_STATES};

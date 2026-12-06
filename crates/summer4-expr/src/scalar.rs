@@ -42,15 +42,19 @@ pub trait Scalar:
 }
 
 impl Scalar for f64 {
+    #[inline]
     fn cst(x: f64) -> Self {
         x
     }
+    #[inline]
     fn re(self) -> f64 {
         self
     }
+    #[inline]
     fn chain1(self, f: f64, _dfdx: f64) -> Self {
         f
     }
+    #[inline]
     fn chain2(_a: Self, _b: Self, f: f64, _dfa: f64, _dfb: f64) -> Self {
         f
     }
@@ -70,15 +74,19 @@ pub use num_dual::Dual64;
 
 #[cfg(feature = "dual")]
 impl Scalar for Dual64 {
+    #[inline]
     fn cst(x: f64) -> Self {
         Dual64::from_re(x)
     }
+    #[inline]
     fn re(self) -> f64 {
         self.re
     }
+    #[inline]
     fn chain1(self, f: f64, dfdx: f64) -> Self {
         Dual64::new(f, dfdx * self.eps)
     }
+    #[inline]
     fn chain2(a: Self, b: Self, f: f64, dfa: f64, dfb: f64) -> Self {
         Dual64::new(f, dfa * a.eps + dfb * b.eps)
     }

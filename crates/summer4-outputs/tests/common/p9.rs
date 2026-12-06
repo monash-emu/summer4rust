@@ -64,12 +64,17 @@ pub struct P9Case {
 
 /// Open `P9_linear` or `P9_smooth` (`None`, with a message, when `parity/refs` lacks it).
 pub fn load(case: &str) -> Option<P9Case> {
+    load_with(case, &CompileOptions::default())
+}
+
+/// [`load`] compiled with `opts` (the equivalence tests pass `TapeOptions::reference()`).
+pub fn load_with(case: &str, opts: &CompileOptions) -> Option<P9Case> {
     let Some((meta, mut npz)) = open_case(case) else {
         eprintln!("skipping {case}: parity/refs lacks the case");
         return None;
     };
     let ladder = ladder_cases().into_iter().find(|c| c.case == case).unwrap();
-    let cm = ladder.model.compile(&CompileOptions::default()).unwrap();
+    let cm = ladder.model.compile(opts).unwrap();
     let set = output_set(16);
     let strs = |v: &serde_json::Value| -> Vec<String> {
         v.as_array()

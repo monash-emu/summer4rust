@@ -199,6 +199,9 @@ pub enum ModelError {
         "A saved expression must give one value, or one per trait of a property; this one has shape {shape}. Save per-compartment or per-edge values with Compartments or FlowMass."
     )]
     SavedExprShape { shape: String },
+    // ---- frozen step grid (card D1b; spec perf-phase-d.md section 5.3)
+    #[error("cannot use a step grid: {reason}")]
+    StepGrid { reason: String },
 }
 
 impl ModelError {

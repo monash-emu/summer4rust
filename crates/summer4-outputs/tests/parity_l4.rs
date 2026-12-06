@@ -101,7 +101,7 @@ fn outputs_for(case: &str) -> OutputSet {
             o.set("new_infections", flow_mass("infection").total(), true)
                 .unwrap();
         }
-        "P9_linear" | "P9_smooth" => return p9::output_set(16),
+        "P9_linear" | "P9_linear_jumps" | "P9_smooth" => return p9::output_set(16),
         _ => unreachable!(),
     }
     o
@@ -146,6 +146,14 @@ fn check_case(case: &str) -> Vec<String> {
             summer4_solve::Status::Success,
             "{case}/{name}"
         );
+        let with_jumps = summer4_parity::outputs::run_jump_ts(run);
+        if let Some(want) = &with_jumps {
+            assert_eq!(
+                ev.raw.stats.jumps,
+                want.len(),
+                "{case}/{name}: jumps crossed"
+            );
+        }
         for out_name in &names {
             let refs = load_output_refs(&mut npz, name, out_name).unwrap();
             let out = ev
@@ -190,6 +198,14 @@ fn check_case(case: &str) -> Vec<String> {
                 )
             };
             let r = assert_equivalent(&label, rust, jax, truth, width, jax_err, &env);
+            if with_jumps.is_some() {
+                // Spec jump-times 6.4: with jumps Rust is within 10 envelopes of the truth.
+                assert!(
+                    r.rust_env_ratio <= 10.0,
+                    "{label}: error vs truth is {:.2} envelopes",
+                    r.rust_env_ratio
+                );
+            }
             let steps = format!(
                 "steps {}/{} vs {}/{}",
                 ev.raw.stats.accepted,
@@ -253,6 +269,11 @@ fn l4_p6_assortative() {
 #[test]
 fn l4_p9_linear() {
     check_case("P9_linear");
+}
+
+#[test]
+fn l4_p9_linear_jumps() {
+    check_case("P9_linear_jumps");
 }
 
 #[test]

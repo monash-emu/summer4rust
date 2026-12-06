@@ -1,7 +1,121 @@
 //! Reference systems for tests (here and in other crates): exponential decay, logistic growth,
 //! SIR and Lotka-Volterra, each with a hand-written VJP. Enabled by the `testing` feature.
 
+use std::cell::Cell;
+
 use crate::system::{OdeSystem, OdeVjp};
+
+/// Wraps a test system to check the [`OdeVjp::rhs_vjp_after_rhs`] contract and count calls.
+pub struct Checked<S> {
+    /// The wrapped system.
+    pub inner: S,
+    /// Calls to [`OdeSystem::rhs`].
+    pub rhs_calls: Cell<usize>,
+    /// Calls to [`OdeVjp::rhs_vjp`].
+    pub vjp_calls: Cell<usize>,
+    /// Calls to [`OdeVjp::rhs_vjp_after_rhs`].
+    pub after_rhs_calls: Cell<usize>,
+}
+
+/// The workspace of [`Checked`]: the last forward point.
+pub struct CheckedWs {
+    /// Time of the last [`OdeSystem::rhs`] (or [`OdeVjp::rhs_vjp`]) call.
+    pub t: f64,
+    /// State of that call.
+    pub y: Vec<f64>,
+    /// Whether a forward evaluation has been recorded.
+    pub valid: bool,
+}
+
+impl<S: OdeVjp<Workspace = ()>> Checked<S> {
+    /// Wrap `inner` with zeroed counters.
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            rhs_calls: Cell::new(0),
+            vjp_calls: Cell::new(0),
+            after_rhs_calls: Cell::new(0),
+        }
+    }
+}
+
+impl<S: OdeVjp<Workspace = ()>> OdeSystem for Checked<S> {
+    type Workspace = CheckedWs;
+
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn workspace(&self) -> CheckedWs {
+        CheckedWs {
+            t: 0.0,
+            y: vec![0.0; self.inner.dim()],
+            valid: false,
+        }
+    }
+
+    fn rhs(&self, ws: &mut CheckedWs, t: f64, y: &[f64], dy: &mut [f64]) {
+        ws.t = t;
+        ws.y.clear();
+        ws.y.extend_from_slice(y);
+        ws.valid = true;
+        self.rhs_calls.set(self.rhs_calls.get() + 1);
+        self.inner.rhs(&mut (), t, y, dy);
+    }
+}
+
+impl<S: OdeVjp<Workspace = ()>> OdeVjp for Checked<S> {
+    fn n_params(&self) -> usize {
+        self.inner.n_params()
+    }
+
+    fn rhs_vjp(
+        &self,
+        ws: &mut CheckedWs,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        self.vjp_calls.set(self.vjp_calls.get() + 1);
+        ws.t = t;
+        ws.y.clear();
+        ws.y.extend_from_slice(y);
+        ws.valid = true;
+        self.inner.rhs_vjp(&mut (), t, y, v, y_bar, p_bar);
+    }
+
+    fn rhs_vjp_after_rhs(
+        &self,
+        ws: &mut CheckedWs,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        assert!(
+            ws.valid,
+            "rhs_vjp_after_rhs: workspace has no forward evaluation"
+        );
+        assert!(
+            ws.t.to_bits() == t.to_bits(),
+            "rhs_vjp_after_rhs: t mismatch: ws.t={:e} vs t={:e}",
+            ws.t,
+            t
+        );
+        assert_eq!(ws.y.len(), y.len(), "rhs_vjp_after_rhs: y length mismatch");
+        for (i, (&a, &b)) in ws.y.iter().zip(y).enumerate() {
+            assert!(
+                a.to_bits() == b.to_bits(),
+                "rhs_vjp_after_rhs: y[{i}] mismatch: ws={a:e} vs y={b:e}"
+            );
+        }
+        self.after_rhs_calls.set(self.after_rhs_calls.get() + 1);
+        self.inner.rhs_vjp(&mut (), t, y, v, y_bar, p_bar);
+    }
+}
 
 /// A test system whose parameters can be read and rebuilt (for finite differences).
 pub trait TestSystem: OdeVjp<Workspace = ()> + Sized {
@@ -220,5 +334,128 @@ impl TestSystem for LotkaVolterra {
             c: p[2],
             d: p[3],
         }
+    }
+}
+
+/// Knot values of the forcing `u` of [`ForcedLinear`] and [`ForcedStep`], at the times `2 j`.
+pub const FORCED_VALUES: [f64; 11] = [0.0, 1.0, 0.2, 1.5, 0.3, 1.2, 0.0, 0.8, 0.1, 1.0, 0.5];
+
+/// The step values `W = V ++ [0.5]` of [`ForcedStep`].
+const FORCED_STEP_VALUES: [f64; 12] = [0.0, 1.0, 0.2, 1.5, 0.3, 1.2, 0.0, 0.8, 0.1, 1.0, 0.5, 0.5];
+
+/// The interior knots `2, 4, ..., 18` of the forcing (the jump times of the forced systems).
+pub fn forced_jumps() -> Vec<f64> {
+    (1..10).map(|j| 2.0 * j as f64).collect()
+}
+
+/// `dy = -k y + u(t)`, `u` linear through the knots `(2 j, V[j])`, `j = 0..=10`, flat outside.
+/// Parameters `[k]`. `u` does not depend on `k`.
+#[derive(Clone, Debug)]
+pub struct ForcedLinear {
+    /// Decay rate.
+    pub k: f64,
+}
+
+impl ForcedLinear {
+    fn u(t: f64) -> f64 {
+        let v = &FORCED_VALUES;
+        if t <= 0.0 {
+            return v[0];
+        }
+        if t >= 20.0 {
+            return v[10];
+        }
+        // searchsorted(knots, t, side="right"), clamped to 1..=10.
+        let i = (((t / 2.0).floor() as usize) + 1).clamp(1, 10);
+        let (x0, x1) = (2.0 * (i - 1) as f64, 2.0 * i as f64);
+        let (lo, hi) = (v[i - 1], v[i]);
+        lo + (t - x0) / (x1 - x0) * (hi - lo)
+    }
+}
+
+impl OdeSystem for ForcedLinear {
+    no_workspace!(1);
+    fn rhs(&self, _: &mut (), t: f64, y: &[f64], dy: &mut [f64]) {
+        dy[0] = -self.k * y[0] + Self::u(t);
+    }
+}
+
+impl OdeVjp for ForcedLinear {
+    fn n_params(&self) -> usize {
+        1
+    }
+    fn rhs_vjp(
+        &self,
+        _: &mut (),
+        _t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        y_bar[0] += -self.k * v[0];
+        p_bar[0] += -y[0] * v[0];
+    }
+}
+
+impl TestSystem for ForcedLinear {
+    fn params(&self) -> Vec<f64> {
+        vec![self.k]
+    }
+    fn with_params(&self, p: &[f64]) -> Self {
+        Self { k: p[0] }
+    }
+}
+
+/// `dy = -k y + u(t)`, `u(t) = W[#{j : 2 j <= t}]` (right-continuous step), `W = V ++ [0.5]`.
+/// Parameters `[k]`.
+#[derive(Clone, Debug)]
+pub struct ForcedStep {
+    /// Decay rate.
+    pub k: f64,
+}
+
+impl ForcedStep {
+    fn u(t: f64) -> f64 {
+        let count = if t < 0.0 {
+            0
+        } else {
+            (((t / 2.0).floor() as usize) + 1).min(11)
+        };
+        FORCED_STEP_VALUES[count]
+    }
+}
+
+impl OdeSystem for ForcedStep {
+    no_workspace!(1);
+    fn rhs(&self, _: &mut (), t: f64, y: &[f64], dy: &mut [f64]) {
+        dy[0] = -self.k * y[0] + Self::u(t);
+    }
+}
+
+impl OdeVjp for ForcedStep {
+    fn n_params(&self) -> usize {
+        1
+    }
+    fn rhs_vjp(
+        &self,
+        _: &mut (),
+        _t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        y_bar[0] += -self.k * v[0];
+        p_bar[0] += -y[0] * v[0];
+    }
+}
+
+impl TestSystem for ForcedStep {
+    fn params(&self) -> Vec<f64> {
+        vec![self.k]
+    }
+    fn with_params(&self, p: &[f64]) -> Self {
+        Self { k: p[0] }
     }
 }

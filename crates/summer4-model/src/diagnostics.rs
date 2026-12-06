@@ -17,6 +17,11 @@
 //! Soft conditions are plain arithmetic and are never flagged; sigmoidal interpolation and
 //! Hermite order >= 1 are continuous and are not sites.
 //!
+//! The same walk collects the [`JumpGroup`]s (breakpoints of time interpolators and switch times of
+//! hard time comparisons under flow rates, adjustments and splits) that
+//! [`CompiledModel::jump_plan`] turns into the solver's jump times
+//! (`docs/specs/jump-times.md`, decision D14).
+//!
 //! Forward runs never refuse; [`CompiledModel::check_calibratable`] is the gate the gradient
 //! entry points call.
 
@@ -35,6 +40,51 @@ use crate::error::ModelError;
 use crate::flow::FlowEdges;
 use crate::init::{InitWeight, InitWeights, InitialPopulation};
 use crate::prepared::Prepared;
+
+/// What a jump group pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpOrigin {
+    /// A hard comparison on time (`Where`).
+    Cond,
+    /// `Interp` over scalar knots, by kind.
+    Interp(InterpKind),
+    /// `TableInterp` over constant times, by kind.
+    TableInterp(InterpKind),
+    /// `HermiteInterp` of order 0.
+    HermiteOrder0,
+}
+
+/// One source of jump times: the switch time of one hard time comparison, or the breakpoints of
+/// one interpolator in time (spec `jump-times.md` section 3). Collected at compile time,
+/// evaluated per run.
+#[derive(Clone, Debug)]
+pub struct JumpGroup {
+    /// The root holding the node (a flow rate, adjustment or split).
+    pub location: RootLoc,
+    /// What kind of node.
+    pub origin: JumpOrigin,
+    /// The node, as text (`py_repr`).
+    pub node: String,
+    /// One switch time per breakpoint (one for `Cond`).
+    pub taus: Vec<JumpSource>,
+    /// The parameters the switch times read (sorted; empty for constant knots).
+    pub params: Vec<ParamPath>,
+}
+
+/// The jump times of one solve ([`CompiledModel::jump_plan`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JumpPlan {
+    /// Sorted, merged, strictly inside the window.
+    pub times: Vec<f64>,
+    /// Indices into [`CompiledModel::jump_groups`] skipped by the density guard.
+    pub skipped: Vec<usize>,
+}
+
+/// At most this many breakpoints of one parameter-free group are pinned (spec section 3.4).
+pub const MAX_JUMPS_PER_GROUP: usize = 64;
+/// Jumps closer than this times `max(1, t1 - t0)` are merged, and jumps this close to `t0` or
+/// `t1` are dropped (spec section 3.4).
+pub const JUMP_MERGE_REL: f64 = 1e-10;
 
 /// Where in the model an expression root lives.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -86,7 +136,7 @@ pub enum HardSource {
 pub enum Severity {
     /// Refuses calibration unless the model opted in.
     Refusing,
-    /// Listed only (a jump-time candidate once card S-J lands, spec S5).
+    /// Listed only (reserved for pinned jump times whose gradient is handled, card SJ-G).
     Informational,
 }
 
@@ -153,16 +203,8 @@ pub enum Diagnostic {
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) jump_groups: Vec<JumpGroup>,
     pub(crate) allow_hard: bool,
-}
-
-impl Analysis {
-    fn jump_sources(&self) -> impl Iterator<Item = &JumpSource> {
-        self.diagnostics.iter().filter_map(|d| match d {
-            Diagnostic::Discontinuity { jump: Some(j), .. } => Some(j),
-            _ => None,
-        })
-    }
 }
 
 impl CompiledModel {
@@ -211,18 +253,58 @@ impl CompiledModel {
         })
     }
 
-    /// The jump-time candidates evaluated at `prepared`'s parameters: sorted, deduplicated,
-    /// finite. Description only; nothing feeds them to the solver yet (card S-J).
+    /// Every source of jump times found at compile time, in walk order.
+    pub fn jump_groups(&self) -> &[JumpGroup] {
+        &self.analysis.jump_groups
+    }
+
+    /// Every group's switch times evaluated at `prepared`'s parameters: finite, sorted and
+    /// exactly deduplicated; no window, no density guard (see [`CompiledModel::jump_plan`]).
     pub fn jump_times(&self, prepared: &Prepared<'_>) -> Vec<f64> {
         let mut out: Vec<f64> = self
             .analysis
-            .jump_sources()
+            .jump_groups
+            .iter()
+            .flat_map(|g| g.taus.iter())
             .map(|j| j.eval(prepared.p()))
             .filter(|t| t.is_finite())
             .collect();
         out.sort_by(f64::total_cmp);
         out.dedup();
         out
+    }
+
+    /// The jump times to hand the solver for the window `(t0, t1)` at `prepared`'s parameters
+    /// (spec `jump-times.md` section 3.4): every group's finite switch times strictly inside
+    /// the window (by more than `JUMP_MERGE_REL * max(1, t1 - t0)`), a parameter-free group with
+    /// more than [`MAX_JUMPS_PER_GROUP`] of them skipped whole, then sorted and merged.
+    pub fn jump_plan(&self, prepared: &Prepared<'_>, t0: f64, t1: f64) -> JumpPlan {
+        let span = t1 - t0;
+        let merge = JUMP_MERGE_REL * span.max(1.0);
+        let (lo, hi) = (t0 + merge, t1 - merge);
+        let mut all: Vec<f64> = Vec::new();
+        let mut skipped = Vec::new();
+        for (i, g) in self.analysis.jump_groups.iter().enumerate() {
+            let kept: Vec<f64> = g
+                .taus
+                .iter()
+                .map(|j| j.eval(prepared.p()))
+                .filter(|&t| t.is_finite() && lo < t && t < hi)
+                .collect();
+            if g.params.is_empty() && kept.len() > MAX_JUMPS_PER_GROUP {
+                skipped.push(i);
+                continue;
+            }
+            all.extend(kept);
+        }
+        all.sort_by(f64::total_cmp);
+        let mut times: Vec<f64> = Vec::with_capacity(all.len());
+        for t in all {
+            if times.last().is_none_or(|&last| t - last > merge) {
+                times.push(t);
+            }
+        }
+        JumpPlan { times, skipped }
     }
 }
 
@@ -241,6 +323,7 @@ pub(crate) fn analyze(
         memo: StageMemo::new(),
         seen: HashSet::new(),
         out: Vec::new(),
+        groups: Vec::new(),
     };
     for f in flows {
         cx.root(&f.rate, &RootLoc::FlowRate(f.name.clone()));
@@ -266,6 +349,7 @@ pub(crate) fn analyze(
     }
     Analysis {
         diagnostics: cx.out,
+        jump_groups: cx.groups,
         allow_hard: false,
     }
 }
@@ -292,6 +376,7 @@ struct Cx<'a> {
     memo: StageMemo,
     seen: HashSet<*const Node>,
     out: Vec<Diagnostic>,
+    groups: Vec<JumpGroup>,
 }
 
 impl Cx<'_> {
@@ -310,6 +395,7 @@ impl Cx<'_> {
     }
 
     fn site(&mut self, node: &NodeRef, loc: &RootLoc) {
+        self.interp_site(node, loc);
         match &**node {
             Node::Where { cond, .. } => self.cond(cond, loc),
             Node::Interp {
@@ -366,6 +452,11 @@ impl Cx<'_> {
             CondNode::Cmp { op, lhs, rhs } => {
                 let text = format!("{} {} {}", lhs.py_repr(), cmp_sym(*op), rhs.py_repr());
                 let jump = self.jump(lhs, rhs);
+                if let Some(j) = &jump
+                    && drives_flows(loc)
+                {
+                    self.push_group(loc, JumpOrigin::Cond, text.clone(), vec![j.clone()]);
+                }
                 self.report(
                     loc,
                     HardSource::Cond,
@@ -437,7 +528,82 @@ impl Cx<'_> {
         }
     }
 
-    // ---- jump times (spec S3)
+    // ---- jump times (spec S3, and jump-times.md section 3)
+
+    /// The jump group of a time interpolator under a flow rate, adjustment or split.
+    fn interp_site(&mut self, node: &NodeRef, loc: &RootLoc) {
+        if !drives_flows(loc) {
+            return;
+        }
+        // Step pins at every breakpoint; the continuous kinds only with two or more.
+        let pins = |kind: InterpKind, n: usize| match kind {
+            InterpKind::Step => n >= 1,
+            InterpKind::Linear | InterpKind::Sigmoidal => n >= 2,
+        };
+        let (origin, xs, arg): (JumpOrigin, Vec<NodeRef>, &NodeRef) = match &**node {
+            Node::Interp {
+                kind,
+                breakpoints,
+                arg,
+                ..
+            } if pins(*kind, breakpoints.len()) => {
+                (JumpOrigin::Interp(*kind), breakpoints.to_vec(), arg)
+            }
+            Node::TableInterp {
+                kind, times, arg, ..
+            } if pins(*kind, times.len()) => (
+                JumpOrigin::TableInterp(*kind),
+                times.iter().map(|&t| Arc::new(Node::Const(t))).collect(),
+                arg,
+            ),
+            Node::HermiteInterp {
+                order: 0,
+                arg,
+                breakpoints,
+                ..
+            } if breakpoints.len() >= 2 => (JumpOrigin::HermiteOrder0, breakpoints.to_vec(), arg),
+            _ => return,
+        };
+        let Some((a, b)) = self.affine(arg) else {
+            return;
+        };
+        if !xs.iter().all(|x| self.run_scalar(x)) {
+            return;
+        }
+        let taus: Vec<JumpSource> = xs
+            .into_iter()
+            .map(|x| {
+                let tau = bin(BinaryOp::Div, bin(BinaryOp::Sub, x, a.clone()), b.clone());
+                JumpSource {
+                    tau,
+                    layout: self.layout.clone(),
+                }
+            })
+            .collect();
+        self.push_group(loc, origin, node.py_repr(), taus);
+    }
+
+    fn push_group(
+        &mut self,
+        loc: &RootLoc,
+        origin: JumpOrigin,
+        node: String,
+        taus: Vec<JumpSource>,
+    ) {
+        let params: Vec<ParamPath> = taus
+            .iter()
+            .flat_map(|j| j.tau.param_paths())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.groups.push(JumpGroup {
+            location: loc.clone(),
+            origin,
+            node,
+            taus,
+            params,
+        });
+    }
 
     /// `tau` for `lhs op rhs` when one side is affine in time and the other a run-stage scalar.
     fn jump(&mut self, lhs: &NodeRef, rhs: &NodeRef) -> Option<JumpSource> {
@@ -526,6 +692,14 @@ impl Cx<'_> {
             _ => false,
         }
     }
+}
+
+/// Roots that shape the vector field: flow rates, adjustments and splits.
+fn drives_flows(loc: &RootLoc) -> bool {
+    matches!(
+        loc,
+        RootLoc::FlowRate(_) | RootLoc::Adjustment(..) | RootLoc::Split(_)
+    )
 }
 
 fn bin(op: BinaryOp, lhs: NodeRef, rhs: NodeRef) -> NodeRef {

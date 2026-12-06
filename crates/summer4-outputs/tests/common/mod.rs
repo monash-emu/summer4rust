@@ -24,9 +24,14 @@ pub struct P7 {
 
 /// Open P7 (`None` when `parity/refs` is absent).
 pub fn load_p7() -> Option<P7> {
+    load_p7_with(&CompileOptions::default())
+}
+
+/// [`load_p7`] compiled with `opts` (the equivalence tests pass `TapeOptions::reference()`).
+pub fn load_p7_with(opts: &CompileOptions) -> Option<P7> {
     let (meta, mut npz) = open_case("P7")?;
     let ladder = ladder_cases().into_iter().find(|c| c.case == "P7").unwrap();
-    let cm = ladder.model.compile(&CompileOptions::default()).unwrap();
+    let cm = ladder.model.compile(opts).unwrap();
     let mut set = OutputSet::new();
     set.set("new_infections", flow_mass("infection").total(), true)
         .unwrap();

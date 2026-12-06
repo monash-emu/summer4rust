@@ -283,6 +283,19 @@ def export_structure(cm: Any, arrays: dict[str, np.ndarray], meta: dict[str, Any
 # --------------------------------------------------------------------------------------------
 
 
+def _controller_fields(ctrl: Any) -> dict[str, Any]:
+    """Serialise a step-size controller. ``PIDController(..., jump_ts=...)`` is diffrax's
+    ``ClipStepSizeController`` wrapping a PID controller; it is recorded as the PID controller's
+    fields plus ``jump_ts`` (and ``step_ts`` when given), with ``class`` still ``PIDController``."""
+    if isinstance(ctrl, diffrax.ClipStepSizeController):
+        out = _dataclass_fields(ctrl.controller)
+        out["jump_ts"] = None if ctrl.jump_ts is None else _json(ctrl.jump_ts)
+        if ctrl.step_ts is not None:
+            out["step_ts"] = _json(ctrl.step_ts)
+        return out
+    return _dataclass_fields(ctrl)
+
+
 def solver_config(backend: Any, spec: SolveSpec, max_steps: int | None) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "backend": type(backend).__name__,
@@ -298,7 +311,7 @@ def solver_config(backend: Any, spec: SolveSpec, max_steps: int | None) -> dict[
         cfg["method"] = type(backend.solver).__name__.lower()
         ctrl = backend.stepsize_controller
         cfg["controller"] = (
-            _dataclass_fields(ctrl) if ctrl is not None else {"class": "ConstantStepSize"}
+            _controller_fields(ctrl) if ctrl is not None else {"class": "ConstantStepSize"}
         )
         cfg["adjoint"] = "diffrax default (RecursiveCheckpointAdjoint)"
     else:
@@ -1283,10 +1296,10 @@ def _l5_extra(points: dict[str, dict[str, float]], bm: Any, bm_truth: Any,
 
 
 def _p9_array_spelling_check(points: dict, data: dict, lls: np.ndarray, grads: np.ndarray,
-                             names: list[str]) -> dict[str, Any]:
+                             names: list[str], run_extra: dict | None = None) -> dict[str, Any]:
     """Self-check 4: one array site `rw_z` (Item spelling) equals the 15 scalar sites."""
     cm = p9m.build_model(summer4, "linear", array=True).compile()
-    bm = p9m.bayesian_model(summer4, cm, data["obs"], array=True)
+    bm = p9m.bayesian_model(summer4, cm, data["obs"], array=True, run_extra=run_extra)
     zn = [f"rw_z_{k:02d}" for k in range(1, p9m.N_KNOTS)]
     zi = [names.index(n) for n in zn]
     rep: dict[str, Any] = {"points": []}
@@ -1327,15 +1340,73 @@ _P9_CONSTANTS = (
 )
 
 
-def _p9_case(variant: str) -> Case:
-    name = f"P9_{variant}"
+def p9_jump_backend() -> Any:
+    """summer4's default solver for P9 (Tsit5, PID 1e-6 / 1e-9) with ``jump_ts`` at the 14
+    interior knots (``KNOT_TIMES[1:-1]``); summer4 v0.3.0a6 accepts it unchanged."""
+    from summer4.solvers.resolve import DEFAULT_ATOL, DEFAULT_RTOL
+
+    jumps = jnp.asarray(p9m.KNOT_TIMES[1:-1], dtype=jnp.float64)
+    return Diffrax(
+        diffrax.Tsit5(),
+        stepsize_controller=diffrax.PIDController(
+            rtol=DEFAULT_RTOL, atol=DEFAULT_ATOL, jump_ts=jumps
+        ),
+    )
+
+
+def _p9_jump_checks(arrays: dict, meta: dict, bm_truth: Any) -> dict[str, Any]:
+    """P9_linear_jumps self-checks (docs/specs/jump-times.md 6.4); raises on failure.
+
+    (1) the recorded controller carries ``jump_ts`` = the 14 interior knots; (2) summer4's L5
+    gradient error against ``TRUTH.L5.grad`` is at most 1e-4 at all three points on the effective
+    scale ``|g_i|_eff = max(|truth_i|, 1e-3 max|truth|)``; (3) the run's step counts are reported
+    (expected about 124 accepted / 17 rejected), as is the number of jumps crossed."""
+    run = meta["runs"][0]
+    ctrl = run["solver"]["controller"]
+    want = [float(t) for t in p9m.KNOT_TIMES[1:-1]]
+    if ctrl.get("class") != "PIDController" or ctrl.get("jump_ts") != want:
+        raise RuntimeError(f"P9_linear_jumps: controller jump_ts not recorded: {ctrl}")
+    grad, truth = arrays["L5.grad"], arrays["TRUTH.L5.grad"]
+    eff = np.maximum(np.abs(truth), 1e-3 * np.abs(truth).max(axis=1, keepdims=True))
+    err = np.abs(grad - truth) / eff
+    per_point = err.max(axis=1).tolist()
+    if max(per_point) > 1e-4:
+        raise RuntimeError(f"P9_linear_jumps: L5 gradient error {per_point} exceeds 1e-4")
+    steps = run["accepted_ts"]
+    bounds = np.asarray(arrays[steps["key"]])
+    # A jump J is crossed when a step ends at prevbefore(J) and the next starts at nextafter(J).
+    crossed = sum(
+        1 for j in want if np.any(bounds == np.nextafter(j, np.inf))
+    )
+    if crossed != len(want):
+        raise RuntimeError(f"P9_linear_jumps: only {crossed} of {len(want)} jumps crossed")
+    stats = run["stats"]
+    print(
+        f"P9_linear_jumps: accepted {stats['accepted']} rejected {stats['rejected']} "
+        f"jumps crossed {crossed}; L5 grad eff-scale error per point {per_point}"
+    )
+    return {
+        "accepted": stats["accepted"],
+        "rejected": stats["rejected"],
+        "jumps_crossed": crossed,
+        "l5_grad_eff_err_max_per_point": per_point,
+        "expected_steps_note": "about 124 accepted / 17 rejected (docs/specs/jump-times.md 6.4)",
+    }
+
+
+def _p9_case(variant: str, jumps: bool = False) -> Case:
+    name = f"P9_{variant}_jumps" if jumps else f"P9_{variant}"
+    backend = p9_jump_backend() if jumps else None
     smooth_mod = _p9_smooth_module() if variant == "smooth" else None
     data = _p9_data()
     cm = p9m.build_model(summer4, variant, smooth_mod=smooth_mod).compile()
     outputs = p9m.output_set(summer4)
     plan = p9m.save_plan(summer4, outputs, variant, smooth_mod)
     tp = p9m.true_params()
-    bm = p9m.bayesian_model(summer4, cm, data["obs"], outputs=outputs)
+    bm = p9m.bayesian_model(
+        summer4, cm, data["obs"], outputs=outputs,
+        run_extra={"solver": backend} if jumps else None,
+    )
     bm_truth = p9m.bayesian_model(
         summer4, cm, data["obs"], outputs=outputs,
         run_extra={"solver": truth_backend(np.arange(1.0, 210.0), 0.0, 210.0, for_grad=True)},
@@ -1370,10 +1441,16 @@ def _p9_case(variant: str) -> Case:
         spelling = None
         if variant == "linear":  # self-check 4
             spelling = _p9_array_spelling_check(
-                points, data, arrays["L5.log_likelihood"], arrays["L5.grad"], names
+                points, data, arrays["L5.log_likelihood"], arrays["L5.grad"], names,
+                run_extra={"solver": backend} if jumps else None,
             )
+        jump_report = None
+        if jumps:
+            jump_report = _p9_jump_checks(arrays, meta, bm_truth)
         meta["p9"] = {
             "variant": variant,
+            "jump_ts": list(p9m.KNOT_TIMES[1:-1]) if jumps else None,
+            "jump_run": jump_report,
             "constants": {k: _json(getattr(p9m, k)) for k in _P9_CONSTANTS},
             "BETA0_TRUE": p9m.beta0_for_r0(p9m.R0_TRUE),
             "R0_TRUE": p9m.R0_TRUE,
@@ -1396,7 +1473,8 @@ def _p9_case(variant: str) -> Case:
         f"SEIR x age(16), 16x16 mixing (normalize none), random-walk beta(t), {variant} "
         "interpolation of the log-rate between 16 knots; 3 NB2 targets by broad age group.",
         cm,
-        [RunSpec("main", tp, 0.0, 1.0, t1=210.0, plan=plan, outputs=outputs, grads=True)],
+        [RunSpec("main", tp, 0.0, 1.0, t1=210.0, solver=backend, plan=plan, outputs=outputs,
+                 grads=True)],
         extra,
         bm=bm,
         bm_truth=bm_truth,
@@ -1411,6 +1489,10 @@ def build_p9_smooth() -> Case:
     return _p9_case("smooth")
 
 
+def build_p9_linear_jumps() -> Case:
+    return _p9_case("linear", jumps=True)
+
+
 BUILDERS: dict[str, Callable[[], Case]] = {
     "P1": build_p1,
     "P2": build_p2,
@@ -1423,6 +1505,7 @@ BUILDERS: dict[str, Callable[[], Case]] = {
     "P7": build_p7,
     "P9_linear": build_p9_linear,
     "P9_smooth": build_p9_smooth,
+    "P9_linear_jumps": build_p9_linear_jumps,
 }
 
 

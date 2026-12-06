@@ -8,7 +8,10 @@ pub use summer4_parity::{prop, sel};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use summer4_model::{FlowEdges, SplitSpec, SplitValue};
+use summer4_expr::{Expr, Step};
+use summer4_model::{
+    CompileOptions, CompiledModel, EntryFlow, FlowEdges, FlowModel, SplitSpec, SplitValue,
+};
 use summer4_taxonomy::{Property, PropertyMap};
 
 /// `state` x `age`, stratified in place (`PropertyMap.from_property(state).stratify(age)`).
@@ -69,4 +72,13 @@ pub fn pairs(f: &FlowEdges) -> Vec<(u32, u32)> {
         .copied()
         .zip(f.dest_idx.as_ref().unwrap().iter().copied())
         .collect()
+}
+
+/// One compartment `Y` with a single entry flow of the given rate, compiled with the defaults.
+pub fn model_of(rate: Expr<Step>) -> CompiledModel {
+    let state = prop("state", &["Y"]);
+    let mut m = FlowModel::new(PropertyMap::from_property(&state));
+    m.add_flow(EntryFlow::new("in", sel(&state, "Y"), rate))
+        .unwrap();
+    m.compile(&CompileOptions::default()).unwrap()
 }

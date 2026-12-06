@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 use summer4_expr::{Expr, ParamPath, ParamValues, Run, param};
 use summer4_model::{End, RunSpec};
 use summer4_outputs::likelihood::{Aggregate, Likelihood, LogLikStatus, Scale};
@@ -25,7 +25,7 @@ use crate::convert::{array1, array2, f64_vec};
 use crate::errors::AsPyErr;
 use crate::expr::{PyExpr, node_of};
 use crate::model::{PyCompiledModel, param_values};
-use crate::outputs::{PyOutputSet, PySavePlan, quantity_of, solver_of, type_name};
+use crate::outputs::{PyOutputSet, PySavePlan, jumps_of, quantity_of, solver_of, type_name};
 
 fn pe<E: AsPyErr>(e: E) -> PyErr {
     e.into_pyerr()
@@ -301,8 +301,9 @@ type ForwardGradBatch<'py> = (
 
 /// Taped solves kept from `forward_taped_batch` for the `vjp_batch` that follows it.
 ///
-/// Memoisation keyed by the exact bits of `theta`: a taped solve is a pure function of `theta`,
-/// so a hit is always the right answer and a miss only costs a second solve. Oldest entries are
+/// Memoisation keyed by the exact bits of `theta`: a taped solve is a pure function of `theta`
+/// and the current step grid, so a hit is always the right answer while the grid is unchanged
+/// (freeze/clear clears the cache) and a miss only costs a second solve. Oldest entries are
 /// dropped first.
 struct TapeCache {
     cap: usize,
@@ -552,6 +553,73 @@ impl PyProblem {
         Ok((v, status_text(st), array1(py, g)?))
     }
 
+    /// Record a step grid from the adaptive solve at `theta` (shape `(n_free,)`), tolerances
+    /// scaled by `rtol_scale`, and use it for every later call; clears the tape cache. Returns
+    /// the number of steps. Errors as `ValueError`.
+    ///
+    /// Set or clear the grid only between sampler runs, never while a batch is in flight (rows
+    /// of one batch read the grid independently).
+    #[pyo3(signature = (theta, rtol_scale = 1.0))]
+    fn freeze_step_grid(
+        &self,
+        py: Python<'_>,
+        theta: PyReadonlyArray1<'_, f64>,
+        rtol_scale: f64,
+    ) -> PyResult<usize> {
+        let n = self.inner.n_free();
+        let arr = theta.as_array();
+        if arr.shape() != [n] {
+            return Err(PyValueError::new_err(format!(
+                "theta must have shape ({n},), got ({}).",
+                arr.shape()
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        let th: Vec<f64> = arr.iter().copied().collect();
+        let problem = self.inner;
+        let grid = py
+            .detach(move || problem.record_step_grid(&th, rtol_scale))
+            .map_err(pe)?;
+        let steps = grid.len();
+        self.inner.set_step_grid(Some(grid));
+        self.cache
+            .lock()
+            .expect("tape cache poisoned")
+            .entries
+            .clear();
+        Ok(steps)
+    }
+
+    /// Go back to the adaptive solver; clears the tape cache.
+    ///
+    /// Set or clear the grid only between sampler runs, never while a batch is in flight (rows
+    /// of one batch read the grid independently).
+    fn clear_step_grid(&self) {
+        self.inner.set_step_grid(None);
+        self.cache
+            .lock()
+            .expect("tape cache poisoned")
+            .entries
+            .clear();
+    }
+
+    /// `{"steps": int | None, "calls": int, "calls_over_tol": int, "max_err_norm": float}`.
+    fn step_grid_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = self.inner.grid_stats();
+        let d = PyDict::new(py);
+        match self.inner.step_grid() {
+            Some(g) => d.set_item("steps", g.len())?,
+            None => d.set_item("steps", py.None())?,
+        }
+        d.set_item("calls", stats.calls)?;
+        d.set_item("calls_over_tol", stats.calls_over_tol)?;
+        d.set_item("max_err_norm", stats.max_err_norm)?;
+        Ok(d)
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Problem(n_free={}, export='{}')",
@@ -580,7 +648,7 @@ fn free_paths(free: &Bound<'_, PyAny>) -> PyResult<Vec<ParamPath>> {
 #[pyfunction]
 #[pyo3(signature = (compiled, targets, *, t0, dt, t1=None, steps=None, solver=None, rtol=None,
                     atol=None, max_steps=None, outputs=None, save=None, fixed=None, y0=None,
-                    free=None, export="loglik", export_names=None, drop_unused_free=false))]
+                    free=None, export="loglik", export_names=None, drop_unused_free=false, jumps=None))]
 #[allow(clippy::too_many_arguments)]
 fn build_problem(
     py: Python<'_>,
@@ -602,6 +670,7 @@ fn build_problem(
     export: &str,
     export_names: Option<Vec<String>>,
     drop_unused_free: bool,
+    jumps: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyProblem> {
     if t1.is_some() == steps.is_some() {
         return Err(PyValueError::new_err("Provide exactly one of t1 or steps."));
@@ -616,6 +685,7 @@ fn build_problem(
         dt,
         solver: solver_of(solver, rtol, atol)?,
         max_steps,
+        jumps: jumps_of(jumps)?,
     };
     let set: Option<OutputSet> = match outputs.filter(|o| !o.is_none()) {
         Some(o) => Some(

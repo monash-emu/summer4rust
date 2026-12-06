@@ -71,6 +71,7 @@ pub(crate) fn kind_name(ins: &Instr) -> &'static str {
         Instr::PairGather { .. } => "PairGather",
         Instr::MaskSelect { .. } => "MaskSelect",
         Instr::MaskedScale { .. } => "MaskedScale",
+        Instr::MulChain { .. } => "MulChain",
         Instr::Interp { .. } => "Interp",
         Instr::TableInterp { .. } => "TableInterp",
         Instr::Lookup { .. } => "Lookup",
@@ -80,6 +81,9 @@ pub(crate) fn kind_name(ins: &Instr) -> &'static str {
         Instr::RowNormalize { .. } => "RowNormalize",
         Instr::DynSplit { .. } => "DynSplit",
         Instr::FlowMass { .. } => "FlowMass",
+        Instr::FlowAccum { .. } => "FlowAccum",
+        Instr::MatVecT { .. } => "MatVecT",
+        Instr::Transpose { .. } => "Transpose",
         Instr::InitY0 { .. } => "InitY0",
     }
 }
@@ -133,5 +137,72 @@ mod tests {
         assert_eq!((s[0].kind, s[0].fwd_calls, s[0].rev_calls), ("Zero", 1, 2));
         reset();
         assert!(snapshot().is_empty());
+    }
+
+    #[test]
+    fn fast_forward_and_reverse_record_one_call_per_instruction() {
+        use crate::tape::{InputKind, TapeBuilder};
+        let mut b = TapeBuilder::new();
+        let x = b.input(InputKind::State, 4);
+        let u = b.alloc(4);
+        b.push(Instr::Unary {
+            op: summer4_expr::UnaryOp::Exp,
+            x,
+            out: u,
+        });
+        let s = b.alloc(1);
+        b.push(Instr::Sum { x: u, out: s });
+        let w = b.alloc(4);
+        b.push(Instr::Binary {
+            op: BinaryOp::Mul,
+            a: u,
+            b: s,
+            out: w,
+        });
+        let t = b.finish();
+        assert!(t.fast_kernels);
+        reset();
+        let mut ws = t.new_ws::<f64>();
+        t.forward(&mut ws);
+        let mut adj = vec![0.0; ws.len()];
+        t.reverse(&ws, &mut adj);
+        let rows = snapshot();
+        let calls = |kind: &str| {
+            rows.iter()
+                .find(|r| r.kind == kind)
+                .map(|r| (r.fwd_calls, r.rev_calls))
+        };
+        assert_eq!(calls("Unary"), Some((1, 1)));
+        assert_eq!(calls("Sum"), Some((1, 1)));
+        assert_eq!(calls("Binary.Mul"), Some((1, 1)));
+        reset();
+    }
+
+    #[test]
+    fn new_kinds_have_names() {
+        let z = Slot { off: 0, len: 1 };
+        let fa = Instr::FlowAccum {
+            rate: z,
+            gather: None,
+            y: z,
+            weight: None,
+            minus: None,
+            plus: None,
+            dy: z,
+            mass: z,
+        };
+        assert_eq!(kind_name(&fa), "FlowAccum");
+        let mv = Instr::MatVecT {
+            m: z,
+            mt: z,
+            x: z,
+            k: 1,
+            out: z,
+        };
+        assert_eq!(kind_name(&mv), "MatVecT");
+        assert_eq!(
+            kind_name(&Instr::Transpose { m: z, k: 1, out: z }),
+            "Transpose"
+        );
     }
 }

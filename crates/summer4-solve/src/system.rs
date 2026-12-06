@@ -31,4 +31,23 @@ pub trait OdeVjp: OdeSystem {
         y_bar: &mut [f64],
         p_bar: &mut [f64],
     );
+
+    /// [`OdeVjp::rhs_vjp`] for a workspace that already holds the forward evaluation at
+    /// `(t, y)`: `ws` was last passed to [`OdeSystem::rhs`] with bitwise these `t` and `y`, and
+    /// since then only to `rhs_vjp_after_rhs` (any number of times). An implementation may then
+    /// skip its forward recomputation. The result must be bitwise what `rhs_vjp(ws, t, y, v, ..)`
+    /// would give. Both outputs are **added to**.
+    ///
+    /// The default calls `rhs_vjp` (recomputes), which is always correct.
+    fn rhs_vjp_after_rhs(
+        &self,
+        ws: &mut Self::Workspace,
+        t: f64,
+        y: &[f64],
+        v: &[f64],
+        y_bar: &mut [f64],
+        p_bar: &mut [f64],
+    ) {
+        self.rhs_vjp(ws, t, y, v, y_bar, p_bar)
+    }
 }

@@ -3,7 +3,7 @@
 //! parameters from `meta.json`.
 
 use summer4_expr::{NdArray, ParamPath, ParamValues};
-use summer4_model::{End, RunSpec, SolverChoice};
+use summer4_model::{End, Jumps, RunSpec, SolverChoice};
 
 use crate::equivalence::{Envelope, JaxError};
 use crate::npz::{Npz, get1};
@@ -67,7 +67,27 @@ pub fn run_params(run: &serde_json::Value) -> ParamValues {
         .collect()
 }
 
-/// The `RunSpec` and agreement envelope of an exported adaptive (Tsit5 + PID) run.
+/// The jump times summer4 passed to its controller for this run (`solver.controller.jump_ts`),
+/// or `None` when it had none (spec `docs/specs/jump-times.md` section 4.4).
+pub fn run_jump_ts(run: &serde_json::Value) -> Option<Vec<f64>> {
+    run["solver"]["controller"]["jump_ts"]
+        .as_array()
+        .map(|a| a.iter().map(|v| v.as_f64().unwrap()).collect())
+}
+
+/// The jump option a run compared with summer4's reference uses: exactly the jump times summer4
+/// used, so `Auto` when the reference's controller had `jump_ts` and `Off` otherwise (spec
+/// section 4.4).
+pub fn run_jumps(run: &serde_json::Value) -> Jumps {
+    if run_jump_ts(run).is_some() {
+        Jumps::Auto
+    } else {
+        Jumps::Off
+    }
+}
+
+/// The `RunSpec` and agreement envelope of an exported adaptive (Tsit5 + PID) run. `jumps` is
+/// [`run_jumps`].
 ///
 /// # Panics
 /// If the run is not a Tsit5 run with a PID controller.
@@ -85,6 +105,7 @@ pub fn tsit5_run(run: &serde_json::Value) -> (RunSpec, Envelope) {
             atol: Some(atol),
         },
         max_steps: None,
+        jumps: run_jumps(run),
     };
     (spec, Envelope::solver(rtol, atol))
 }

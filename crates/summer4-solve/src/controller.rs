@@ -30,6 +30,8 @@ pub(crate) struct Adapted {
     pub keep: bool,
     pub next_t0: f64,
     pub next_t1: f64,
+    /// The RMS error norm `adapt` used (see [`PidController::err_norm`]).
+    pub err: f64,
 }
 
 /// `jnp.clip(x, min, max)` = `minimum(maximum(x, min), max)`, NaN-propagating.
@@ -53,6 +55,26 @@ impl PidController {
         (t0 + dt0).min(t1)
     }
 
+    /// The RMS error norm `adapt` uses (NaN guard on `y1_candidate` included). `y_error` must
+    /// already have NaNs replaced by `inf`.
+    pub(crate) fn err_norm(&self, y0: &[f64], y1_candidate: &[f64], y_error: &[f64]) -> f64 {
+        // NaN guard: scale with y0 if the candidate has any NaN.
+        let nan = y1_candidate.iter().any(|v| v.is_nan());
+        let mut acc = 0.0;
+        for m in 0..y0.len() {
+            let y1m = if nan { y0[m] } else { y1_candidate[m] };
+            let scale = y0[m].abs().max(y1m.abs());
+            let q = y_error[m] / (self.atol + scale * self.rtol);
+            acc += q * q;
+        }
+        // RMS norm; a state of dimension 0 has error 0.
+        if y0.is_empty() {
+            0.0
+        } else {
+            (acc / y0.len() as f64).sqrt()
+        }
+    }
+
     /// diffrax `PIDController.adapt_step_size` with `error_order = solver.order() = 5` (Tsit5, the
     /// only method here with an error estimate; `AbstractSolver.error_order` returns `order()` for ODEs).
     ///
@@ -67,21 +89,7 @@ impl PidController {
         y_error: &[f64],
     ) -> Adapted {
         let prev_dt = t1 - t0;
-        // NaN guard: scale with y0 if the candidate has any NaN.
-        let nan = y1_candidate.iter().any(|v| v.is_nan());
-        let mut acc = 0.0;
-        for m in 0..y0.len() {
-            let y1m = if nan { y0[m] } else { y1_candidate[m] };
-            let scale = y0[m].abs().max(y1m.abs());
-            let q = y_error[m] / (self.atol + scale * self.rtol);
-            acc += q * q;
-        }
-        // RMS norm; a state of dimension 0 has error 0.
-        let err = if y0.is_empty() {
-            0.0
-        } else {
-            (acc / y0.len() as f64).sqrt()
-        };
+        let err = self.err_norm(y0, y1_candidate, y_error);
         let mut keep = err < 1.0; // strict
         if self.dtmin.is_some() {
             keep |= state.at_dtmin;
@@ -142,6 +150,7 @@ impl PidController {
             keep,
             next_t0,
             next_t1,
+            err,
         }
     }
 }
@@ -156,7 +165,7 @@ pub(crate) struct ConstantState {
 }
 
 /// `nextafter(x, +inf)` with diffrax's flush of zero to the smallest normal.
-fn next_up(x: f64) -> f64 {
+pub(crate) fn next_up(x: f64) -> f64 {
     if x == 0.0 {
         f64::MIN_POSITIVE
     } else {
@@ -165,7 +174,7 @@ fn next_up(x: f64) -> f64 {
 }
 
 /// `nextafter(x, -inf)` with diffrax's flush of zero to minus the smallest normal.
-fn next_down(x: f64) -> f64 {
+pub(crate) fn next_down(x: f64) -> f64 {
     if x == 0.0 {
         -f64::MIN_POSITIVE
     } else {
@@ -216,5 +225,55 @@ pub(crate) fn clip_to_end(tprev: f64, tnext: f64, t1: f64, floor: f64, keep: boo
         if keep { t1 } else { tprev + 0.5 * (t1 - tprev) }
     } else {
         tnext
+    }
+}
+
+/// diffrax `ClipStepSizeController`'s jump handling over a sorted `jump_ts` (`clip.py`).
+pub(crate) struct JumpClip<'a> {
+    ts: &'a [f64],
+}
+
+impl<'a> JumpClip<'a> {
+    /// Wrap a sorted (non-decreasing) list of jump times.
+    pub(crate) fn new(ts: &'a [f64]) -> Self {
+        Self { ts }
+    }
+
+    /// `ts` contains `x` (`==`, as `jnp.any(x == ts)`).
+    fn contains(&self, x: f64) -> bool {
+        let i = self.ts.partition_point(|&j| j < x);
+        i < self.ts.len() && self.ts[i] == x
+    }
+
+    /// `prev_float` of the first jump strictly after `t`, or `+inf` if none.
+    fn clip_before_next(&self, t: f64) -> f64 {
+        let i = self.ts.partition_point(|&j| j <= t);
+        match self.ts.get(i) {
+            Some(&j) => next_down(j),
+            None => f64::INFINITY,
+        }
+    }
+
+    /// `init`: the first proposed step end, clipped before the first jump after `t0`.
+    pub(crate) fn init(&self, t0: f64, proposed: f64) -> f64 {
+        proposed.min(self.clip_before_next(t0))
+    }
+
+    /// `adapt_step_size`, jump branch: returns `(next_t0, next_t1, made_jump)`.
+    pub(crate) fn adapt(&self, next_t0: f64, next_t1: f64) -> (f64, f64, bool) {
+        let na = next_up(next_t0);
+        let mj1 = self.contains(na);
+        let mj2 = self.contains(next_t0);
+        let mut t0n = next_t0;
+        if mj1 {
+            t0n = next_up(na);
+        }
+        // diffrax applies the `mj2` bump after the `mj1` one.
+        if mj2 {
+            t0n = na;
+        }
+        let t1n = next_t1.max(next_up(t0n));
+        let t1n = t1n.min(self.clip_before_next(t0n));
+        (t0n, t1n, mj1 || mj2)
     }
 }

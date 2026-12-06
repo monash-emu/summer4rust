@@ -26,6 +26,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use summer4_expr::cond::{CmpOp as CondCmp, CondNode};
 use summer4_expr::error::shape_repr;
+use summer4_expr::kernels::{apply_binary, apply_unary};
 use summer4_expr::kind::{FlowInfo, KindCtx, KindMemo, infer};
 use summer4_expr::registry::FnRef;
 use summer4_expr::{
@@ -37,11 +38,12 @@ use crate::adjust::Adjustment;
 use crate::error::ModelError;
 use crate::flow::{FlowEdges, FlowKind};
 use crate::init::InitialPopulation;
-use crate::model::ActualizedModel;
+use crate::model::{ActualizedModel, TapeOptions};
 use crate::save::{SaveLayout, SavePlan, SaveSlot, SaveTape};
 use crate::split::DynamicSplit;
 use crate::tape::{
-    CmpOp, CodeId, IdxId, InputKind, Instr, MaskId, Slot, TableId, Tape, TapeBuilder,
+    CmpOp, CodeId, FAST_KERNELS_MIN_LEN, FAST_KERNELS_MIN_STATES, IdxId, InputKind, Instr, MaskId,
+    Slot, TableId, Tape, TapeBuilder,
 };
 
 #[path = "lower_epi.rs"]
@@ -58,6 +60,8 @@ type Result<T> = std::result::Result<T, ModelError>;
 /// A [`TapeBuilder`] with common-subexpression elimination and interned pools.
 pub(crate) struct Em {
     pub(crate) tb: TapeBuilder,
+    /// Fold `Unary`/`Binary` whose operands are all constants (spec perf-phase-b.md section 5.1).
+    pub(crate) fold: bool,
     cse: HashMap<Vec<u64>, Vec<Slot>>,
     idx: HashMap<Box<[u32]>, IdxId>,
     codes: HashMap<Box<[i32]>, CodeId>,
@@ -74,6 +78,7 @@ impl Em {
     pub(crate) fn new() -> Self {
         Em {
             tb: TapeBuilder::new(),
+            fold: false,
             cse: HashMap::new(),
             idx: HashMap::new(),
             codes: HashMap::new(),
@@ -138,6 +143,12 @@ impl Em {
     }
 
     pub(crate) fn unary(&mut self, op: UnaryOp, x: Slot) -> Slot {
+        if self.fold
+            && let Some(xv) = self.tb.const_values(x).map(|v| v.to_vec())
+        {
+            let vals: Vec<f64> = xv.iter().map(|&a| apply_unary::<f64>(op, a)).collect();
+            return self.tb.constant(&vals);
+        }
         let mut key = vec![1, op as u64];
         key_slot(&mut key, x);
         self.one(key, |tb| {
@@ -148,6 +159,22 @@ impl Em {
     }
 
     pub(crate) fn binary(&mut self, op: BinaryOp, a: Slot, b: Slot) -> Slot {
+        if self.fold
+            && let (Some(av), Some(bv)) = (
+                self.tb.const_values(a).map(|v| v.to_vec()),
+                self.tb.const_values(b).map(|v| v.to_vec()),
+            )
+        {
+            let n = av.len().max(bv.len());
+            let vals: Vec<f64> = (0..n)
+                .map(|i| {
+                    let x = if av.len() == 1 { av[0] } else { av[i] };
+                    let y = if bv.len() == 1 { bv[0] } else { bv[i] };
+                    apply_binary::<f64>(op, x, y)
+                })
+                .collect();
+            return self.tb.constant(&vals);
+        }
         let mut key = vec![2, op as u64];
         key_slot(&mut key, a);
         key_slot(&mut key, b);
@@ -387,6 +414,33 @@ impl Em {
         out
     }
 
+    /// `FlowAccum` (never interned: each flow updates `dy` once).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flow_accum(
+        &mut self,
+        rate: Slot,
+        gather: Option<IdxId>,
+        y: Slot,
+        weight: Option<Slot>,
+        minus: Option<IdxId>,
+        plus: Option<IdxId>,
+        dy: Slot,
+        n: usize,
+    ) -> Slot {
+        let mass = self.tb.alloc(n);
+        self.tb.push(Instr::FlowAccum {
+            rate,
+            gather,
+            y,
+            weight,
+            minus,
+            plus,
+            dy,
+            mass,
+        });
+        mass
+    }
+
     /// `dy[idx] (+|-)= vals` (not interned).
     pub(crate) fn scatter_add(&mut self, dy: Slot, vals: Slot, idx: IdxId, neg: bool) {
         self.tb.push(Instr::ScatterAdd { dy, vals, idx, neg });
@@ -488,10 +542,20 @@ pub(crate) fn lower_model(
     params: &ParamLayout,
     init: Option<&InitialPopulation>,
     extras: Option<&LowerExtras<'_>>,
+    opts: TapeOptions,
 ) -> Result<Lowered> {
-    let first = Lowerer::new(am, params, init, extras, None).walk()?;
+    // Card A6: on tiny state spaces the fast interpreter falls back (see `tiny_fallback`), and
+    // fused one-element flows then cost a little more than the reference `FlowMass` + scatters.
+    // Keep the reference instruction stream so the default compile matches reference cost.
+    let mut opts = opts;
+    if am.pmap.size() < FAST_KERNELS_MIN_STATES {
+        opts.fuse_flows = false;
+        opts.matvec_transpose = false;
+        opts.fuse_mul_chains = false;
+    }
+    let first = Lowerer::new(am, params, init, extras, None, opts).walk()?;
     let n_h: usize = first.h_slots.iter().map(|s| s.n()).sum();
-    let second = Lowerer::new(am, params, init, extras, Some(n_h)).walk()?;
+    let second = Lowerer::new(am, params, init, extras, Some(n_h), opts).walk()?;
     debug_assert_eq!(first.h_slots, second.h_slots);
     Ok(second.into_lowered())
 }
@@ -516,6 +580,7 @@ struct Lowerer<'a> {
     mixing_checks: Vec<MixingCheck>,
     init: Option<&'a InitialPopulation>,
     extras: Option<&'a LowerExtras<'a>>,
+    opts: TapeOptions,
     // filled by `walk`
     n_step: usize,
     saves: IndexMap<Arc<str>, SaveSlot>,
@@ -559,29 +624,86 @@ impl<'a> Walked<'a> {
             y0: l.y0,
             closed: l.closed,
         };
-        let full = l.step.tb.finish();
+        let mut full = l.step.tb.finish();
+        full.fast_kernels = l.opts.fast_kernels;
+        // Card A6: on tiny workspaces the fast interpreter's per-instruction overhead loses to
+        // the reference (P7: ~0.70× with fast_kernels alone). Keep `fast_kernels` as requested
+        // (equivalence tests read it) and fall back only in the execution path.
+        full.tiny_fallback = l.opts.fast_kernels && full.layout.len < FAST_KERNELS_MIN_LEN;
+        full.activity_index = l.opts.activity_index;
+        full.matvec_blocked = l.opts.matvec_blocked;
+        let mut run = l.run.tb.finish();
+        run.fast_kernels = l.opts.fast_kernels;
+        run.tiny_fallback = l.opts.fast_kernels && run.layout.len < FAST_KERNELS_MIN_LEN;
+        run.activity_index = l.opts.activity_index;
+        run.matvec_blocked = l.opts.matvec_blocked;
+        // Card C2: fuse Mul / MaskSelect runs into MulChain on the step (and save) tape.
+        let (full, n_step) = if l.opts.fuse_mul_chains && full.takes_fast_path() {
+            let protected = protected_step_slots(&step_layout, &l.saves);
+            let boundary = if l.extras.is_some() {
+                l.n_step
+            } else {
+                full.instrs.len()
+            };
+            crate::tape::fuse_mul_chains(&full, &protected, boundary)
+        } else {
+            (full, l.n_step)
+        };
         let (step, save) = if l.extras.is_some() {
-            // The step tape is the save tape's prefix: same layout and pools, so one workspace
-            // serves both.
-            let mut step = full.clone();
-            step.instrs = full.instrs[..l.n_step].into();
+            // The step tape is taken before slicing so it is unchanged. Layout and pools stay
+            // shared, so one workspace serves both.
+            let step = full.prefix(n_step);
             let width = l.saves.values().map(|s| s.width).sum();
+            let save_tape = if l.opts.slice_save_tape {
+                let keep: Vec<Slot> = l.saves.values().map(|s| s.slot).collect();
+                full.slice_to(&keep)
+            } else {
+                full
+            };
             let layout = SaveLayout {
                 requests: l.saves,
                 width,
             };
-            (step, Some(SaveTape { tape: full, layout }))
+            (
+                step,
+                Some(SaveTape {
+                    tape: save_tape,
+                    layout,
+                }),
+            )
         } else {
             (full, None)
         };
         Lowered {
-            run: l.run.tb.finish(),
+            run,
             step,
             run_layout,
             step_layout,
             save,
         }
     }
+}
+
+/// Every step-workspace slot read from outside the step and save tapes: `dy`, the flow masses,
+/// the captures, the mixing checks' matrices and populations, and the save requests.
+fn protected_step_slots(step: &StepLayout, saves: &IndexMap<Arc<str>, SaveSlot>) -> Vec<Slot> {
+    let mut out = Vec::with_capacity(
+        1 + step.mass.len() + step.captures.len() + 2 * step.mixing_checks.len() + saves.len(),
+    );
+    out.push(step.dy);
+    out.extend(step.mass.iter().copied());
+    out.extend(step.captures.values().map(|(_, s)| *s));
+    for c in &step.mixing_checks {
+        out.push(c.matrix);
+        out.push(c.population);
+    }
+    out.extend(saves.values().map(|s| s.slot));
+    out
+}
+
+/// Whether `ids` is `0..n` (a gather by it is a copy).
+fn is_identity(ids: &[u32], n: usize) -> bool {
+    ids.len() == n && ids.iter().enumerate().all(|(i, &g)| g as usize == i)
 }
 
 fn gather_of(fe: &FlowEdges) -> &[u32] {
@@ -608,9 +730,12 @@ impl<'a> Lowerer<'a> {
         init: Option<&'a InitialPopulation>,
         extras: Option<&'a LowerExtras<'a>>,
         h_total: Option<usize>,
+        opts: TapeOptions,
     ) -> Self {
         let mut run = Em::new();
         let mut step = Em::new();
+        run.fold = opts.fold_constants;
+        step.fold = opts.fold_constants;
         let p_slot = run.tb.input(InputKind::Params, params.len());
         let t_slot = step.tb.input(InputKind::Time, 1);
         let y_slot = step.tb.input(InputKind::State, am.pmap.size());
@@ -633,6 +758,7 @@ impl<'a> Lowerer<'a> {
             mixing_checks: Vec::new(),
             init,
             extras,
+            opts,
             n_step: 0,
             saves: IndexMap::new(),
             closed: Vec::new(),
@@ -1031,6 +1157,9 @@ impl<'a> Lowerer<'a> {
                     ids.push(c as u32);
                 }
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(&ids, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(&ids);
                 Ok(self.step.gather(x, idx, ids.len()))
             }
@@ -1050,11 +1179,17 @@ impl<'a> Lowerer<'a> {
             Kind::Scalar => Ok(self.step_slot(v)),
             Kind::PerCompartment => {
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(gather, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(gather);
                 Ok(self.step.gather(x, idx, gather.len()))
             }
             Kind::Array(s) if s.len() == 1 && s[0] == n => {
                 let x = self.step_slot(v);
+                if self.opts.elide_identity_gather && is_identity(gather, x.n()) {
+                    return Ok(x);
+                }
                 let idx = self.step.idx_pool(gather);
                 Ok(self.step.gather(x, idx, gather.len()))
             }
@@ -1151,8 +1286,21 @@ impl<'a> Lowerer<'a> {
                 }
                 Adjustment::Overwrite { value, .. } => self.align_node(value.node(), fe)?,
                 Adjustment::Multiply { value, .. } => {
-                    let v = self.align_node(value.node(), fe)?;
-                    self.step.binary(BinaryOp::Mul, prev, v)
+                    let v = self.lower(value.node())?;
+                    if self.opts.fold_constants
+                        && let (Some(k), Some(m)) = (&v.konst, mask)
+                        && v.kind == Kind::Scalar
+                        && k[0].is_finite()
+                        && prev.n() == m.len()
+                    {
+                        let c = k[0];
+                        let f: Vec<f64> = m.iter().map(|&on| if on { c } else { 1.0 }).collect();
+                        let fs = self.step.tb.constant(&f);
+                        prev = self.step.binary(BinaryOp::Mul, prev, fs);
+                        continue;
+                    }
+                    let aligned = self.align(&v, fe)?;
+                    self.step.binary(BinaryOp::Mul, prev, aligned)
                 }
             };
             prev = match mask {
@@ -1168,6 +1316,9 @@ impl<'a> Lowerer<'a> {
 
     fn walk(mut self) -> Result<Walked<'a>> {
         let am = self.am;
+        let fuse = self.opts.fuse_flows;
+        // Fused flows: `dy` is zeroed first and each flow's `FlowAccum` updates it.
+        let fused_dy = fuse.then(|| self.step.zero(am.pmap.size()));
         // Per flow: rate, scale, adjustments, weight, mass.
         for fe in &am.flows {
             let e = fe.n_edges();
@@ -1178,6 +1329,41 @@ impl<'a> Lowerer<'a> {
                 rate = self.step.binary(BinaryOp::Mul, rate, sc);
             }
             rate = self.apply_adjustments(rate, fe)?;
+            if let Some(dy) = fused_dy {
+                let weight = match &fe.dynamic_split {
+                    Some(d) => {
+                        let static_w = self.step.tb.constant(&fe.weight);
+                        Some(self.dyn_weight(fe, d, static_w)?)
+                    }
+                    None if fe.weight.iter().all(|w| *w == 1.0) => None,
+                    None => Some(self.step.tb.constant(&fe.weight)),
+                };
+                let gather = if fe.kind == FlowKind::Entry || fe.absolute {
+                    None
+                } else {
+                    let rows = fe.src_idx.as_deref().expect("source rows");
+                    Some(self.step.idx_pool(rows))
+                };
+                let (src, dest) = (fe.src_idx.as_deref(), fe.dest_idx.as_deref());
+                let minus = match (fe.kind, src) {
+                    (FlowKind::Transition | FlowKind::Exit, Some(rows)) => {
+                        Some(self.step.idx_pool(rows))
+                    }
+                    _ => None,
+                };
+                let plus = match (fe.kind, dest) {
+                    (FlowKind::Transition | FlowKind::Entry, Some(rows)) => {
+                        Some(self.step.idx_pool(rows))
+                    }
+                    _ => None,
+                };
+                let y = self.y_slot;
+                let mass = self
+                    .step
+                    .flow_accum(rate, gather, y, weight, minus, plus, dy, e);
+                self.mass.push(mass);
+                continue;
+            }
             let static_w = self.step.tb.constant(&fe.weight);
             let weight = match &fe.dynamic_split {
                 Some(d) => self.dyn_weight(fe, d, static_w)?,
@@ -1199,8 +1385,11 @@ impl<'a> Lowerer<'a> {
         }
 
         // dy: zero, then every flow's scatter-adds in topological order.
-        let dy = self.step.zero(am.pmap.size());
+        let dy = fused_dy.unwrap_or_else(|| self.step.zero(am.pmap.size()));
         for (fe, &mass) in am.flows.iter().zip(&self.mass) {
+            if fuse {
+                break;
+            }
             let (src, dest) = (fe.src_idx.as_deref(), fe.dest_idx.as_deref());
             if let (FlowKind::Transition | FlowKind::Exit, Some(rows)) = (fe.kind, src) {
                 let idx = self.step.idx_pool(rows);

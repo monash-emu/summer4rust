@@ -168,3 +168,87 @@ pub fn check(tape: &Tape, ins: &[In], outs: &[Slot], fd: bool, seed: u64) {
         }
     }
 }
+
+/// Run `tape` with `fast_kernels` on and off from the same inputs and assert exact equality of
+/// every workspace element (forward, `f64` and `Dual64` with a random tangent), then seed a random
+/// adjoint on every active non-input slot and assert exact equality of the adjoint on every
+/// active slot after `reverse`. Three input draws from `seed`.
+pub fn assert_fast_matches_reference(tape: &Tape, ins: &[In], seed: u64) {
+    let mut fast = tape.clone();
+    fast.fast_kernels = true;
+    let mut refr = tape.clone();
+    refr.fast_kernels = false;
+    let mut rng = Rng(seed | 1);
+    let is_input = |e: usize| {
+        tape.layout
+            .inputs
+            .iter()
+            .any(|(_, s)| s.range().contains(&e))
+    };
+    for draw in 0..3 {
+        let vals: Vec<Vec<f64>> = ins
+            .iter()
+            .map(|i| {
+                i.centre
+                    .iter()
+                    .map(|c| c + i.radius * (2.0 * rng.next() - 1.0))
+                    .collect()
+            })
+            .collect();
+        let wf = run_f64(&fast, ins, &vals);
+        let wr = run_f64(&refr, ins, &vals);
+        for (e, (a, b)) in wf.iter().zip(&wr).enumerate() {
+            assert!(
+                same_bits(*a, *b),
+                "draw {draw}: f64 ws[{e}] fast {a} ref {b}"
+            );
+        }
+        // Dual forward with a random tangent.
+        let u: Vec<Vec<f64>> = ins
+            .iter()
+            .map(|i| (0..i.slot.n()).map(|_| 2.0 * rng.next() - 1.0).collect())
+            .collect();
+        let mut df = fast.new_ws::<Dual64>();
+        let mut dr = refr.new_ws::<Dual64>();
+        for ((inp, v), uu) in ins.iter().zip(&vals).zip(&u) {
+            for i in 0..v.len() {
+                df[inp.slot.at(i)] = Dual64::new(v[i], uu[i]);
+                dr[inp.slot.at(i)] = Dual64::new(v[i], uu[i]);
+            }
+        }
+        fast.forward(&mut df);
+        refr.forward(&mut dr);
+        for (e, (a, b)) in df.iter().zip(&dr).enumerate() {
+            assert!(
+                same_bits(a.re, b.re) && same_bits(a.eps, b.eps),
+                "draw {draw}: dual ws[{e}] fast ({}, {}) ref ({}, {})",
+                a.re,
+                a.eps,
+                b.re,
+                b.eps
+            );
+        }
+        // Reverse with a random adjoint on every active non-input slot.
+        let mut af = vec![0.0; wf.len()];
+        let mut ar = vec![0.0; wf.len()];
+        for e in 0..wf.len() {
+            if tape.info.slot_active[e] && !is_input(e) {
+                let v = 2.0 * rng.next() - 1.0;
+                af[e] = v;
+                ar[e] = v;
+            }
+        }
+        fast.reverse(&wf, &mut af);
+        refr.reverse(&wr, &mut ar);
+        for e in 0..wf.len() {
+            if tape.info.slot_active[e] {
+                assert!(
+                    same_bits(af[e], ar[e]),
+                    "draw {draw}: adj[{e}] fast {} ref {}",
+                    af[e],
+                    ar[e]
+                );
+            }
+        }
+    }
+}

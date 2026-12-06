@@ -1,13 +1,14 @@
-//! Forward interpreter, generic over [`Scalar`] (spec §5.0-§5.13). Never allocates.
+//! Forward interpreter entry points, generic over [`Scalar`] (spec §5.0-§5.13): `Tape::forward`
+//! dispatches between the fast kernels and the reference interpreter (`reference.rs`). Never
+//! allocates.
 
-use summer4_expr::Scalar;
 use summer4_expr::kernels::{apply_binary, apply_unary};
+use summer4_expr::{BinaryOp, Scalar, UnaryOp};
 
-use super::hermite;
-use super::init_kernel;
-use super::instr::{CmpOp, Instr, MAX_CALL_ARGS};
-use super::interp;
-use super::plan::{Slot, Tape};
+use super::instr::{CmpOp, Instr};
+use super::matvec;
+use super::plan::{Run, Tape};
+use super::slices::{Arg, arg, arg_ro, split_out, split_rw};
 
 /// `a / b` with an exact primal (`f64` division): num-dual's `/` multiplies by a reciprocal,
 /// which can differ from `f64` division in the last bit.
@@ -39,155 +40,309 @@ pub(crate) fn lookup_row(index: f64, rows: usize, clamp: bool) -> Option<usize> 
     (0..rows).contains(&j).then_some(j as usize)
 }
 
+/// Element `i` of an operand.
+#[inline(always)]
+fn at<S: Copy>(a: &Arg<'_, S>, i: usize) -> S {
+    match a {
+        Arg::Full(v) => v[i],
+        Arg::Splat(s) => *s,
+    }
+}
+
+/// An operand over `n` elements from a bare slice (`Splat` for a single value with `n > 1`).
+#[inline(always)]
+fn arg_of<S: Copy>(v: &[S], n: usize) -> Arg<'_, S> {
+    if v.len() == 1 && n > 1 {
+        Arg::Splat(v[0])
+    } else {
+        Arg::Full(v)
+    }
+}
+
+/// `out[i] = f(a_i, b_i)`, with the four `Full`/`Splat` combinations as separate loops.
+#[inline(always)]
+fn zip2<S: Scalar>(a: Arg<'_, S>, b: Arg<'_, S>, out: &mut [S], f: impl Fn(S, S) -> S) {
+    match (a, b) {
+        (Arg::Full(a), Arg::Full(b)) => {
+            for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+                *o = f(x, y);
+            }
+        }
+        (Arg::Full(a), Arg::Splat(y)) => {
+            for (o, &x) in out.iter_mut().zip(a) {
+                *o = f(x, y);
+            }
+        }
+        (Arg::Splat(x), Arg::Full(b)) => {
+            for (o, &y) in out.iter_mut().zip(b) {
+                *o = f(x, y);
+            }
+        }
+        (Arg::Splat(x), Arg::Splat(y)) => out.fill(f(x, y)),
+    }
+}
+
+#[inline(always)]
+fn map1<S: Scalar>(x: &[S], out: &mut [S], f: impl Fn(S) -> S) {
+    for (o, &v) in out.iter_mut().zip(x) {
+        *o = f(v);
+    }
+}
+
+/// The op is matched outside the loops and passed as a literal inside them, so the compiler folds
+/// each arm (and drops the unused partials in the `f64` forward).
+fn binary_fast<S: Scalar>(op: BinaryOp, a: Arg<'_, S>, b: Arg<'_, S>, out: &mut [S]) {
+    match op {
+        BinaryOp::Add => zip2(a, b, out, |x, y| x + y),
+        BinaryOp::Sub => zip2(a, b, out, |x, y| x - y),
+        BinaryOp::Mul => zip2(a, b, out, |x, y| x * y),
+        BinaryOp::Div => zip2(a, b, out, |x, y| apply_binary(BinaryOp::Div, x, y)),
+        BinaryOp::Pow => zip2(a, b, out, |x, y| apply_binary(BinaryOp::Pow, x, y)),
+        BinaryOp::Maximum => zip2(a, b, out, |x, y| apply_binary(BinaryOp::Maximum, x, y)),
+        BinaryOp::Minimum => zip2(a, b, out, |x, y| apply_binary(BinaryOp::Minimum, x, y)),
+    }
+}
+
+fn unary_fast<S: Scalar>(op: UnaryOp, x: &[S], out: &mut [S]) {
+    match op {
+        UnaryOp::Neg => map1(x, out, |v| apply_unary(UnaryOp::Neg, v)),
+        UnaryOp::Exp => map1(x, out, |v| apply_unary(UnaryOp::Exp, v)),
+        UnaryOp::Log => map1(x, out, |v| apply_unary(UnaryOp::Log, v)),
+        UnaryOp::Abs => map1(x, out, |v| apply_unary(UnaryOp::Abs, v)),
+        UnaryOp::Tanh => map1(x, out, |v| apply_unary(UnaryOp::Tanh, v)),
+        UnaryOp::Sqrt => map1(x, out, |v| apply_unary(UnaryOp::Sqrt, v)),
+        UnaryOp::Floor => map1(x, out, |v| apply_unary(UnaryOp::Floor, v)),
+        UnaryOp::Sin => map1(x, out, |v| apply_unary(UnaryOp::Sin, v)),
+        UnaryOp::Cos => map1(x, out, |v| apply_unary(UnaryOp::Cos, v)),
+    }
+}
+
+// `d = d - x` (not `-=`) keeps the reference arm's exact expression for every `Scalar`.
+#[allow(clippy::assign_op_pattern)]
+/// `dy[idx[k]] -= vals[k]` (`neg`) or `+= vals[k]` in ascending `k`; per run when `runs` is
+/// present (a run's targets are distinct and runs ascend, so every target accumulates in the
+/// reference's order).
+fn scatter<S: Scalar>(
+    dy: &mut [S],
+    vals: Arg<'_, S>,
+    idx: &[u32],
+    runs: Option<&[Run]>,
+    neg: bool,
+) {
+    match (runs, vals) {
+        (Some(runs), Arg::Full(v)) => {
+            for r in runs {
+                let (k0, j0, len) = (r.k0 as usize, r.j0 as usize, r.len as usize);
+                let d = &mut dy[j0..j0 + len];
+                let v = &v[k0..k0 + len];
+                if neg {
+                    for (d, &x) in d.iter_mut().zip(v) {
+                        *d = *d - x;
+                    }
+                } else {
+                    for (d, &x) in d.iter_mut().zip(v) {
+                        *d += x;
+                    }
+                }
+            }
+        }
+        (Some(runs), Arg::Splat(x)) => {
+            for r in runs {
+                let d = &mut dy[r.j0 as usize..(r.j0 + r.len) as usize];
+                if neg {
+                    for d in d.iter_mut() {
+                        *d = *d - x;
+                    }
+                } else {
+                    for d in d.iter_mut() {
+                        *d += x;
+                    }
+                }
+            }
+        }
+        (None, vals) => {
+            for (k, &j) in idx.iter().enumerate() {
+                let v = at(&vals, k);
+                let d = &mut dy[j as usize];
+                if neg {
+                    *d = *d - v;
+                } else {
+                    *d += v;
+                }
+            }
+        }
+    }
+}
+
+/// The gather source of a flow: index array, its runs, and `y`.
+type Gather<'a, S> = (&'a [u32], Option<&'a [Run]>, &'a [S]);
+
+#[allow(clippy::assign_op_pattern)]
+/// `mass[e] = rate_e * y[gather[e]]` (or `rate_e`), then `* weight_e` when present: the shared
+/// first steps of `FlowMass` and `FlowAccum`.
+fn flow_mass<S: Scalar>(
+    mass: &mut [S],
+    rate: Arg<'_, S>,
+    gather: Option<Gather<'_, S>>,
+    weight: Option<Arg<'_, S>>,
+) {
+    match gather {
+        Some((_, Some(runs), y)) => {
+            for r in runs {
+                let (k0, j0, len) = (r.k0 as usize, r.j0 as usize, r.len as usize);
+                let o = &mut mass[k0..k0 + len];
+                let yv = &y[j0..j0 + len];
+                match rate {
+                    Arg::Full(rv) => {
+                        for ((o, &r), &y) in o.iter_mut().zip(&rv[k0..k0 + len]).zip(yv) {
+                            *o = r * y;
+                        }
+                    }
+                    Arg::Splat(r) => {
+                        for (o, &y) in o.iter_mut().zip(yv) {
+                            *o = r * y;
+                        }
+                    }
+                }
+            }
+        }
+        Some((g, None, y)) => {
+            for (e, (o, &j)) in mass.iter_mut().zip(g).enumerate() {
+                *o = at(&rate, e) * y[j as usize];
+            }
+        }
+        None => match rate {
+            Arg::Full(rv) => mass.copy_from_slice(&rv[..mass.len()]),
+            Arg::Splat(r) => mass.fill(r),
+        },
+    }
+    match weight {
+        Some(Arg::Full(wv)) => {
+            for (o, &w) in mass.iter_mut().zip(wv) {
+                *o = *o * w;
+            }
+        }
+        Some(Arg::Splat(w)) => {
+            for o in mass.iter_mut() {
+                *o = *o * w;
+            }
+        }
+        None => {}
+    }
+}
+
 impl Tape {
-    /// Run the tape forward. Inputs must already be written into `ws` (see [`Tape::new_ws`]).
+    /// Run the tape forward (the fast interpreter when [`Tape::takes_fast_path`], else the
+    /// reference one). Inputs must already be written into `ws` (see [`Tape::new_ws`]). Both give
+    /// exactly the same values.
     pub fn forward<S: Scalar>(&self, ws: &mut [S]) {
-        for ins in self.instrs.iter() {
+        if !self.takes_fast_path() {
+            return self.forward_reference(ws);
+        }
+        for (i, ins) in self.instrs.iter().enumerate() {
             #[cfg(feature = "tape-profile")]
-            super::profile::timed(ins, false, || self.forward_one(ins, ws));
+            super::profile::timed(ins, false, || self.forward_one_fast(i, ins, ws));
             #[cfg(not(feature = "tape-profile"))]
-            self.forward_one(ins, ws);
+            self.forward_one_fast(i, ins, ws);
         }
     }
 
-    fn forward_one<S: Scalar>(&self, ins: &Instr, ws: &mut [S]) {
+    /// One instruction through the fast interpreter: slice kernels doing the same operations in
+    /// the same order as the reference arm, so the values are exactly equal. Instructions whose
+    /// slots break the layout invariant (`!info.fast_ok[i]`), and instructions without a fast
+    /// arm, run the reference arm.
+    fn forward_one_fast<S: Scalar>(&self, i: usize, ins: &Instr, ws: &mut [S]) {
+        if !self.info.fast_ok[i] {
+            return self.forward_one_ref(ins, ws);
+        }
         let p = &self.pools;
         match ins {
             Instr::Unary { op, x, out } => {
-                for i in 0..out.n() {
-                    ws[out.at(i)] = apply_unary(*op, ws[x.at(i)]);
-                }
+                let (lo, o) = split_out(ws, *out);
+                unary_fast(*op, &lo[x.range()], o);
             }
             Instr::Binary { op, a, b, out } => {
-                for i in 0..out.n() {
-                    ws[out.at(i)] = apply_binary(*op, ws[a.bi(i)], ws[b.bi(i)]);
-                }
-            }
-            Instr::CmpMask { op, a, b, out } => {
-                for i in 0..out.n() {
-                    let r = cmp(*op, ws[a.bi(i)].re(), ws[b.bi(i)].re());
-                    ws[out.at(i)] = S::cst(if r { 1.0 } else { 0.0 });
-                }
-            }
-            Instr::MaskAnd { a, b, out } => {
-                for i in 0..out.n() {
-                    let r = ws[a.bi(i)].re().min(ws[b.bi(i)].re());
-                    ws[out.at(i)] = S::cst(r);
-                }
-            }
-            Instr::MaskOr { a, b, out } => {
-                for i in 0..out.n() {
-                    let r = ws[a.bi(i)].re().max(ws[b.bi(i)].re());
-                    ws[out.at(i)] = S::cst(r);
-                }
-            }
-            Instr::MaskNot { x, out } => {
-                for i in 0..out.n() {
-                    ws[out.at(i)] = S::cst(1.0 - ws[x.bi(i)].re());
-                }
-            }
-            Instr::Where { c, a, b, out } => {
-                for i in 0..out.n() {
-                    let take_a = ws[c.bi(i)].re() != 0.0;
-                    ws[out.at(i)] = if take_a { ws[a.bi(i)] } else { ws[b.bi(i)] };
-                }
-            }
-            Instr::Call { f, args, outs, .. } => {
-                assert!(args.len() <= MAX_CALL_ARGS && outs.len() <= MAX_CALL_ARGS);
-                let first = outs.iter().map(|o| o.off).min().unwrap_or(0) as usize;
-                let (lo, mut hi) = ws.split_at_mut(first);
-                let mut a: [&[S]; MAX_CALL_ARGS] = [&[]; MAX_CALL_ARGS];
-                for (slot, dst) in args.iter().zip(a.iter_mut()) {
-                    *dst = &lo[slot.range()];
-                }
-                let mut o: [&mut [S]; MAX_CALL_ARGS] = std::array::from_fn(|_| &mut [][..]);
-                let mut base = first;
-                for (slot, dst) in outs.iter().zip(o.iter_mut()) {
-                    let skip = slot.off as usize - base;
-                    let (_, rest) = std::mem::take(&mut hi).split_at_mut(skip);
-                    let (mine, rest) = rest.split_at_mut(slot.n());
-                    *dst = mine;
-                    hi = rest;
-                    base = slot.range().end;
-                }
-                S::call_dyn(&**f, &a[..args.len()], &mut o[..outs.len()]);
+                let n = out.n();
+                let (lo, o) = split_out(ws, *out);
+                binary_fast(*op, arg(lo, *a, n), arg(lo, *b, n), o);
             }
             Instr::Copy { src, out } => {
-                for i in 0..out.n() {
-                    ws[out.at(i)] = ws[src.at(i)];
-                }
+                let (lo, o) = split_out(ws, *out);
+                let a = src.off as usize;
+                o.copy_from_slice(&lo[a..a + o.len()]);
             }
             Instr::Stack { xs, out } => {
-                let mut o = 0;
+                let (lo, o) = split_out(ws, *out);
+                let mut at = 0;
                 for x in xs.iter() {
-                    for i in 0..x.n() {
-                        ws[out.at(o + i)] = ws[x.at(i)];
-                    }
-                    o += x.n();
+                    o[at..at + x.n()].copy_from_slice(&lo[x.range()]);
+                    at += x.n();
                 }
             }
+            Instr::Zero { out } => ws[out.range()].fill(S::cst(0.0)),
             Instr::Gather { x, idx, out } => {
-                let idx = &p.idx[idx.0 as usize];
-                for (k, &j) in idx.iter().enumerate() {
-                    ws[out.at(k)] = ws[x.at(j as usize)];
+                let (lo, o) = split_out(ws, *out);
+                let xs = &lo[x.range()];
+                match p.runs(*idx) {
+                    Some(runs) => {
+                        for r in runs {
+                            let (k0, j0, len) = (r.k0 as usize, r.j0 as usize, r.len as usize);
+                            o[k0..k0 + len].copy_from_slice(&xs[j0..j0 + len]);
+                        }
+                    }
+                    None => {
+                        for (o, &j) in o.iter_mut().zip(p.idx[idx.0 as usize].iter()) {
+                            *o = xs[j as usize];
+                        }
+                    }
                 }
             }
             Instr::GatherSum { x, idx, out } => {
-                let idx = &p.idx[idx.0 as usize];
+                let (lo, o) = split_out(ws, *out);
+                let xs = &lo[x.range()];
                 let mut s = S::cst(0.0);
-                for &j in idx.iter() {
-                    s += ws[x.at(j as usize)];
+                for &j in p.idx[idx.0 as usize].iter() {
+                    s += xs[j as usize];
                 }
-                ws[out.at(0)] = s;
+                o[0] = s;
             }
             Instr::Sum { x, out } => {
+                let (lo, o) = split_out(ws, *out);
                 let mut s = S::cst(0.0);
-                for i in 0..x.n() {
-                    s += ws[x.at(i)];
+                for &v in &lo[x.range()] {
+                    s += v;
                 }
-                ws[out.at(0)] = s;
+                o[0] = s;
             }
             Instr::Mean { x, out } => {
+                let (lo, o) = split_out(ws, *out);
                 let mut s = S::cst(0.0);
-                for i in 0..x.n() {
-                    s += ws[x.at(i)];
+                for &v in &lo[x.range()] {
+                    s += v;
                 }
-                ws[out.at(0)] = sdiv(s, S::cst(x.n() as f64));
+                o[0] = sdiv(s, S::cst(x.n() as f64));
             }
             Instr::SegmentSum { x, ids, out } => {
-                let ids = &p.codes[ids.0 as usize];
-                for i in 0..out.n() {
-                    ws[out.at(i)] = S::cst(0.0);
-                }
-                for (k, &g) in ids.iter().enumerate() {
-                    if g >= 0 {
-                        let v = ws[x.bi(k)];
-                        ws[out.at(g as usize)] += v;
+                let ids_len = p.codes[ids.0 as usize].len();
+                match p.code_runs_of(*ids) {
+                    Some(runs) if x.n() == ids_len => {
+                        let (lo, o) = split_out(ws, *out);
+                        let xs = &lo[x.range()];
+                        o.fill(S::cst(0.0));
+                        for r in runs {
+                            let (k0, j0, len) = (r.k0 as usize, r.j0 as usize, r.len as usize);
+                            for (o, &v) in o[j0..j0 + len].iter_mut().zip(&xs[k0..k0 + len]) {
+                                *o += v;
+                            }
+                        }
                     }
+                    _ => self.forward_one_ref(ins, ws),
                 }
             }
             Instr::ScatterAdd { dy, vals, idx, neg } => {
-                let idx = &p.idx[idx.0 as usize];
-                for (k, &j) in idx.iter().enumerate() {
-                    let v = ws[vals.bi(k)];
-                    if *neg {
-                        ws[dy.at(j as usize)] = ws[dy.at(j as usize)] - v;
-                    } else {
-                        ws[dy.at(j as usize)] += v;
-                    }
-                }
-            }
-            Instr::Zero { out } => {
-                for i in 0..out.n() {
-                    ws[out.at(i)] = S::cst(0.0);
-                }
-            }
-            Instr::PairGather { m, k, dc, sc, out } => {
-                let dc = &p.idx[dc.0 as usize];
-                let sc = &p.idx[sc.0 as usize];
-                for e in 0..out.n() {
-                    ws[out.at(e)] = ws[m.at(dc[e] as usize * *k as usize + sc[e] as usize)];
-                }
+                let (ro, d, _) = split_rw(ws, *dy, None);
+                let ix = &p.idx[idx.0 as usize];
+                scatter(d, arg_ro(&ro, *vals, ix.len()), ix, p.runs(*idx), *neg);
             }
             Instr::MaskSelect {
                 mask,
@@ -196,149 +351,84 @@ impl Tape {
                 out,
             } => {
                 let mask = &p.masks[mask.0 as usize];
-                for (e, &m) in mask.iter().enumerate() {
-                    ws[out.at(e)] = if m { ws[new.bi(e)] } else { ws[prev.bi(e)] };
+                let n = mask.len();
+                let (lo, o) = split_out(ws, *out);
+                match (arg(lo, *new, n), arg(lo, *prev, n)) {
+                    (Arg::Full(a), Arg::Full(b)) => {
+                        for (((o, &m), &a), &b) in o.iter_mut().zip(mask.iter()).zip(a).zip(b) {
+                            *o = if m { a } else { b };
+                        }
+                    }
+                    (Arg::Full(a), Arg::Splat(b)) => {
+                        for ((o, &m), &a) in o.iter_mut().zip(mask.iter()).zip(a) {
+                            *o = if m { a } else { b };
+                        }
+                    }
+                    (Arg::Splat(a), Arg::Full(b)) => {
+                        for ((o, &m), &b) in o.iter_mut().zip(mask.iter()).zip(b) {
+                            *o = if m { a } else { b };
+                        }
+                    }
+                    (Arg::Splat(a), Arg::Splat(b)) => {
+                        for (o, &m) in o.iter_mut().zip(mask.iter()) {
+                            *o = if m { a } else { b };
+                        }
+                    }
                 }
             }
             Instr::MaskedScale { mask, x, s, out } => {
                 let mask = &p.masks[mask.0 as usize];
-                let s = ws[s.at(0)];
-                for (c, &m) in mask.iter().enumerate() {
-                    let v = ws[x.at(c)];
-                    ws[out.at(c)] = if m { v * s } else { v };
+                let (lo, o) = split_out(ws, *out);
+                let s = lo[s.off as usize];
+                for ((o, &m), &v) in o.iter_mut().zip(mask.iter()).zip(&lo[x.range()]) {
+                    *o = if m { v * s } else { v };
                 }
             }
-            Instr::Interp {
-                kind,
-                sharpness,
-                xp,
-                fp,
-                k,
+            Instr::MulChain {
                 x,
+                factors,
+                mids,
                 out,
             } => {
-                let xv = ws[x.at(0)];
-                // Read knots and write results through the same workspace: results go to a
-                // slot after the operands, so reads see unchanged values.
-                let (ro, wo) = ws.split_at_mut(out.off as usize);
-                interp::fwd(
-                    *kind,
-                    *sharpness,
-                    xp.n(),
-                    *k as usize,
-                    |i| ro[xp.at(i)],
-                    |i| ro[fp.at(i)],
-                    xv,
-                    |c, v| wo[c] = v,
-                );
-            }
-            Instr::TableInterp {
-                kind,
-                sharpness,
-                times,
-                table,
-                k,
-                x,
-                out,
-            } => {
-                let t = &p.tables[times.0 as usize];
-                let tab = &p.tables[table.0 as usize];
-                let xv = ws[x.at(0)];
-                let (_, wo) = ws.split_at_mut(out.off as usize);
-                interp::fwd(
-                    *kind,
-                    *sharpness,
-                    t.len(),
-                    *k as usize,
-                    |i| S::cst(t[i]),
-                    |i| S::cst(tab[i]),
-                    xv,
-                    |c, v| wo[c] = v,
-                );
-            }
-            Instr::KnotDerivs {
-                rule,
-                order,
-                xs,
-                ys,
-                out,
-            } => hermite::knot_derivs_fwd(&**rule, *order, *xs, *ys, *out, ws),
-            Instr::HermiteInterp {
-                order,
-                x,
-                xs,
-                ys,
-                d,
-                out,
-            } => hermite::interp_fwd(*order, *x, *xs, *ys, *d, *out, ws),
-            Instr::Lookup {
-                table,
-                rows,
-                row_len,
-                clamp,
-                index,
-                out,
-            } => {
-                let r = lookup_row(ws[index.at(0)].re(), *rows as usize, *clamp);
-                let rl = *row_len as usize;
-                for j in 0..rl {
-                    ws[out.at(j)] = match r {
-                        Some(i) => ws[table.at(i * rl + j)],
-                        None => S::cst(f64::NAN),
-                    };
-                }
-            }
-            Instr::MatVec { m, x, k, out } => {
-                let k = *k as usize;
-                for i in 0..k {
-                    let mut s = S::cst(0.0);
-                    for j in 0..k {
-                        s += ws[m.at(i * k + j)] * ws[x.at(j)];
-                    }
-                    ws[out.at(i)] = s;
-                }
-            }
-            Instr::RowNormalize { m, k, out } => {
-                let k = *k as usize;
-                for i in 0..k {
-                    let mut r = S::cst(0.0);
-                    for j in 0..k {
-                        r += ws[m.at(i * k + j)];
-                    }
-                    for j in 0..k {
-                        ws[out.at(i * k + j)] = sdiv(ws[m.at(i * k + j)], r);
-                    }
-                }
-            }
-            Instr::DynSplit {
-                static_w,
-                terms,
-                group,
-                n_groups,
-                singleton,
-                out,
-                aux,
-            } => {
-                let group = &p.idx[group.0 as usize];
-                let singleton = &p.masks[singleton.0 as usize];
-                for g in 0..*n_groups as usize {
-                    ws[aux.at(g)] = S::cst(0.0);
-                }
-                for e in 0..out.n() {
-                    let raw = dyn_raw(ws, p, *static_w, terms, e);
-                    ws[aux.at(group[e] as usize)] += raw;
-                }
-                for e in 0..out.n() {
-                    let st = ws[static_w.at(e)];
-                    ws[out.at(e)] = if singleton[e] {
-                        st
-                    } else {
-                        let tot = ws[aux.at(group[e] as usize)];
-                        if tot.re() > 0.0 {
-                            sdiv(dyn_raw(ws, p, *static_w, terms, e), tot)
-                        } else {
-                            S::cst(0.0)
+                let n = out.n();
+                let k_last = factors.len() - 1;
+                for (k, fac) in factors.iter().enumerate() {
+                    let src = if k == 0 { *x } else { mids[k - 1] };
+                    let dst = if k == k_last { *out } else { mids[k] };
+                    let (lo, o) = split_out(ws, dst);
+                    let pv = &lo[src.range()];
+                    let fa = arg(lo, fac.f, n);
+                    match fac.mask {
+                        None => binary_fast(BinaryOp::Mul, Arg::Full(pv), fa, o),
+                        Some(mid) => {
+                            let mask = &p.masks[mid.0 as usize];
+                            match fa {
+                                Arg::Full(fv) => {
+                                    for (((o, &m), &pe), &fe) in
+                                        o.iter_mut().zip(mask.iter()).zip(pv).zip(fv)
+                                    {
+                                        *o = if m { pe * fe } else { pe };
+                                    }
+                                }
+                                Arg::Splat(fs) => {
+                                    for ((o, &m), &pe) in o.iter_mut().zip(mask.iter()).zip(pv) {
+                                        *o = if m { pe * fs } else { pe };
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+            }
+            Instr::Where { c, a, b, out } => {
+                let n = out.n();
+                let (lo, o) = split_out(ws, *out);
+                let (c, a, b) = (arg(lo, *c, n), arg(lo, *a, n), arg(lo, *b, n));
+                for (i, o) in o.iter_mut().enumerate() {
+                    *o = if at(&c, i).re() != 0.0 {
+                        at(&a, i)
+                    } else {
+                        at(&b, i)
                     };
                 }
             }
@@ -349,52 +439,76 @@ impl Tape {
                 weight,
                 out,
             } => {
-                let src = src.map(|s| &p.idx[s.0 as usize]);
-                for e in 0..out.n() {
-                    let r = ws[rate.bi(e)];
-                    let c = match src {
-                        Some(s) => r * ws[y.at(s[e] as usize)],
-                        None => r,
-                    };
-                    ws[out.at(e)] = c * ws[weight.bi(e)];
+                let n = out.n();
+                let (lo, o) = split_out(ws, *out);
+                let gather = src.map(|s| (&p.idx[s.0 as usize][..], p.runs(s), &lo[y.range()]));
+                flow_mass(o, arg(lo, *rate, n), gather, Some(arg(lo, *weight, n)));
+            }
+            Instr::FlowAccum {
+                rate,
+                gather,
+                y,
+                weight,
+                minus,
+                plus,
+                dy,
+                mass,
+            } => {
+                let n = mass.n();
+                let (ro, d, m) = split_rw(ws, *dy, Some(*mass));
+                let g = gather.map(|s| (&p.idx[s.0 as usize][..], p.runs(s), ro.get(*y)));
+                flow_mass(
+                    m,
+                    arg_ro(&ro, *rate, n),
+                    g,
+                    weight.map(|w| arg_ro(&ro, w, n)),
+                );
+                if let Some(mi) = minus {
+                    let ix = &p.idx[mi.0 as usize];
+                    scatter(d, arg_of(m, ix.len()), ix, p.runs(*mi), true);
+                }
+                if let Some(pl) = plus {
+                    let ix = &p.idx[pl.0 as usize];
+                    scatter(d, arg_of(m, ix.len()), ix, p.runs(*pl), false);
                 }
             }
-            Instr::InitY0 {
-                plan,
-                bases,
-                tables,
-                out,
-                aux,
-            } => {
-                init_kernel::forward(&p.inits[plan.0 as usize], bases, tables, *aux, *out, ws);
+            Instr::MatVec { m, x, k, out } => {
+                let k = *k as usize;
+                let (lo, o) = split_out(ws, *out);
+                let (ms, xs) = (&lo[m.range()], &lo[x.range()]);
+                for (o, row) in o.iter_mut().zip(ms.chunks_exact(k)) {
+                    let mut s = S::cst(0.0);
+                    for (&a, &b) in row.iter().zip(xs) {
+                        s += a * b;
+                    }
+                    *o = s;
+                }
             }
+            Instr::MatVecT { mt, x, k, out, .. } => {
+                let k = *k as usize;
+                let (lo, o) = split_out(ws, *out);
+                let (mts, xs) = (&lo[mt.range()], &lo[x.range()]);
+                if self.matvec_blocked && matvec::matvec_t_fwd(mts, xs, o, k) {
+                    return;
+                }
+                o.fill(S::cst(0.0));
+                for (col, &xj) in mts.chunks_exact(k).zip(xs) {
+                    for (o, &c) in o.iter_mut().zip(col) {
+                        *o += c * xj;
+                    }
+                }
+            }
+            Instr::Transpose { m, k, out } => {
+                let k = *k as usize;
+                let (lo, o) = split_out(ws, *out);
+                let ms = &lo[m.range()];
+                for (i, row) in ms.chunks_exact(k).enumerate() {
+                    for (j, &v) in row.iter().enumerate() {
+                        o[j * k + i] = v;
+                    }
+                }
+            }
+            _ => self.forward_one_ref(ins, ws),
         }
-    }
-}
-
-/// `raw[e] = static[e] * term_0[e] * term_1[e] ...` of a `DynSplit` (left to right).
-fn dyn_raw<S: Scalar>(
-    ws: &[S],
-    p: &super::plan::Pools,
-    static_w: Slot,
-    terms: &[(Slot, super::plan::CodeId)],
-    e: usize,
-) -> S {
-    let mut factor: Option<S> = None;
-    for (table, codes) in terms {
-        let c = p.codes[codes.0 as usize][e];
-        let term = if c >= 0 {
-            ws[table.at(c as usize)]
-        } else {
-            S::cst(1.0)
-        };
-        factor = Some(match factor {
-            None => term,
-            Some(f) => f * term,
-        });
-    }
-    match factor {
-        Some(f) => ws[static_w.at(e)] * f,
-        None => ws[static_w.at(e)],
     }
 }

@@ -1,10 +1,91 @@
 //! Gradient checks shared by the lowering tests: `rhs_vjp` and `run_vjp` against dual-number
 //! JVPs (dot-product identity) and central finite differences.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use summer4_expr::scalar::Dual64;
 use summer4_expr::{ExtraParams, NdArray, ParamPath, ParamValues};
+use summer4_model::tape::{Instr, Slot};
 use summer4_model::{CompileOptions, CompiledModel, FlowModel};
 use summer4_solve::{OdeSystem, OdeVjp};
+
+/// One hoisted run-tape `Transpose` whose input and output are both `H` entries.
+///
+/// Derived from [`CompiledModel::run_tape`] and [`CompiledModel::run_layout`]: for each
+/// `Transpose { m, k, out }` where both `m` and `out` appear in `run_layout.h_slots`, the
+/// derived `H` range (`out`) is a deterministic transpose of the source range (`m`).
+#[derive(Clone, Debug)]
+struct HoistedTranspose {
+    /// Flat `H` index range of the transpose output.
+    derived: Range<usize>,
+    /// Flat `H` index range of the transpose input.
+    source: Range<usize>,
+    /// Matrix side (`k x k`).
+    k: usize,
+}
+
+/// Hoisted-transpose pairs reachable from the public compile API (no extra accessor).
+fn hoisted_transposes(cm: &CompiledModel) -> Vec<HoistedTranspose> {
+    let mut off_of: HashMap<Slot, usize> = HashMap::new();
+    let mut o = 0;
+    for s in &cm.run_layout().h_slots {
+        off_of.insert(*s, o);
+        o += s.n();
+    }
+    let mut out = Vec::new();
+    for instr in &cm.run_tape().instrs {
+        let Instr::Transpose { m, k, out: t_out } = instr else {
+            continue;
+        };
+        let (Some(&src), Some(&dst)) = (off_of.get(m), off_of.get(t_out)) else {
+            continue;
+        };
+        let n = m.n();
+        debug_assert_eq!(n, t_out.n());
+        debug_assert_eq!(n, (*k as usize) * (*k as usize));
+        out.push(HoistedTranspose {
+            derived: dst..dst + n,
+            source: src..src + n,
+            k: *k as usize,
+        });
+    }
+    out
+}
+
+/// `dst[j*k + i] = src[i*k + j]` for a square `k x k` row-major matrix.
+fn transpose_into(src: &[f64], k: usize, dst: &mut [f64]) {
+    debug_assert_eq!(src.len(), k * k);
+    debug_assert_eq!(dst.len(), k * k);
+    for i in 0..k {
+        for j in 0..k {
+            dst[j * k + i] = src[i * k + j];
+        }
+    }
+}
+
+/// Random `H` tangent with derived (hoisted-transpose) entries set to the transpose of their
+/// source tangents, in run-tape order so chains stay consistent.
+fn h_tangent(cm: &CompiledModel, rng: &mut Rng, pairs: &[HoistedTranspose]) -> Vec<f64> {
+    let mut uh = rng.vec(cm.n_h(), -1.0, 1.0);
+    for p in pairs {
+        let src = uh[p.source.clone()].to_vec();
+        transpose_into(&src, p.k, &mut uh[p.derived.clone()]);
+    }
+    uh
+}
+
+/// Flat `H` indices that are not free under a hoisted transpose (source or derived). Independent
+/// finite differences on them are not comparable to `h_bar` from `MatVecT` (adjoint on `m` only).
+fn constrained_h(n_h: usize, pairs: &[HoistedTranspose]) -> Vec<bool> {
+    let mut mark = vec![false; n_h];
+    for p in pairs {
+        for i in p.derived.clone().chain(p.source.clone()) {
+            mark[i] = true;
+        }
+    }
+    mark
+}
 
 pub struct Rng(pub u64);
 impl Rng {
@@ -73,6 +154,8 @@ pub fn check_rhs_vjp(c: &Case, what: &str) {
     let (n, n_h) = (cm.n_states(), cm.n_h());
     let mut rng = Rng(0x9E37_79B9);
     let v = rng.vec(n, -1.0, 1.0);
+    let pairs = hoisted_transposes(cm);
+    let constrained = constrained_h(n_h, &pairs);
 
     let mut ws = prep.workspace();
     let (mut y_bar, mut h_bar) = (vec![0.0; n], vec![0.0; n_h]);
@@ -95,8 +178,11 @@ pub fn check_rhs_vjp(c: &Case, what: &str) {
     }
 
     // Dot-product identity against the dual-number forward, in a few random directions.
+    // Derived H entries (hoisted run-tape Transpose of another H entry) get a consistent
+    // tangent: independent random uh would leave the manifold mt = transpose(m).
     for _ in 0..3 {
-        let (uy, uh) = (rng.vec(n, -1.0, 1.0), rng.vec(n_h, -1.0, 1.0));
+        let uy = rng.vec(n, -1.0, 1.0);
+        let uh = h_tangent(cm, &mut rng, &pairs);
         let yd: Vec<Dual64> =
             c.y.iter()
                 .zip(&uy)
@@ -126,7 +212,7 @@ pub fn check_rhs_vjp(c: &Case, what: &str) {
         );
     }
 
-    // Central finite differences of L = v . dy in every y_i and H_j.
+    // Central finite differences of L = v . dy in every y_i and free H_j.
     let loss = |y: &[f64], h: &[f64]| dot(&v, &dy_at(cm, c.t, y, h));
     let fd = |x0: f64| 1e-6 * x0.abs().max(1.0);
     for i in 0..n {
@@ -142,6 +228,9 @@ pub fn check_rhs_vjp(c: &Case, what: &str) {
         );
     }
     for j in 0..n_h {
+        if constrained[j] {
+            continue;
+        }
         let (mut hp, mut hm) = (prep.h().to_vec(), prep.h().to_vec());
         let d = fd(prep.h()[j]);
         hp[j] += d;

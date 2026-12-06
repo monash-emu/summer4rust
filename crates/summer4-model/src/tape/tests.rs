@@ -9,7 +9,8 @@ use summer4_expr::registry::DynFn;
 use summer4_expr::scalar::Dual64;
 use summer4_expr::{BinaryOp, ExprError, InterpKind, Kind, Scalar, UnaryOp};
 
-use super::testkit::{In, check, run_f64};
+use super::plan::{Run, code_runs, index_runs};
+use super::testkit::{In, assert_fast_matches_reference, check, run_f64};
 use super::*;
 
 fn state(b: &mut TapeBuilder, n: usize) -> Slot {
@@ -1259,4 +1260,528 @@ fn small_sir_step_tape() {
         111,
     );
     let _ = run_f64;
+}
+
+// ---------------------------------------------------------------- runs
+
+fn run(k0: u32, j0: u32, len: u32) -> Run {
+    Run { k0, j0, len }
+}
+
+#[test]
+fn index_runs_cases() {
+    // Too short.
+    assert!(index_runs(&[]).is_none());
+    assert!(index_runs(&[0, 1, 2, 3, 4, 5, 6]).is_none());
+    // One run.
+    let r = index_runs(&(3..13).collect::<Vec<u32>>()).unwrap();
+    assert_eq!(&*r, &[run(0, 3, 10)]);
+    // Several runs.
+    let v: Vec<u32> = (0..4).chain(10..14).chain(20..24).collect();
+    let r = index_runs(&v).unwrap();
+    assert_eq!(&*r, &[run(0, 0, 4), run(4, 10, 4), run(8, 20, 4)]);
+    // A repeat starts a new run.
+    let v: Vec<u32> = (0..4).chain(0..4).collect();
+    let r = index_runs(&v).unwrap();
+    assert_eq!(&*r, &[run(0, 0, 4), run(4, 0, 4)]);
+    // Descending: every element is its own run, so no decomposition.
+    assert!(index_runs(&[9, 8, 7, 6, 5, 4, 3, 2]).is_none());
+    // Threshold: at most len / 4 runs. 8 entries allow 2 runs, not 3.
+    assert!(index_runs(&[0, 1, 2, 3, 7, 8, 9, 10]).is_some());
+    assert!(index_runs(&[0, 1, 2, 5, 6, 7, 10, 11]).is_none());
+    // 12 entries allow 3 runs.
+    let v: Vec<u32> = (0..4).chain(10..14).chain(20..24).collect();
+    assert_eq!(v.len() / 4, 3);
+    assert!(index_runs(&v).is_some());
+}
+
+#[test]
+fn code_runs_cases() {
+    assert!(code_runs(&[]).is_none());
+    assert!(code_runs(&[0, 1, 2, 3, 4, 5, 6]).is_none());
+    let r = code_runs(&(0..10).collect::<Vec<i32>>()).unwrap();
+    assert_eq!(&*r, &[run(0, 0, 10)]);
+    // Negative entries are skipped and end the run they interrupt.
+    let v = vec![0, 1, 2, 3, -1, 4, 5, 6, 7];
+    let r = code_runs(&v).unwrap();
+    assert_eq!(&*r, &[run(0, 0, 4), run(5, 4, 4)]);
+    // Fewer than 8 non-negative entries: none, however long the array.
+    let v = vec![0, 1, 2, -1, -1, -1, -1, 3, 4, 5, 6, -1];
+    assert!(code_runs(&v).is_none());
+    // Repeats start a new run; descending stretches give no decomposition.
+    let v: Vec<i32> = (0..4).chain(0..4).collect();
+    assert_eq!(&*code_runs(&v).unwrap(), &[run(0, 0, 4), run(4, 0, 4)]);
+    assert!(code_runs(&[7, 6, 5, 4, 3, 2, 1, 0]).is_none());
+    // Threshold on the non-negative count: 8 allow 2 runs, not 3.
+    assert!(code_runs(&[0, 1, 2, 3, -1, 8, 9, 10, 11]).is_some());
+    assert!(code_runs(&[0, 1, 2, -1, 5, 6, 7, -1, 9, 10]).is_none());
+}
+
+#[test]
+fn builder_fills_run_pools() {
+    let mut b = TapeBuilder::new();
+    let i = b.idx((0..16).collect::<Vec<u32>>());
+    let short = b.idx(vec![0u32, 1]);
+    let c = b.codes((0..16).collect::<Vec<i32>>());
+    let t = b.finish();
+    assert_eq!(t.pools.runs(i), Some(&[run(0, 0, 16)][..]));
+    assert_eq!(t.pools.runs(short), None);
+    assert_eq!(t.pools.code_runs_of(c), Some(&[run(0, 0, 16)][..]));
+}
+
+// ---------------------------------------------------------------- analysis
+
+/// Inputs 0..3 (active), constants 3..6, then instructions with a mix of activity.
+fn activity_tape() -> Tape {
+    let mut b = TapeBuilder::new();
+    let x = state(&mut b, 3); // 0..3
+    let c = b.constant(&[2.0, 3.0, 4.0]); // 3..6
+    let cc = b.alloc(3); // 6..9
+    b.push(Instr::Binary {
+        op: BinaryOp::Mul,
+        a: c,
+        b: c,
+        out: cc,
+    });
+    let s = b.alloc(3); // 9..12
+    b.push(Instr::Binary {
+        op: BinaryOp::Add,
+        a: x,
+        b: cc,
+        out: s,
+    });
+    let u = b.alloc(3); // 12..15
+    b.push(Instr::Unary {
+        op: UnaryOp::Neg,
+        x,
+        out: u,
+    });
+    let m = b.alloc(3); // 15..18
+    b.push(Instr::CmpMask {
+        op: CmpOp::Gt,
+        a: x,
+        b: c,
+        out: m,
+    });
+    let dy = b.alloc(3); // 18..21
+    b.push(Instr::Zero { out: dy });
+    let idx = b.idx(vec![0u32, 1, 2]);
+    b.push(Instr::ScatterAdd {
+        dy,
+        vals: s,
+        idx,
+        neg: false,
+    });
+    b.finish()
+}
+
+#[test]
+fn analyse_activity() {
+    let t = activity_tape();
+    assert_eq!(
+        &*t.info.instr_active,
+        &[false, true, true, false, false, true]
+    );
+    let a = |s: Slot| t.slot_active(s);
+    assert!(a(Slot { off: 0, len: 3 }));
+    assert!(!a(Slot { off: 3, len: 6 })); // constants and the constant product
+    assert!(a(Slot { off: 9, len: 6 }));
+    assert!(!a(Slot { off: 15, len: 3 })); // mask output
+    // `dy` is zeroed by an inactive instruction and becomes active at its first active update.
+    assert!(a(Slot { off: 18, len: 3 }));
+    // Adjacent active elements merge into one range.
+    assert_eq!(&*t.info.active_ranges, &[(0, 3), (9, 15), (18, 21)]);
+    assert!(t.slow_instrs().is_empty());
+}
+
+#[test]
+fn analyse_mask_instructions_are_inactive() {
+    let mut b = TapeBuilder::new();
+    let x = state(&mut b, 2);
+    let y = state(&mut b, 2);
+    let m1 = b.alloc(2);
+    b.push(Instr::CmpMask {
+        op: CmpOp::Lt,
+        a: x,
+        b: y,
+        out: m1,
+    });
+    let m2 = b.alloc(2);
+    b.push(Instr::MaskNot { x: m1, out: m2 });
+    let m3 = b.alloc(2);
+    b.push(Instr::MaskAnd {
+        a: m1,
+        b: m2,
+        out: m3,
+    });
+    let m4 = b.alloc(2);
+    b.push(Instr::MaskOr {
+        a: m1,
+        b: m3,
+        out: m4,
+    });
+    let t = b.finish();
+    assert!(t.info.instr_active.iter().all(|a| !a));
+    assert!(!t.slot_active(m4));
+}
+
+#[test]
+fn analyse_fast_ok() {
+    // An operand above its output breaks the invariant.
+    let mut b = TapeBuilder::new();
+    let o = b.alloc(2);
+    let x = state(&mut b, 2);
+    b.push(Instr::Unary {
+        op: UnaryOp::Neg,
+        x,
+        out: o,
+    });
+    let t = b.finish();
+    assert_eq!(t.slow_instrs(), vec![0]);
+    assert!(!t.info.fast_ok[0]);
+
+    // `FlowAccum`: `dy` before `mass` is fine, after it is not.
+    for dy_first in [true, false] {
+        let mut b = TapeBuilder::new();
+        let rate = state(&mut b, 1);
+        let y = state(&mut b, 3);
+        let g = b.idx(vec![0u32, 1, 2]);
+        let (dy, mass) = if dy_first {
+            let dy = b.alloc(3);
+            (dy, b.alloc(3))
+        } else {
+            let mass = b.alloc(3);
+            (b.alloc(3), mass)
+        };
+        b.push(Instr::FlowAccum {
+            rate,
+            gather: Some(g),
+            y,
+            weight: None,
+            minus: Some(g),
+            plus: Some(g),
+            dy,
+            mass,
+        });
+        let t = b.finish();
+        assert_eq!(t.info.fast_ok[0], dy_first);
+    }
+
+    // `ScatterAdd` whose values overlap `dy` is not fast-ok.
+    let mut b = TapeBuilder::new();
+    let y = state(&mut b, 4);
+    let idx = b.idx(vec![0u32, 1]);
+    b.push(Instr::ScatterAdd {
+        dy: y,
+        vals: Slot { off: 1, len: 2 },
+        idx,
+        neg: false,
+    });
+    assert!(!b.finish().info.fast_ok[0]);
+}
+
+#[test]
+fn prefix_recomputes_info() {
+    let t = activity_tape();
+    let p = t.prefix(2);
+    assert_eq!(p.instrs.len(), 2);
+    assert_eq!(p.layout.len, t.layout.len);
+    assert_eq!(&*p.info.instr_active, &[false, true]);
+    // Only `s` has become active; the later outputs have not been written yet.
+    assert_eq!(&*p.info.active_ranges, &[(0, 3), (9, 12)]);
+    assert_eq!(p.fast_kernels, t.fast_kernels);
+}
+
+#[test]
+fn zero_active_adj_zeroes_active_ranges_only() {
+    let mut t = activity_tape();
+    assert!(t.takes_fast_path());
+    let mut adj = vec![1.0; t.layout.len];
+    t.zero_active_adj(&mut adj);
+    for (e, a) in adj.iter().enumerate() {
+        assert_eq!(*a == 0.0, t.info.slot_active[e], "element {e}");
+    }
+    t.fast_kernels = false;
+    let mut adj = vec![1.0; t.layout.len];
+    t.zero_active_adj(&mut adj);
+    assert!(adj.iter().all(|a| *a == 0.0));
+}
+
+#[test]
+fn tiny_fallback_forces_reference_path() {
+    let mut t = activity_tape();
+    assert!(t.takes_fast_path());
+    t.tiny_fallback = true;
+    assert!(!t.takes_fast_path());
+    let mut adj = vec![1.0; t.layout.len];
+    t.zero_active_adj(&mut adj);
+    assert!(adj.iter().all(|a| *a == 0.0));
+}
+
+#[test]
+fn fast_interpreter_matches_reference_on_the_activity_tape() {
+    let t = activity_tape();
+    assert_fast_matches_reference(&t, &[In::rand(Slot { off: 0, len: 3 }, 0.5, 2.0)], 5);
+}
+
+// ---------------------------------------------------------------- FlowAccum
+
+/// A `FlowAccum` tape and the equivalent `FlowMass` + `ScatterAdd`s tape, built over the same
+/// inputs (rate, y, weight at the same offsets). Returns both with their `(mass, dy)` slots.
+struct FlowPair {
+    accum: Tape,
+    split: Tape,
+    ins: Vec<In>,
+    accum_out: (Slot, Slot),
+    split_out: (Slot, Slot),
+}
+
+const E: usize = 3;
+
+fn flow_pair(
+    gather: bool,
+    weight: Option<usize>,
+    minus: bool,
+    plus: bool,
+    rate_len: usize,
+) -> FlowPair {
+    let build = |fused: bool| {
+        let mut b = TapeBuilder::new();
+        let rate = state(&mut b, rate_len);
+        let y = state(&mut b, 4);
+        let w = weight.map(|n| state(&mut b, n));
+        let g = gather.then(|| b.idx(vec![3u32, 0, 0]));
+        let mi = minus.then(|| b.idx(vec![0u32, 0, 2])); // repeated source rows
+        let pl = plus.then(|| b.idx(vec![1u32, 3, 1]));
+        let (mass, dy);
+        if fused {
+            dy = b.alloc(4);
+            b.push(Instr::Zero { out: dy });
+            mass = b.alloc(E);
+            b.push(Instr::FlowAccum {
+                rate,
+                gather: g,
+                y,
+                weight: w,
+                minus: mi,
+                plus: pl,
+                dy,
+                mass,
+            });
+        } else {
+            let weight = w.unwrap_or_else(|| b.constant(&[1.0; E]));
+            mass = b.alloc(E);
+            b.push(Instr::FlowMass {
+                rate,
+                src: g,
+                y,
+                weight,
+                out: mass,
+            });
+            dy = b.alloc(4);
+            b.push(Instr::Zero { out: dy });
+            if let Some(mi) = mi {
+                b.push(Instr::ScatterAdd {
+                    dy,
+                    vals: mass,
+                    idx: mi,
+                    neg: true,
+                });
+            }
+            if let Some(pl) = pl {
+                b.push(Instr::ScatterAdd {
+                    dy,
+                    vals: mass,
+                    idx: pl,
+                    neg: false,
+                });
+            }
+        }
+        let mut ins = vec![In::rand(rate, 0.5, 2.0), In::rand(y, 0.5, 2.0)];
+        if let Some(w) = w {
+            ins.push(In::rand(w, 0.5, 2.0));
+        }
+        (b.finish(), ins, (mass, dy))
+    };
+    let (accum, ins, accum_out) = build(true);
+    let (split, _, split_out) = build(false);
+    FlowPair {
+        accum,
+        split,
+        ins,
+        accum_out,
+        split_out,
+    }
+}
+
+fn bits_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn flow_cases() -> Vec<(bool, Option<usize>, bool, bool, usize)> {
+    let mut v = Vec::new();
+    for gather in [true, false] {
+        for weight in [None, Some(E), Some(1)] {
+            for minus in [true, false] {
+                for plus in [true, false] {
+                    for rate_len in [E, 1] {
+                        v.push((gather, weight, minus, plus, rate_len));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn flow_accum_equals_flow_mass_and_scatters() {
+    for (case, (gather, weight, minus, plus, rate_len)) in flow_cases().into_iter().enumerate() {
+        let fp = flow_pair(gather, weight, minus, plus, rate_len);
+        let mut rng = super::testkit::Rng(77 + case as u64);
+        for fast in [false, true] {
+            let mut accum = fp.accum.clone();
+            accum.fast_kernels = fast;
+            let mut split = fp.split.clone();
+            split.fast_kernels = fast;
+            let vals: Vec<Vec<f64>> = fp
+                .ins
+                .iter()
+                .map(|i| (0..i.slot.n()).map(|_| 0.5 + 1.5 * rng.next()).collect())
+                .collect();
+            let wa = run_f64(&accum, &fp.ins, &vals);
+            let ws = run_f64(&split, &fp.ins, &vals);
+            let (ma, da) = fp.accum_out;
+            let (ms, ds) = fp.split_out;
+            for i in 0..E {
+                assert!(bits_eq(wa[ma.at(i)], ws[ms.at(i)]), "case {case} mass {i}");
+            }
+            for i in 0..4 {
+                assert!(bits_eq(wa[da.at(i)], ws[ds.at(i)]), "case {case} dy {i}");
+            }
+            // Reverse: seed every output adjoint with the same random values.
+            let mut aa = vec![0.0; wa.len()];
+            let mut as_ = vec![0.0; ws.len()];
+            for i in 0..E {
+                let v = 2.0 * rng.next() - 1.0;
+                aa[ma.at(i)] = v;
+                as_[ms.at(i)] = v;
+            }
+            for i in 0..4 {
+                let v = 2.0 * rng.next() - 1.0;
+                aa[da.at(i)] = v;
+                as_[ds.at(i)] = v;
+            }
+            accum.reverse(&wa, &mut aa);
+            split.reverse(&ws, &mut as_);
+            for inp in &fp.ins {
+                for i in 0..inp.slot.n() {
+                    assert!(
+                        bits_eq(aa[inp.slot.at(i)], as_[inp.slot.at(i)]),
+                        "case {case} fast={fast} adjoint of input at {} + {i}: {} vs {}",
+                        inp.slot.off,
+                        aa[inp.slot.at(i)],
+                        as_[inp.slot.at(i)]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flow_accum_fd_dual_and_dot() {
+    for (case, (gather, weight, minus, plus, rate_len)) in flow_cases().into_iter().enumerate() {
+        let fp = flow_pair(gather, weight, minus, plus, rate_len);
+        let (m, d) = fp.accum_out;
+        check(&fp.accum, &fp.ins, &[m, d], true, 900 + case as u64);
+        assert_fast_matches_reference(&fp.accum, &fp.ins, 950 + case as u64);
+    }
+}
+
+// ---------------------------------------------------------------- MatVecT, Transpose
+
+#[test]
+fn mat_vec_t_and_transpose_equal_mat_vec() {
+    for k in [1usize, 2, 3, 5] {
+        let build = |transposed: bool| {
+            let mut b = TapeBuilder::new();
+            let m = state(&mut b, k * k);
+            let x = state(&mut b, k);
+            let out;
+            let mt;
+            if transposed {
+                mt = Some(b.alloc(k * k));
+                b.push(Instr::Transpose {
+                    m,
+                    k: k as u32,
+                    out: mt.unwrap(),
+                });
+                out = b.alloc(k);
+                b.push(Instr::MatVecT {
+                    m,
+                    mt: mt.unwrap(),
+                    x,
+                    k: k as u32,
+                    out,
+                });
+            } else {
+                mt = None;
+                out = b.alloc(k);
+                b.push(Instr::MatVec {
+                    m,
+                    x,
+                    k: k as u32,
+                    out,
+                });
+            }
+            (
+                b.finish(),
+                vec![In::rand(m, 0.2, 2.0), In::rand(x, 0.2, 2.0)],
+                out,
+                mt,
+            )
+        };
+        let (ta, ins, oa, mta) = build(true);
+        let (tb, _, ob, _) = build(false);
+        let mta = mta.unwrap();
+        let mut rng = super::testkit::Rng(31 + k as u64);
+        for fast in [false, true] {
+            let (mut ta, mut tb) = (ta.clone(), tb.clone());
+            ta.fast_kernels = fast;
+            tb.fast_kernels = fast;
+            let vals: Vec<Vec<f64>> = ins
+                .iter()
+                .map(|i| (0..i.slot.n()).map(|_| 0.2 + 1.8 * rng.next()).collect())
+                .collect();
+            let wa = run_f64(&ta, &ins, &vals);
+            let wb = run_f64(&tb, &ins, &vals);
+            for i in 0..k {
+                assert!(bits_eq(wa[oa.at(i)], wb[ob.at(i)]), "k={k} out {i}");
+                for j in 0..k {
+                    assert_eq!(wa[mta.at(j * k + i)], vals[0][i * k + j], "transpose");
+                }
+            }
+            let mut aa = vec![0.0; wa.len()];
+            let mut ab = vec![0.0; wb.len()];
+            for i in 0..k {
+                let v = 2.0 * rng.next() - 1.0;
+                aa[oa.at(i)] = v;
+                ab[ob.at(i)] = v;
+            }
+            ta.reverse(&wa, &mut aa);
+            tb.reverse(&wb, &mut ab);
+            for inp in &ins {
+                for i in 0..inp.slot.n() {
+                    assert!(
+                        bits_eq(aa[inp.slot.at(i)], ab[inp.slot.at(i)]),
+                        "k={k} fast={fast} adjoint {} + {i}",
+                        inp.slot.off
+                    );
+                }
+            }
+        }
+        check(&ta, &ins, &[oa, mta], true, 400 + k as u64);
+        assert_fast_matches_reference(&ta, &ins, 500 + k as u64);
+    }
 }

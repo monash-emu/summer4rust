@@ -18,6 +18,7 @@ fn sign(x: f64) -> f64 {
 }
 
 /// Value and derivative of a unary op at `x`.
+#[inline]
 pub fn unary(op: UnaryOp, x: f64) -> (f64, f64) {
     match op {
         UnaryOp::Neg => (-x, -1.0),
@@ -51,6 +52,7 @@ fn balanced(x: f64, z: f64, y: f64) -> f64 {
 }
 
 /// Value and partials `(f, ∂f/∂a, ∂f/∂b)` of a binary op.
+#[inline]
 pub fn binary(op: BinaryOp, a: f64, b: f64) -> (f64, f64, f64) {
     match op {
         BinaryOp::Add => (a + b, 1.0, 1.0),
@@ -88,6 +90,7 @@ pub fn binary(op: BinaryOp, a: f64, b: f64) -> (f64, f64, f64) {
 }
 
 /// Apply a unary op to a [`Scalar`] (value and tangent).
+#[inline]
 pub fn apply_unary<S: Scalar>(op: UnaryOp, x: S) -> S {
     match op {
         UnaryOp::Neg => -x,
@@ -102,6 +105,7 @@ pub fn apply_unary<S: Scalar>(op: UnaryOp, x: S) -> S {
 /// through [`binary`] and [`Scalar::chain2`], because num-dual's `Div` computes the primal as
 /// `a * (1/b)`, which differs from `f64` division in the last bit (the tape needs bitwise-equal
 /// primals in `f64` and `Dual64`).
+#[inline]
 pub fn apply_binary<S: Scalar>(op: BinaryOp, a: S, b: S) -> S {
     match op {
         BinaryOp::Add => a + b,

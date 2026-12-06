@@ -53,6 +53,9 @@ pub struct CompileOptions {
     pub strict_pairing: bool,
     /// Declared shapes of array parameters (break N6); unused until lowering.
     pub param_shapes: BTreeMap<ParamPath, Vec<usize>>,
+    /// Tape lowering and interpreter switches of the performance track (decision D-perf-1).
+    /// The default is the fast tape; [`TapeOptions::reference`] is the original interpreter.
+    pub tape: TapeOptions,
 }
 
 impl Default for CompileOptions {
@@ -60,7 +63,104 @@ impl Default for CompileOptions {
         CompileOptions {
             strict_pairing: true,
             param_shapes: BTreeMap::new(),
+            tape: TapeOptions::default(),
         }
+    }
+}
+
+/// Lowering, interpreter and solver switches of the performance track (specs perf-phase-a.md,
+/// perf-phase-b.md, perf-phase-c.md and perf-phase-d.md). Every default-on rewrite keeps forward
+/// values and gradients bit for bit against the reference interpreter, except the one documented
+/// edge case of [`TapeOptions::slice_save_tape`]. The switches exist for equivalence tests, A/B
+/// timing and bisecting.
+///
+/// Where a fast kernel or lowering does not exist yet, the corresponding switch has no effect and
+/// the reference behaviour runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TapeOptions {
+    /// Run the slice kernels; `false` runs the reference interpreter (`tape/reference.rs`).
+    pub fast_kernels: bool,
+    /// Lower each flow's mass and its `dy` updates to one `FlowAccum`.
+    pub fuse_flows: bool,
+    /// Lower `MatVec` of a constant or run-stage matrix to `MatVecT` over a transposed copy.
+    pub matvec_transpose: bool,
+    /// Don't emit a `Gather` whose index is the identity over its whole source.
+    pub elide_identity_gather: bool,
+    /// Fold `Unary` and `Binary` instructions whose operands are all constants, and lower a
+    /// masked `Multiply` adjustment by a finite literal to one `Mul` by a per-edge constant
+    /// factor (spec perf-phase-b.md section 5). Exact on every `f64` path. In a `Dual64` forward a
+    /// folded constant has tangent exactly 0, where the unfolded instruction would compute
+    /// `partial × 0` (NaN when the partial is infinite).
+    pub fold_constants: bool,
+    /// Solver: the adjoint reuses stage evaluations (`SolverKernels::reuse_stages`). Exact.
+    pub solver_reuse_stages: bool,
+    /// Solver: vectorisable stage loops (`SolverKernels::vector_loops`). Exact.
+    pub solver_vector_loops: bool,
+    /// Fast reverse: answer `Tape::slot_active` from prefix counts of the activity array (O(1))
+    /// instead of scanning the slot (spec perf-phase-c.md section 4). Exact: same boolean.
+    pub activity_index: bool,
+    /// Lower each run of `Binary(Mul)` instructions (each optionally followed by its
+    /// `MaskSelect`) to one `MulChain` (spec perf-phase-c.md section 5). Exact.
+    pub fuse_mul_chains: bool,
+    /// Fast `MatVecT` forward and `MatVec`/`MatVecT` reverse `x` pass with a register-resident
+    /// accumulator for a side of 2 to 16 (spec perf-phase-c.md section 6). Exact.
+    pub matvec_blocked: bool,
+    /// Card D2 (spec perf-phase-d.md section 4): the save tape keeps only the instructions the save
+    /// requests read (a backward liveness slice of the step tape plus save suffix). Forward values
+    /// of every request slot are unchanged bit for bit; the save VJP drops only reverse terms whose
+    /// cotangent is exactly zero. `false`: the save tape is the whole step tape plus the suffix.
+    ///
+    /// Edge case (D-perf-10): when a removed instruction's forward values are non-finite, or it
+    /// divides by zero, the full tape's zero-cotangent reverse can produce NaN in `y_bar` /
+    /// `h_bar` (refused by the failure rule) while the sliced tape stays finite. This can only
+    /// happen in a branch the saves do not read.
+    pub slice_save_tape: bool,
+}
+
+impl Default for TapeOptions {
+    /// The fast tape: every optimisation on.
+    fn default() -> Self {
+        TapeOptions {
+            fast_kernels: true,
+            fuse_flows: true,
+            matvec_transpose: true,
+            elide_identity_gather: true,
+            fold_constants: true,
+            solver_reuse_stages: true,
+            solver_vector_loops: true,
+            activity_index: true,
+            fuse_mul_chains: true,
+            matvec_blocked: true,
+            slice_save_tape: true,
+        }
+    }
+}
+
+impl TapeOptions {
+    /// Today's lowering and interpreter (every switch off).
+    pub fn reference() -> Self {
+        TapeOptions {
+            fast_kernels: false,
+            fuse_flows: false,
+            matvec_transpose: false,
+            elide_identity_gather: false,
+            fold_constants: false,
+            solver_reuse_stages: false,
+            solver_vector_loops: false,
+            activity_index: false,
+            fuse_mul_chains: false,
+            matvec_blocked: false,
+            slice_save_tape: false,
+        }
+    }
+
+    /// The solver kernels these options select.
+    pub(crate) fn solver_kernels(&self) -> summer4_solve::SolverKernels {
+        let mut k = summer4_solve::SolverKernels::default();
+        k.reuse_stages = self.solver_reuse_stages;
+        k.vector_loops = self.solver_vector_loops;
+        k
     }
 }
 
@@ -206,7 +306,7 @@ impl FlowModel {
         let am = self.actualize(opts)?;
         let paths = model_param_paths(&am, self.init.as_ref());
         let params = ParamLayout::new(paths, &opts.param_shapes)?;
-        let lowered = lower_model(&am, &params, self.init.as_ref(), None)?;
+        let lowered = lower_model(&am, &params, self.init.as_ref(), None, opts.tape)?;
         let analysis = crate::diagnostics::analyze(&am.flows, self.init.as_ref(), &params, &[]);
         let mut cm = CompiledModel::new(
             am.pmap.clone(),
