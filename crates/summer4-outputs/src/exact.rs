@@ -8,11 +8,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use summer4_expr::post::{OutputSelector, PostOpKind, Quantity, RollingHow};
-use summer4_expr::stage::{StageKind, StageMemo, stage_with};
+use summer4_expr::stage::{StageKind, StageMemo, stage, stage_with};
 use summer4_expr::{BinaryOp, Expr, Node, NodeRef, Post};
 
 use crate::observation::Observation;
 use crate::outputset::OutputSet;
+
+/// True when `node` is constant over the solve: parameters and other Run-stage expressions.
+///
+/// Only such factors may move below an increment op (linearity of `C(t_hi) - C(t_lo)`). A
+/// Step-stage factor varies with time or state and must stay above the increment.
+///
+/// Stages are ordered `Run < Step < Post`. After [`Expr::coerce`] (which every
+/// [`OutputSet::set`] applies), a Post expression does not contain Step-stage nodes: a Step
+/// subtree becomes `Saved(SavedExpr)`, itself Post. The helper still requires `Run` so a Step
+/// factor is never treated as time-free if one appears before coerce.
+pub(crate) fn is_time_free(node: &NodeRef) -> bool {
+    stage(node) == StageKind::Run
+}
 
 /// Which outputs went exact and which quadratures kept summer4's rule (empty with
 /// [`Observation::Trapezoid`]).
@@ -241,43 +254,40 @@ impl Rewriter<'_> {
     }
 
     /// Rebuild a spine of time-free `*` and `/` factors over exact one-panel increments with the
-    /// increments taken over `window` panels (rule E4).
+    /// increments taken over `window` panels (rule E4). The factors are applied to the
+    /// cumulative series before the row difference (exact by linearity), so the warm-up rows,
+    /// which are NaN by design, come only from the increment op and its adjoint skips them.
     fn telescope(&mut self, node: &NodeRef, w: usize, mp: usize) -> Option<NodeRef> {
+        let mut wraps = Vec::new();
+        self.telescope_in(node, w, mp, &mut wraps)
+    }
+
+    /// `wraps` holds the factors met so far, outermost first: (op, factor, factor is lhs).
+    fn telescope_in(
+        &mut self,
+        node: &NodeRef,
+        w: usize,
+        mp: usize,
+        wraps: &mut Vec<(BinaryOp, NodeRef, bool)>,
+    ) -> Option<NodeRef> {
         match &**node {
             Node::Binary { op, lhs, rhs } if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
-                let lf = !self.is_post(lhs);
-                let rf = !self.is_post(rhs);
-                match op {
-                    BinaryOp::Mul if rf && !lf => {
-                        let l = self.telescope(lhs, w, mp)?;
-                        Some(Arc::new(Node::Binary {
-                            op: *op,
-                            lhs: l,
-                            rhs: rhs.clone(),
-                        }))
-                    }
-                    BinaryOp::Mul if lf && !rf => {
-                        let r = self.telescope(rhs, w, mp)?;
-                        Some(Arc::new(Node::Binary {
-                            op: *op,
-                            lhs: lhs.clone(),
-                            rhs: r,
-                        }))
-                    }
-                    BinaryOp::Div if rf && !lf => {
-                        let l = self.telescope(lhs, w, mp)?;
-                        Some(Arc::new(Node::Binary {
-                            op: *op,
-                            lhs: l,
-                            rhs: rhs.clone(),
-                        }))
-                    }
-                    _ => None,
-                }
+                let lf = is_time_free(lhs);
+                let rf = is_time_free(rhs);
+                let (factor, inner, factor_lhs) = match op {
+                    BinaryOp::Mul if rf && !lf => (rhs, lhs, false),
+                    BinaryOp::Mul if lf && !rf => (lhs, rhs, true),
+                    BinaryOp::Div if rf && !lf => (rhs, lhs, false),
+                    _ => return None,
+                };
+                wraps.push((*op, factor.clone(), factor_lhs));
+                let r = self.telescope_in(inner, w, mp, wraps);
+                wraps.pop();
+                r
             }
             Node::OutputRef(n) => {
                 let e = self.rewrite_named(n)?;
-                self.telescope(&e, w, mp)
+                self.telescope_in(&e, w, mp, wraps)
             }
             Node::PostOp {
                 op:
@@ -287,14 +297,25 @@ impl Rewriter<'_> {
                         min_periods: 1,
                     },
                 arg,
-            } => Some(Arc::new(Node::PostOp {
-                op: PostOpKind::IntervalIncrements {
-                    rule: *rule,
-                    window: w,
-                    min_periods: mp,
-                },
-                arg: arg.clone(),
-            })),
+            } => {
+                let mut a = arg.clone();
+                for (op, factor, factor_lhs) in wraps.iter().rev() {
+                    let (lhs, rhs) = if *factor_lhs {
+                        (factor.clone(), a)
+                    } else {
+                        (a, factor.clone())
+                    };
+                    a = Arc::new(Node::Binary { op: *op, lhs, rhs });
+                }
+                Some(Arc::new(Node::PostOp {
+                    op: PostOpKind::IntervalIncrements {
+                        rule: *rule,
+                        window: w,
+                        min_periods: mp,
+                    },
+                    arg: a,
+                }))
+            }
             _ => None,
         }
     }
