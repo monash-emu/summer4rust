@@ -2,7 +2,7 @@
 //! the one-compartment decay model of the model tests (`EntryFlow "in"`, `ExitFlow "out"` at rate
 //! `k`), through an `OutputSet`. Every set names `Observation::Exact` explicitly.
 
-use summer4_expr::post::IntegrateRule;
+use summer4_expr::post::{IntegrateRule, RollingHow};
 use summer4_expr::{
     ExtraParams, NdArray, ParamPath, ParamValues, Step, constant, flow_mass, param,
 };
@@ -10,7 +10,8 @@ use summer4_model::{
     CompileOptions, CompiledModel, End, EntryFlow, ExitFlow, FlowModel, Jumps, PlanOptions,
     RawResult, RunSpec, SavePlan, SolverChoice,
 };
-use summer4_outputs::{Observation, Output, OutputSet};
+use summer4_outputs::likelihood::{Aggregate, Likelihood};
+use summer4_outputs::{Observation, Output, OutputSet, Problem, ProblemBuilder, Target, TargetSet};
 use summer4_parity::prop;
 use summer4_taxonomy::PropertyMap;
 
@@ -141,7 +142,6 @@ fn integrate_intervals_exact() {
 
 #[test]
 fn telescoped_equals_summed() {
-    use summer4_expr::post::RollingHow;
     let inc = flow_mass("out").integrate_intervals(IntegrateRule::Trapezoid);
     // Telescoped by E4 (rolling directly over the increments) ...
     let tele = inc.rolling(7, RollingHow::Sum, false, None);
@@ -162,4 +162,139 @@ fn telescoped_equals_summed() {
             assert!(rel <= 1e-12, "row {r}: {} vs {} (rel {rel:e})", a[r], b[r]);
         }
     }
+}
+
+fn decay_spec() -> RunSpec {
+    RunSpec {
+        t0: 0.0,
+        end: End::T1(20.0),
+        dt: 1.0,
+        solver: SolverChoice::Default {
+            rtol: Some(RTOL),
+            atol: Some(ATOL),
+        },
+        max_steps: None,
+        jumps: Jumps::Auto,
+    }
+}
+
+fn spine_set() -> OutputSet {
+    let mut set = OutputSet::new().with_observation(Observation::Exact);
+    set.set("out", flow_mass("out"), true).unwrap();
+    set.set(
+        "inc",
+        (flow_mass("out").integrate_intervals(IntegrateRule::Trapezoid) * param("rho")).rolling(
+            7,
+            RollingHow::Sum,
+            false,
+            None,
+        ),
+        true,
+    )
+    .unwrap();
+    set
+}
+
+fn problem(set: &OutputSet, targets: &TargetSet, narrow: bool) -> Problem {
+    let fixed: ParamValues = [(ParamPath::from_name("rho"), NdArray::scalar(1.0))]
+        .into_iter()
+        .collect();
+    ProblemBuilder::new(&decay_model(), decay_spec())
+        .outputs(set)
+        .targets(targets)
+        .narrow_saves(narrow)
+        .free(vec![ParamPath::from_name("k")])
+        .fixed(fixed)
+        .y0(vec![1.0])
+        .build()
+        .unwrap()
+}
+
+fn same_bits(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+#[test]
+fn empty_target_times_no_observation_path() {
+    let set = spine_set();
+    let targets = TargetSet::new(vec![Target::new("inc", &[], &[]).unwrap().with_likelihood(
+        Likelihood::Poisson {
+            aggregate: Aggregate::Sum,
+        },
+    )]);
+    let narrow = problem(&set, &targets, true);
+    let wide = problem(&set, &targets, false);
+    assert!(!narrow.has_observation_path());
+    let theta = [0.5];
+    let (a, b) = (
+        narrow.log_likelihood(&theta).unwrap(),
+        wide.log_likelihood(&theta).unwrap(),
+    );
+    assert!(same_bits(a.value, b.value), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn mixed_spine_and_non_spine_no_observation_path() {
+    let mut set = spine_set();
+    set.set("rate", flow_mass("out"), true).unwrap();
+    let targets = TargetSet::new(vec![
+        Target::new("inc", &[7.0, 14.0], &[0.1, 0.2])
+            .unwrap()
+            .with_likelihood(Likelihood::Poisson {
+                aggregate: Aggregate::Sum,
+            }),
+        Target::new("rate", &[7.0, 14.0], &[0.1, 0.2])
+            .unwrap()
+            .with_likelihood(Likelihood::Poisson {
+                aggregate: Aggregate::Sum,
+            }),
+    ]);
+    let p = problem(&set, &targets, true);
+    assert!(!p.has_observation_path());
+}
+
+#[test]
+fn duplicate_target_keys_keep_observation_path() {
+    let set = spine_set();
+    let targets = TargetSet::new(vec![
+        Target::new("inc", &[7.0, 14.0], &[0.1, 0.2])
+            .unwrap()
+            .with_likelihood(Likelihood::Poisson {
+                aggregate: Aggregate::Sum,
+            }),
+        Target::new("inc", &[21.0], &[0.3])
+            .unwrap()
+            .with_likelihood(Likelihood::Poisson {
+                aggregate: Aggregate::Sum,
+            }),
+    ]);
+    let narrow = problem(&set, &targets, true);
+    let wide = problem(&set, &targets, false);
+    assert!(narrow.has_observation_path());
+    let theta = [0.5];
+    let (a, b) = (
+        narrow.log_likelihood(&theta).unwrap(),
+        wide.log_likelihood(&theta).unwrap(),
+    );
+    assert!(same_bits(a.value, b.value), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn observation_path_planning_failure_falls_back() {
+    // A NaN observation time makes `weights_for` fail while building the observation path.
+    // SaveSchedule::new(full.plan(), run) is unreachable as a failure after the full path
+    // built (same plan and run); this is a real construction failure that maps to Ok(None).
+    let set = spine_set();
+    let targets = TargetSet::new(vec![
+        Target::new("inc", &[f64::NAN], &[1.0])
+            .unwrap()
+            .with_likelihood(Likelihood::Poisson {
+                aggregate: Aggregate::Sum,
+            }),
+    ]);
+    let p = problem(&set, &targets, true);
+    assert!(!p.has_observation_path());
+    let ev = p.evaluate(&[0.5]).unwrap();
+    assert!(ev.outputs.contains_key("inc"));
+    assert!(!ev.outputs["inc"].values.is_empty());
 }

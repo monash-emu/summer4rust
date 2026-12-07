@@ -15,7 +15,6 @@ use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use summer4_expr::post::{IncRow, PostOpKind, Quantity};
-use summer4_expr::stage::{StageKind, StageMemo, stage_with};
 use summer4_expr::{
     BinaryOp, Expr, ExtraParams, F64Bits, NdArray, Node, NodeRef, ParamPath, ParamValues, Post,
 };
@@ -26,11 +25,12 @@ use summer4_model::{
 use summer4_solve::Status;
 
 use crate::error::{OutputError, Result};
+use crate::exact::is_time_free;
 use crate::index;
 use crate::kernels::{ROW_NAN, ROW_ZERO};
 use crate::likelihood::{LogLikStatus, Scale, apply_failure_rule};
 use crate::observation::Observation;
-use crate::output::{OutMeta, Output};
+use crate::output::Output;
 use crate::outputset::OutputSet;
 use crate::plan::{Kernel, plan_op};
 use crate::post_tape::{PostTape, PostWs, closed_lens, dedup_closed};
@@ -351,7 +351,6 @@ fn walk_spine(
     set: &OutputSet,
     node: &NodeRef,
     depth: usize,
-    stages: &mut StageMemo,
     leaf: &mut LeafFn<'_>,
 ) -> Option<NodeRef> {
     if depth > 64 {
@@ -359,18 +358,18 @@ fn walk_spine(
     }
     match &**node {
         Node::Binary { op, lhs, rhs } if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
-            let lf = stage_with(lhs, stages) != StageKind::Post;
-            let rf = stage_with(rhs, stages) != StageKind::Post;
+            let lf = is_time_free(lhs);
+            let rf = is_time_free(rhs);
             let mul = matches!(op, BinaryOp::Mul);
             if rf && !lf {
-                let l = walk_spine(set, lhs, depth + 1, stages, leaf)?;
+                let l = walk_spine(set, lhs, depth + 1, leaf)?;
                 Some(Arc::new(Node::Binary {
                     op: *op,
                     lhs: l,
                     rhs: rhs.clone(),
                 }))
             } else if mul && lf && !rf {
-                let r = walk_spine(set, rhs, depth + 1, stages, leaf)?;
+                let r = walk_spine(set, rhs, depth + 1, leaf)?;
                 Some(Arc::new(Node::Binary {
                     op: *op,
                     lhs: lhs.clone(),
@@ -382,7 +381,7 @@ fn walk_spine(
         }
         Node::OutputRef(n) => {
             let e = set.exprs.get(n)?;
-            walk_spine(set, e.node(), depth + 1, stages, leaf)
+            walk_spine(set, e.node(), depth + 1, leaf)
         }
         Node::PostOp {
             op:
@@ -392,7 +391,7 @@ fn walk_spine(
             // The exact rewrite puts the time-free factors of a telescoped rolling sum on the
             // cumulative series, under the increment op (so only the row difference makes NaN
             // rows); peel them off the `L` chain.
-            let (factors, inner) = peel_factors(arg, 0, stages)?;
+            let (factors, inner) = peel_factors(arg, 0)?;
             let (q, chain) = l_chain(set, &inner, 0)?;
             Some(leaf(op, &q, &chain, &factors))
         }
@@ -404,25 +403,21 @@ fn walk_spine(
 type Factor = (BinaryOp, NodeRef, bool);
 
 /// The time-free `*` and `/` factors above `node`, outermost first, and what they scale.
-fn peel_factors(
-    node: &NodeRef,
-    depth: usize,
-    stages: &mut StageMemo,
-) -> Option<(Vec<Factor>, NodeRef)> {
+fn peel_factors(node: &NodeRef, depth: usize) -> Option<(Vec<Factor>, NodeRef)> {
     if depth > 64 {
         return None;
     }
     match &**node {
         Node::Binary { op, lhs, rhs } if matches!(op, BinaryOp::Mul | BinaryOp::Div) => {
-            let lf = stage_with(lhs, stages) != StageKind::Post;
-            let rf = stage_with(rhs, stages) != StageKind::Post;
+            let lf = is_time_free(lhs);
+            let rf = is_time_free(rhs);
             let (factor, inner, factor_lhs) = match op {
                 BinaryOp::Mul if rf && !lf => (rhs, lhs, false),
                 BinaryOp::Mul if lf && !rf => (lhs, rhs, true),
                 BinaryOp::Div if rf && !lf => (rhs, lhs, false),
                 _ => return None,
             };
-            let (mut fs, base) = peel_factors(inner, depth + 1, stages)?;
+            let (mut fs, base) = peel_factors(inner, depth + 1)?;
             fs.insert(0, (*op, factor.clone(), factor_lhs));
             Some((fs, base))
         }
@@ -479,8 +474,11 @@ fn observation_path(
     let eff = outs.effective();
     let eff: &OutputSet = &eff;
     let bindings = eff.bindings();
-    let sched =
-        SaveSchedule::new(full.plan(), run).map_err(|e| OutputError::Model(e.to_string()))?;
+    // Same plan and run as the full path; if this still fails, fall back rather than failing
+    // `build` where the full path already succeeded (spec 3.5: observation path is all-or-nothing).
+    let Ok(sched) = SaveSchedule::new(full.plan(), run) else {
+        return Ok(None);
+    };
     let mut times: HashMap<&str, &Arc<[f64]>> = HashMap::new();
     for g in &sched.groups {
         for k in &g.keys {
@@ -488,15 +486,19 @@ fn observation_path(
         }
     }
     let layout = full.layout();
-    let mut stages = StageMemo::new();
     let mut plans: IndexMap<Arc<str>, KeyPlan> = IndexMap::new();
     for t in &targets.targets {
+        // Empty times yield an IncrementsAt with 0 rows; the likelihood then fails in
+        // `weights_for`. The full path accepts them, so fall back rather than error.
+        if t.times.is_empty() {
+            return Ok(None);
+        }
         if !plans.contains_key(&t.key) {
             let Some(expr) = eff.exprs.get(&t.key) else {
                 return Ok(None);
             };
             let mut found: Option<(PostOpKind, Quantity, Vec<PostOpKind>)> = None;
-            let ok = walk_spine(eff, expr.node(), 0, &mut stages, &mut |op, q, chain, _| {
+            let ok = walk_spine(eff, expr.node(), 0, &mut |op, q, chain, _| {
                 found = Some((op.clone(), q.clone(), chain.to_vec()));
                 Arc::new(Node::Saved(q.clone()))
             });
@@ -513,11 +515,20 @@ fn observation_path(
             let (Some(slot), Some(ts)) = (layout.requests.get(&key), times.get(&*key)) else {
                 return Ok(None);
             };
-            let mut meta_l: OutMeta = save_meta(ts, slot.width, &slot.axis, model)?;
+            // Planning errors here mean this path cannot be built equivalently; fall back to
+            // the full path rather than failing `build` where the full path would succeed.
+            let Ok(mut meta_l) = save_meta(ts, slot.width, &slot.axis, model) else {
+                return Ok(None);
+            };
             for o in &chain {
-                meta_l = plan_op(&meta_l, o)?.0;
+                let Ok((m, _)) = plan_op(&meta_l, o) else {
+                    return Ok(None);
+                };
+                meta_l = m;
             }
-            let (meta_inc, ins) = plan_op(&meta_l, &op)?;
+            let Ok((meta_inc, ins)) = plan_op(&meta_l, &op) else {
+                return Ok(None);
+            };
             let Kernel::RowDiff { hi, lo } = ins.kernel else {
                 return Ok(None);
             };
@@ -533,7 +544,9 @@ fn observation_path(
             );
         }
         let kp = plans.get_mut(&t.key).expect("inserted above");
-        let (idx, _) = index::weights_for(&kp.inc_times, &t.times)?;
+        let Ok((idx, _)) = index::weights_for(&kp.inc_times, &t.times) else {
+            return Ok(None);
+        };
         for pair in idx {
             kp.rows.insert(pair[0] as usize);
             kp.rows.insert(pair[1] as usize);
@@ -543,6 +556,9 @@ fn observation_path(
     let mut needed: Vec<f64> = Vec::new();
     let mut inc_rows: IndexMap<Arc<str>, Arc<[IncRow]>> = IndexMap::new();
     for (key, kp) in &plans {
+        if kp.rows.is_empty() {
+            return Ok(None);
+        }
         let mut rows = Vec::with_capacity(kp.rows.len());
         let at = |r: u32| (r != ROW_ZERO && r != ROW_NAN).then(|| F64Bits(kp.l_times[r as usize]));
         for &r in &kp.rows {
@@ -563,66 +579,68 @@ fn observation_path(
     for key in plans.keys() {
         let rows = inc_rows[key].clone();
         let expr = eff.exprs.get(key).expect("checked above");
-        let node = walk_spine(
-            eff,
-            expr.node(),
-            0,
-            &mut stages,
-            &mut |_, q, chain, factors| {
-                let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
-                for o in chain {
-                    n = Arc::new(Node::PostOp {
-                        op: o.clone(),
-                        arg: n,
-                    });
-                }
-                for (op, factor, factor_lhs) in factors.iter().rev() {
-                    let (lhs, rhs) = if *factor_lhs {
-                        (factor.clone(), n)
-                    } else {
-                        (n, factor.clone())
-                    };
-                    n = Arc::new(Node::Binary { op: *op, lhs, rhs });
-                }
-                Arc::new(Node::PostOp {
-                    op: PostOpKind::IncrementsAt(rows.clone()),
+        let node = walk_spine(eff, expr.node(), 0, &mut |_, q, chain, factors| {
+            let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
+            for o in chain {
+                n = Arc::new(Node::PostOp {
+                    op: o.clone(),
                     arg: n,
-                })
-            },
-        )
+                });
+            }
+            for (op, factor, factor_lhs) in factors.iter().rev() {
+                let (lhs, rhs) = if *factor_lhs {
+                    (factor.clone(), n)
+                } else {
+                    (n, factor.clone())
+                };
+                n = Arc::new(Node::Binary { op: *op, lhs, rhs });
+            }
+            Arc::new(Node::PostOp {
+                op: PostOpKind::IncrementsAt(rows.clone()),
+                arg: n,
+            })
+        })
         .expect("analysed above");
-        let e = Expr::<Post>::from_node(node).map_err(|e| OutputError::value(e.to_string()))?;
-        set.set(key, e, true)?;
+        let Ok(e) = Expr::<Post>::from_node(node) else {
+            return Ok(None);
+        };
+        if set.set(key, e, true).is_err() {
+            return Ok(None);
+        }
     }
     set.observation = Observation::Exact;
     set.rewritten = true;
-    let mut plan = set.plan(&SavePlan::default())?;
+    let Ok(mut plan) = set.plan(&SavePlan::default()) else {
+        return Ok(None);
+    };
     for r in plan.requests.values_mut() {
         if matches!(r.what, Quantity::FlowCumulative { .. }) {
             r.ts = Some(needed.clone());
         }
     }
-    let mut roots = set.closed_roots(&set.keys())?;
+    let Ok(mut roots) = set.closed_roots(&set.keys()) else {
+        return Ok(None);
+    };
     roots.extend(scale_roots.iter().cloned());
     let closed = dedup_closed(&roots);
-    let saved = model
-        .plan_saves(
-            &plan,
-            &PlanOptions {
-                closed: closed.clone(),
-                ..PlanOptions::default()
-            },
-        )
-        .map_err(|e| OutputError::Model(e.to_string()))?;
-    let tape = PostTape::compile(&set, &set.keys(), &saved, run, &closed)?;
-    Ok(Some(make_path(
-        saved,
-        Some(set),
-        closed,
-        Some(tape),
-        wanted,
-        values,
-    )?))
+    let Ok(saved) = model.plan_saves(
+        &plan,
+        &PlanOptions {
+            closed: closed.clone(),
+            ..PlanOptions::default()
+        },
+    ) else {
+        return Ok(None);
+    };
+    // `plan_increments_at` runs inside this compile. A failure means the observation path
+    // cannot be built equivalently; fall back so `build` still succeeds on the full path.
+    let Ok(tape) = PostTape::compile(&set, &set.keys(), &saved, run, &closed) else {
+        return Ok(None);
+    };
+    match make_path(saved, Some(set), closed, Some(tape), wanted, values) {
+        Ok(path) => Ok(Some(path)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Counters of solves made on the current step grid (card D1b).

@@ -8,7 +8,8 @@ mod p9;
 use std::sync::Arc;
 
 use summer4_expr::post::{IncRow, IntegrateRule, PostOpKind, Quantity, RollingHow};
-use summer4_expr::{F64Bits, Node, compartments, flow_mass, output_ref, param};
+use summer4_expr::stage::{StageKind, stage};
+use summer4_expr::{BinaryOp, F64Bits, Node, compartments, flow_mass, output_ref, param};
 use summer4_model::SavePlan;
 use summer4_outputs::kernels::{ROW_NAN, ROW_ZERO};
 use summer4_outputs::plan::{Kernel, plan_op};
@@ -328,6 +329,133 @@ fn row_diff(m: &OutMeta, op: &PostOpKind) -> (OutMeta, Vec<u32>, Vec<u32>) {
 
 fn err(m: &OutMeta, op: PostOpKind) -> String {
     plan_op(m, &op).unwrap_err().to_string()
+}
+
+#[test]
+fn post_factor_not_moved_below_increment() {
+    // After coerce, Post trees have no Step nodes; a compartments total is Post (not Run), so
+    // `is_time_free` is false and the telescope must not peel it under the increment.
+    let inc = flow_mass("f")
+        .total()
+        .integrate_intervals(IntegrateRule::Trapezoid);
+    let factor = compartments(None).total();
+    let e = (inc * factor).rolling(7, RollingHow::Sum, false, None);
+    let (node, exact) = effective_of(e);
+    assert_eq!(exact, 1);
+    assert!(
+        is_rolling(&node),
+        "rolling stays when the factor is Post: {node:?}"
+    );
+    let Node::PostOp { arg, .. } = &*node else {
+        panic!("{node:?}");
+    };
+    let Node::Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        rhs,
+    } = &**arg
+    else {
+        panic!("expected mul of increments × post factor: {arg:?}");
+    };
+    let (inc_side, factor_side) = if inc_params(lhs) == Some((1, 1)) {
+        (lhs, rhs)
+    } else if inc_params(rhs) == Some((1, 1)) {
+        (rhs, lhs)
+    } else {
+        panic!("one-panel increments stay above the rolling: {arg:?}");
+    };
+    assert_eq!(
+        stage(factor_side),
+        StageKind::Post,
+        "factor is not time-free (Run): {factor_side:?}"
+    );
+    assert!(
+        matches!(
+            &**factor_side,
+            Node::PostOp {
+                op: PostOpKind::Total,
+                ..
+            }
+        ),
+        "post factor remains a Total outside the increment: {factor_side:?}"
+    );
+    let Node::PostOp { arg: cum, .. } = &**inc_side else {
+        panic!("{inc_side:?}");
+    };
+    assert!(
+        matches!(&**cum, Node::Saved(Quantity::FlowCumulative { .. })),
+        "increment leaf has no factor below it: {cum:?}"
+    );
+}
+
+#[test]
+fn div_numerator_factor_stays_above_increment() {
+    // `a / increment` must not move `a` below the increment (only a divisor factor may).
+    let e = (param("a")
+        / flow_mass("f")
+            .total()
+            .integrate_intervals(IntegrateRule::Trapezoid))
+    .rolling(7, RollingHow::Sum, false, None);
+    let (node, _) = effective_of(e);
+    assert!(is_rolling(&node), "rolling stays: {node:?}");
+    let Node::PostOp { arg, .. } = &*node else {
+        panic!("{node:?}");
+    };
+    let Node::Binary {
+        op: BinaryOp::Div,
+        lhs,
+        rhs,
+    } = &**arg
+    else {
+        panic!("expected a / increments above the rolling arg: {arg:?}");
+    };
+    assert!(
+        matches!(&**lhs, Node::Param(_)),
+        "numerator stays a param: {lhs:?}"
+    );
+    assert_eq!(
+        inc_params(rhs),
+        Some((1, 1)),
+        "increments stay one-panel under the div"
+    );
+}
+
+#[test]
+fn nested_factors_rewrite_below_increment() {
+    // `a * (b * rolling_sum)` → IntervalIncrements(a * (b * cumulative)), same order as the
+    // full path's peel (outermost factor outermost under the increment).
+    let inc = flow_mass("f")
+        .total()
+        .integrate_intervals(IntegrateRule::Trapezoid);
+    let e = (param("a") * (param("b") * inc)).rolling(7, RollingHow::Sum, false, None);
+    let (node, _) = effective_of(e);
+    assert!(!is_rolling(&node));
+    assert_eq!(inc_params(&node), Some((7, 7)));
+    let Node::PostOp { arg, .. } = &*node else {
+        panic!("{node:?}");
+    };
+    let Node::Binary {
+        op: BinaryOp::Mul,
+        lhs: a,
+        rhs: inner,
+    } = &**arg
+    else {
+        panic!("outer factor under increment: {arg:?}");
+    };
+    assert!(matches!(&**a, Node::Param(_)), "outer a: {a:?}");
+    let Node::Binary {
+        op: BinaryOp::Mul,
+        lhs: b,
+        rhs: cum,
+    } = &**inner
+    else {
+        panic!("inner factor: {inner:?}");
+    };
+    assert!(matches!(&**b, Node::Param(_)), "inner b: {b:?}");
+    assert!(
+        matches!(&**cum, Node::Saved(Quantity::FlowCumulative { .. })),
+        "leaf: {cum:?}"
+    );
 }
 
 #[test]
