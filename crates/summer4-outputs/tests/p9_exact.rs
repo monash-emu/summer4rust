@@ -216,7 +216,9 @@ fn observation_path_matches_full_path() {
                 });
                 let (va, ga, sa) = narrow.log_likelihood_and_grad(&theta).unwrap();
                 let (vb, gb, sb) = wide.log_likelihood_and_grad(&theta).unwrap();
-                f.check(sa == sb, || format!("{label}: grad status {sa:?} vs {sb:?}"));
+                f.check(sa == sb, || {
+                    format!("{label}: grad status {sa:?} vs {sb:?}")
+                });
                 f.check(same_bits(va, vb), || {
                     format!("{label}: value {va:e} vs {vb:e}")
                 });

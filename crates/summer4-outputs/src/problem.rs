@@ -339,6 +339,10 @@ fn make_path(
     })
 }
 
+/// Rebuilds a spine's leaf: the increment op, the cumulative quantity, the post ops above the
+/// leaf and the time-free factors applied below the increment op.
+type LeafFn<'a> = dyn FnMut(&PostOpKind, &Quantity, &[PostOpKind], &[Factor]) -> NodeRef + 'a;
+
 /// Rebuild the spine (spec section 3.5) of `node`: time-free `*` and `/` factors over one
 /// `PostOp { IntervalIncrements | CumulativeIncrement, L(Saved(FlowCumulative q)) }` with `L` a
 /// chain of selects and sums. `leaf(op, q, chain)` gives the node that replaces the post op.
@@ -348,7 +352,7 @@ fn walk_spine(
     node: &NodeRef,
     depth: usize,
     stages: &mut StageMemo,
-    leaf: &mut dyn FnMut(&PostOpKind, &Quantity, &[PostOpKind], &[Factor]) -> NodeRef,
+    leaf: &mut LeafFn<'_>,
 ) -> Option<NodeRef> {
     if depth > 64 {
         return None;
@@ -559,27 +563,33 @@ fn observation_path(
     for key in plans.keys() {
         let rows = inc_rows[key].clone();
         let expr = eff.exprs.get(key).expect("checked above");
-        let node = walk_spine(eff, expr.node(), 0, &mut stages, &mut |_, q, chain, factors| {
-            let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
-            for o in chain {
-                n = Arc::new(Node::PostOp {
-                    op: o.clone(),
+        let node = walk_spine(
+            eff,
+            expr.node(),
+            0,
+            &mut stages,
+            &mut |_, q, chain, factors| {
+                let mut n: NodeRef = Arc::new(Node::Saved(q.clone()));
+                for o in chain {
+                    n = Arc::new(Node::PostOp {
+                        op: o.clone(),
+                        arg: n,
+                    });
+                }
+                for (op, factor, factor_lhs) in factors.iter().rev() {
+                    let (lhs, rhs) = if *factor_lhs {
+                        (factor.clone(), n)
+                    } else {
+                        (n, factor.clone())
+                    };
+                    n = Arc::new(Node::Binary { op: *op, lhs, rhs });
+                }
+                Arc::new(Node::PostOp {
+                    op: PostOpKind::IncrementsAt(rows.clone()),
                     arg: n,
-                });
-            }
-            for (op, factor, factor_lhs) in factors.iter().rev() {
-                let (lhs, rhs) = if *factor_lhs {
-                    (factor.clone(), n)
-                } else {
-                    (n, factor.clone())
-                };
-                n = Arc::new(Node::Binary { op: *op, lhs, rhs });
-            }
-            Arc::new(Node::PostOp {
-                op: PostOpKind::IncrementsAt(rows.clone()),
-                arg: n,
-            })
-        })
+                })
+            },
+        )
         .expect("analysed above");
         let e = Expr::<Post>::from_node(node).map_err(|e| OutputError::value(e.to_string()))?;
         set.set(key, e, true)?;
