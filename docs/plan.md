@@ -130,6 +130,8 @@ starts. With our own sampler those limits go, and the variants Phase D had to dr
 
 Phase D's divergence verdict and roughness scan (`docs/results/perf-phase-d.md`, when written) are the
 evidence for which of these is worth building. See `docs/specs/perf-phase-d.md` section 1.2.
+Exact cumulative observation outputs (Phase 5) are measured in `docs/results/cumulative-outputs.md`;
+the spec is `docs/specs/cumulative-outputs.md`.
 
 ## 4. Provenance
 

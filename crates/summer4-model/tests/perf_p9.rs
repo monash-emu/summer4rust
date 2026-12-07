@@ -23,6 +23,7 @@ use std::time::Instant;
 
 use indexmap::IndexMap;
 use summer4_expr::ExtraParams;
+use summer4_expr::post::Quantity;
 use summer4_model::{
     CompileOptions, FlowModel, Grad, Jumps, PlanOptions, RawResult, RunSpec, SavePlan, SavedModel,
     StepGrid, TapeOptions,
@@ -30,9 +31,11 @@ use summer4_model::{
 use summer4_parity::models::p7;
 use summer4_parity::npz::open_case;
 use summer4_parity::outputs::{run_params, tsit5_run};
-use summer4_parity::p9::{BetaShape, p9};
+use summer4_parity::p9::{BetaShape, age_traits, groups, p9};
 use summer4_parity::plans::{comp, flow_mass};
+use summer4_parity::prop;
 use summer4_solve::{OdeSystem, OdeVjp};
+use summer4_taxonomy::EdgeSelector;
 
 const WARMUPS: usize = 3;
 /// Timed rounds per cell (each round runs every arm once).
@@ -45,6 +48,8 @@ const REV_CALLS: usize = 2000;
 const CORE_ARMS: [&str; 3] = ["reference", "phase_c", "default"];
 /// P9-only D2 probe arms.
 const OBS_ARMS: [&str; 2] = ["obs_cot", "obs_saves"];
+/// P9-only exact-accumulator probe arms (spec cumulative-outputs.md section 7).
+const EXACT_ARMS: [&str; 2] = ["exact", "exact_daily"];
 /// Frozen step-grid arm (card D1c, section 5.6 E2); same compile as `default`.
 const GRID_ARM: &str = "grid";
 
@@ -128,6 +133,26 @@ fn arm_opts(name: &str) -> TapeOptions {
 /// Observation times for the D2 probe (section 4.6): days 0, 7, ..., 210.
 fn obs_days() -> Vec<f64> {
     (0..=30).map(|i| f64::from(i * 7)).collect()
+}
+
+fn p9_exact_requests(n_age: usize) -> Vec<(String, Quantity)> {
+    let traits = age_traits(n_age);
+    let tr: Vec<&str> = traits.iter().map(String::as_str).collect();
+    let age = prop("age", &tr);
+    groups(n_age)
+        .into_iter()
+        .map(|(name, bands)| {
+            (
+                format!("cases_{name}"),
+                Quantity::FlowCumulative {
+                    flows: [Arc::<str>::from("onset")].into_iter().collect(),
+                    where_: Some(EdgeSelector::Dest(age.isin(&bands).unwrap())),
+                    group_by: None,
+                    total: true,
+                },
+            )
+        })
+        .collect()
 }
 
 fn is_obs_day(t: f64) -> bool {
@@ -231,13 +256,24 @@ fn load_p9(shape: BetaShape, n_age: usize, jumps: Option<Jumps>, with_obs: bool)
         .params()
         .flatten(&run_params(run), ExtraParams::Ignore)
         .unwrap();
-    Some(compile_arms(
-        &model,
-        &daily,
-        with_obs.then_some(&obs_plan),
-        p,
-        spec,
-    ))
+    let mut cell = compile_arms(&model, &daily, with_obs.then_some(&obs_plan), p, spec);
+    if with_obs {
+        let mut exact_obs = SavePlan::everything().grid(&obs_days());
+        let mut exact_daily = SavePlan::everything().grid(&days);
+        for (name, q) in p9_exact_requests(n_age) {
+            exact_obs = exact_obs.with(&name, q.clone());
+            exact_daily = exact_daily.with(&name, q);
+        }
+        cell.arms.push((
+            "exact".to_string(),
+            plan_saves(arm_opts("default"), &model, &exact_obs),
+        ));
+        cell.arms.push((
+            "exact_daily".to_string(),
+            plan_saves(arm_opts("default"), &model, &exact_daily),
+        ));
+    }
+    Some(cell)
 }
 
 fn load_p7() -> Option<Cell> {
@@ -667,6 +703,9 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
         let refr = m("reference");
         let grid = m(GRID_ARM);
         let has_obs = OBS_ARMS.iter().all(|n| c.arms.iter().any(|(a, _)| a == n));
+        let has_exact = EXACT_ARMS
+            .iter()
+            .all(|n| c.arms.iter().any(|(a, _)| a == n));
         if has_obs {
             let obs_cot = m("obs_cot");
             let obs_saves = m("obs_saves");
@@ -678,6 +717,16 @@ fn print_grad_cell(key: &str, c: &Cell) -> Option<Vec<(String, f64)>> {
                 refr / def,
                 def / grid
             );
+            if has_exact {
+                let exact = m("exact");
+                let exact_daily = m("exact_daily");
+                println!(
+                    "PERF exact {key} default/exact {:.3} obs_saves/exact {:.3} default/exact_daily {:.3}",
+                    def / exact,
+                    obs_saves / exact,
+                    def / exact_daily
+                );
+            }
         } else {
             println!(
                 "PERF gain {key} phase_d {:.3} obs_cot n/a obs_saves n/a vs_ref {:.3} grid {:.3}",
