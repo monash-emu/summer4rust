@@ -443,10 +443,12 @@ impl PyCompiledModel {
     /// breakpoints of linear, step and sigmoidal interpolation in time, time tables and hard time
     /// switches are passed to the adaptive controller as jump times, decision D14) or `'off'` (the
     /// step sequence summer4 takes). It is a summer4rust extension; summer4's `run` has no such
-    /// argument.
+    /// argument. `observation` is `'exact'` (the default: quadratures of flow masses are exact
+    /// integrals of hidden accumulator states) or `'trapezoid'` (summer4's trapezoid or Simpson rule
+    /// on the saved rates); summer4 has no such argument and its behaviour is `'trapezoid'`.
     #[pyo3(signature = (params, y0=None, *, t0, t1=None, dt, steps=None, save=None, solver=None,
                         epoch=None, rtol=None, atol=None, max_steps=None, throw=None,
-                        outputs=None, jumps=None))]
+                        outputs=None, jumps=None, observation=None))]
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -466,6 +468,7 @@ impl PyCompiledModel {
         throw: Option<bool>,
         outputs: Option<&Bound<'_, PyAny>>,
         jumps: Option<&Bound<'_, PyAny>>,
+        observation: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyRunResult> {
         run_py(
             py,
@@ -485,6 +488,7 @@ impl PyCompiledModel {
             throw,
             outputs,
             jumps,
+            observation,
         )
     }
 

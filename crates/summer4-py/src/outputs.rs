@@ -26,7 +26,7 @@ use summer4_model::{
 };
 use summer4_outputs::axes::{AxisName, Labels, Strata};
 use summer4_outputs::repr::{dims_repr, shape_repr};
-use summer4_outputs::{FlowValues, Naming, OutMeta, Output, OutputSet, TimeAxis};
+use summer4_outputs::{FlowValues, Naming, Observation, OutMeta, Output, OutputSet, TimeAxis};
 use summer4_solve::{Method, Status};
 use summer4_taxonomy::{EdgeSelector, PropRef, Property, PropertyMap, Side, Trait};
 
@@ -1908,6 +1908,30 @@ pub(crate) fn jumps_of(j: Option<&Bound<'_, PyAny>>) -> PyResult<Jumps> {
     }
 }
 
+/// Convert the `observation=` argument: `None` or `"exact"` is `Observation::Exact`, `"trapezoid"`
+/// is `Observation::Trapezoid` (spec cumulative-outputs.md, section 2.2).
+pub(crate) fn observation_of(o: Option<&Bound<'_, PyAny>>) -> PyResult<Observation> {
+    let Some(o) = o else {
+        return Ok(Observation::Exact);
+    };
+    if o.is_none() {
+        return Ok(Observation::Exact);
+    }
+    match o.extract::<String>() {
+        Ok(s) => match s.as_str() {
+            "exact" => Ok(Observation::Exact),
+            "trapezoid" => Ok(Observation::Trapezoid),
+            other => Err(PyValueError::new_err(format!(
+                "observation must be 'exact' or 'trapezoid', got '{other}'."
+            ))),
+        },
+        Err(_) => Err(PyValueError::new_err(format!(
+            "observation must be 'exact' or 'trapezoid', got {}.",
+            type_name(o)
+        ))),
+    }
+}
+
 /// `CompiledModel.run`: plan the saves, solve with the GIL released and wrap the result.
 #[allow(clippy::too_many_arguments)]
 pub fn run_py(
@@ -1928,12 +1952,14 @@ pub fn run_py(
     throw: Option<bool>,
     outputs: Option<&Bound<'_, PyAny>>,
     jumps: Option<&Bound<'_, PyAny>>,
+    observation: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyRunResult> {
     if epoch.is_some_and(|e| !e.is_none()) {
         return Err(PyNotImplementedError::new_err(
             "run(epoch=...) is not supported by summer4rust (N25).",
         ));
     }
+    let observation = observation_of(observation)?;
     let set: Option<OutputSet> = match outputs {
         Some(o) if !o.is_none() => Some(
             o.extract::<PyRef<'_, PyOutputSet>>()
@@ -1944,7 +1970,8 @@ pub fn run_py(
                     ))
                 })?
                 .inner
-                .clone(),
+                .clone()
+                .with_observation(observation),
         ),
         _ => None,
     };
@@ -2023,6 +2050,15 @@ pub fn run_py(
         };
         let mut outs = Vec::with_capacity(raw.saves.len());
         for (k, s) in &raw.saves {
+            // Hidden accumulator saves (spec cumulative-outputs.md, section 3.7) are not outputs.
+            if sm
+                .plan()
+                .requests
+                .get(k)
+                .is_some_and(|r| matches!(r.what, Quantity::FlowCumulative { .. }))
+            {
+                continue;
+            }
             outs.push((k.to_string(), Output::from_raw(s, sm.model()).map_err(pe)?));
         }
         Ok(Ran {
