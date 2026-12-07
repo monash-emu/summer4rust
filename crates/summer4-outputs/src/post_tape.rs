@@ -309,6 +309,8 @@ impl PostTape {
         for n in wanted {
             set.get(n)?;
         }
+        let eff = set.effective();
+        let set: &OutputSet = &eff;
         let needed = set.closure(wanted)?;
         let order: Vec<Arc<str>> = set
             .topo()?

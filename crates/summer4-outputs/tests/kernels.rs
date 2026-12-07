@@ -537,6 +537,37 @@ fn binary_vjps_match_finite_differences_with_broadcasts() {
 }
 
 #[test]
+fn row_diff_forward_and_vjp() {
+    let (t, d) = (5usize, 2usize);
+    let x: Vec<f64> = (0..t * d).map(|i| 1.5 + (i * i) as f64 * 0.37).collect();
+    let hi = [1u32, 3, ROW_ZERO, 4];
+    let lo = [0u32, 1, 0, ROW_NAN];
+    let mut out = vec![9.0; 4 * d];
+    row_diff_fwd(&x, d, &hi, &lo, &mut out);
+    for c in 0..d {
+        assert_eq!(out[c], x[d + c] - x[c]);
+        assert_eq!(out[d + c], x[3 * d + c] - x[d + c]);
+        assert_eq!(out[2 * d + c], 0.0);
+        assert!(out[3 * d + c].is_nan());
+    }
+    let v = vec![1.0; 4 * d];
+    let mut x_bar = vec![0.0; t * d];
+    row_diff_vjp(&v, d, &hi, &lo, &mut x_bar);
+    for c in 0..d {
+        let col: Vec<f64> = (0..t).map(|r| x_bar[r * d + c]).collect();
+        assert_eq!(col, vec![-1.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+    // the VJP is the transpose of the forward map (the map is linear in x)
+    check_linear(
+        "row_diff",
+        t * d,
+        4 * d,
+        &|x, o| row_diff_fwd(x, d, &hi, &lo, o),
+        &|v, xb| row_diff_vjp(v, d, &hi, &lo, xb),
+    );
+}
+
+#[test]
 fn linear_binary_ops_pass_the_adjoint_identity() {
     // x -> x + c (c fixed) is affine; check the linear part with the operand b = constant
     let (rows, cols) = (3usize, 2usize);

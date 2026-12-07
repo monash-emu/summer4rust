@@ -179,6 +179,7 @@ impl Pools {
 
 /// What an input region of the workspace holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InputKind {
     /// Time (step tape, length 1).
     Time,
@@ -188,6 +189,8 @@ pub enum InputKind {
     Hoisted,
     /// Flat parameters `p` (run tape).
     Params,
+    /// Hidden accumulator states (step tape; spec cumulative-outputs.md).
+    Accumulator,
 }
 
 /// Workspace layout: total length, input regions and constant slots.

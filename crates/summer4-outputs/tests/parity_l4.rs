@@ -15,7 +15,7 @@ use summer4_expr::ParamPath;
 use summer4_expr::{compartments, constant, flow_mass, output_ref};
 use summer4_model::{CompileOptions, RunSpec, SavePlan};
 use summer4_outputs::likelihood::{Aggregate, FAILURE_LOGLIK, Likelihood, LogLikStatus};
-use summer4_outputs::{OutputSet, ProblemBuilder, Target, TargetSet};
+use summer4_outputs::{Observation, OutputSet, ProblemBuilder, Target, TargetSet};
 use summer4_parity::equivalence::assert_equivalent;
 use summer4_parity::npz::{get1, open_case};
 use summer4_parity::outputs::{l4_names, load_output_refs, run_params, tsit5_run};
@@ -122,7 +122,8 @@ fn check_case(case: &str) -> Vec<String> {
     };
     let ladder = ladder_cases().into_iter().find(|c| c.case == case).unwrap();
     let cm = ladder.model.compile(&CompileOptions::default()).unwrap();
-    let set = outputs_for(case);
+    // The references are summer4's trapezoid: docs/specs/cumulative-outputs.md section 5.1.
+    let set = outputs_for(case).with_observation(Observation::Trapezoid);
     let mut rows = Vec::new();
     for run in meta["runs"].as_array().unwrap() {
         let name = run["name"].as_str().unwrap();

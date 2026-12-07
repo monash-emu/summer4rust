@@ -56,9 +56,12 @@ def _model():
     return model.compile()
 
 
-def _solve(outputs, params=None):
+def _solve(outputs, params=None, observation=None):
     cm = _model()
     params = PARAMS if params is None else params
+    if observation is not None:
+        # ``plan`` and ``evaluate`` use the default (exact) mode; the keyword is on ``run``.
+        return cm.run(params, outputs=outputs, observation=observation, **RUN)
     result = cm.run(params, save=outputs.plan(), **RUN)
     return outputs.evaluate(result, params)
 
@@ -415,8 +418,10 @@ def test_eager_post_ops_equal_the_output_set_path():
             "comp": SaveRequest(Compartments()),
         }
     )
-    res = cm.run(PARAMS, save=outputs.plan(plan), **RUN)
-    named = outputs.evaluate(res, PARAMS)
+    res = cm.run(PARAMS, save=plan, **RUN)
+    # Compared with trapezoid hand values (eager ops): observation="trapezoid",
+    # docs/specs/cumulative-outputs.md section 5.1.
+    named = cm.run(PARAMS, save=plan, outputs=outputs, observation="trapezoid", **RUN)
     flow, comp = res["flow"], res["comp"]
     eager = {
         "by_age": flow.sum_by(AGE, side="dest"),
@@ -562,7 +567,8 @@ def test_lazy_share_of_the_whole_period_total_matches_eager():
     outputs["total"] = outputs.ref("rate").integrate()
     outputs["share"] = outputs.ref("rate") / outputs.ref("total")
     outputs["inline"] = FlowMass("infection").sum_by() / FlowMass("infection").sum_by().integrate()
-    named = _solve(outputs)
+    # Trapezoid hand values: docs/specs/cumulative-outputs.md section 5.1.
+    named = _solve(outputs, observation="trapezoid")
     rate = named["rate"].array()
     t = named["rate"].times.values
     expected = rate / _trapezoid(rate, t)
@@ -590,7 +596,8 @@ def test_per_age_over_all_age_total_keeps_the_labels():
     outputs["attack_share"] = (
         outputs.ref("by_age").integrate() / outputs.ref("by_age").integrate().sum_by()
     )
-    named = _solve(outputs)
+    # Trapezoid hand values: docs/specs/cumulative-outputs.md section 5.1.
+    named = _solve(outputs, observation="trapezoid")
     by_age = named["by_age"].array()
     t = named["by_age"].times.values
     total = _trapezoid(by_age.sum(axis=1), t)

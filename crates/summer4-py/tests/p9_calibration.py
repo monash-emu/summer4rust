@@ -45,6 +45,8 @@ def build(s4, arrays, variant: str, *, n_age: int = 16, likelihood=None, smooth_
     """
     if s4.__name__ == "summer4rust":
         run_kwargs.setdefault("jumps", "off" if variant == "linear" else "auto")
+        # Parity runs compare with summer4's trapezoid: docs/specs/cumulative-outputs.md 5.1.
+        run_kwargs.setdefault("observation", "trapezoid")
     cm = p9_model.build_model(s4, variant.removesuffix("_jumps"), n_age, smooth_mod).compile()
     assert np.array_equal(np.asarray(arrays["L5.obs_times"]), np.asarray(p9_model.OBS_TIMES))
     kw = {} if likelihood is None else {"likelihood": likelihood}

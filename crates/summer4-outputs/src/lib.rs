@@ -14,9 +14,11 @@
 
 pub mod axes;
 pub mod error;
+pub(crate) mod exact;
 pub mod index;
 pub mod kernels;
 pub mod likelihood;
+pub mod observation;
 pub mod output;
 pub mod outputset;
 pub mod plan;
@@ -30,6 +32,8 @@ pub mod typed;
 
 pub use axes::{AxisName, Labels, Strata, TimeAxis};
 pub use error::{OutputError, Result};
+pub use exact::ExactReport;
+pub use observation::Observation;
 pub use output::{OutMeta, Output};
 pub use outputset::{FlowValues, Naming, OutputSet};
 pub use post_tape::{PostBars, PostTape, PostWs};

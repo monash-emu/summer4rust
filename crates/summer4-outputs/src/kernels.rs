@@ -565,3 +565,40 @@ pub fn binary_vjp(
         }
     }
 }
+
+/// `hi[j] == ROW_ZERO`: the output row is 0.0 (spec cumulative-outputs.md section 3.4).
+pub const ROW_ZERO: u32 = u32::MAX;
+/// `lo[j] == ROW_NAN`: the output row is NaN.
+pub const ROW_NAN: u32 = u32::MAX - 1;
+
+/// Exact increments of a cumulative input: `out[j] = x[hi[j]] - x[lo[j]]` per column;
+/// `hi[j] == ROW_ZERO` gives 0.0 and `lo[j] == ROW_NAN` gives NaN. `x` is `t × d` and `out` is
+/// `hi.len() × d`.
+pub fn row_diff_fwd(x: &[f64], d: usize, hi: &[u32], lo: &[u32], out: &mut [f64]) {
+    for (j, (&h, &l)) in hi.iter().zip(lo).enumerate() {
+        for c in 0..d {
+            out[j * d + c] = if h == ROW_ZERO {
+                0.0
+            } else if l == ROW_NAN {
+                f64::NAN
+            } else {
+                x[h as usize * d + c] - x[l as usize * d + c]
+            };
+        }
+    }
+}
+
+/// VJP of [`row_diff_fwd`]: `x̄[hi] += v`, `x̄[lo] -= v` for every regular row (in row order,
+/// columns inner).
+pub fn row_diff_vjp(v: &[f64], d: usize, hi: &[u32], lo: &[u32], x_bar: &mut [f64]) {
+    for (j, (&h, &l)) in hi.iter().zip(lo).enumerate() {
+        if h == ROW_ZERO || l == ROW_NAN {
+            continue;
+        }
+        for c in 0..d {
+            let g = v[j * d + c];
+            x_bar[h as usize * d + c] += g;
+            x_bar[l as usize * d + c] -= g;
+        }
+    }
+}

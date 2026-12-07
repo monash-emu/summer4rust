@@ -350,8 +350,12 @@ pub(crate) fn solve_impl<S: OdeSystem>(
     kernels: SolverKernels,
 ) -> Solution {
     let n = sys.dim();
+    let ne = sys.error_dim();
     if let Err(why) = validate(spec, n, y0) {
         return invalid(spec, n, why);
+    }
+    if ne > n {
+        return invalid(spec, n, "error_dim exceeds dim");
     }
     let n_save = spec.save_ts.len();
     let mut out_ts = vec![f64::INFINITY; n_save];
@@ -441,7 +445,14 @@ pub(crate) fn solve_impl<S: OdeSystem>(
 
         let (keep, next_t0, next_t1) = match (&spec.control, const_state.as_mut()) {
             (StepControl::Pid(pid), _) => {
-                let a = pid.adapt(&mut pid_state, tprev, tnext, &y, &b.ycand, &b.yerr);
+                let a = pid.adapt(
+                    &mut pid_state,
+                    tprev,
+                    tnext,
+                    &y[..ne],
+                    &b.ycand[..ne],
+                    &b.yerr[..ne],
+                );
                 if a.keep {
                     let e = if a.err.is_nan() { f64::INFINITY } else { a.err };
                     max_err = max_err.max(e);
@@ -534,6 +545,8 @@ fn solve_grid<S: OdeSystem>(
     b: &mut Bufs,
 ) -> Solution {
     let n = b.n;
+    let ne = sys.error_dim();
+    debug_assert!(ne <= n, "solve_impl checks error_dim <= dim");
     let pid = PidController::with_tolerances(g.rtol, g.atol);
     let n_steps = g.starts.len();
     let mut save_idx = 0usize;
@@ -556,7 +569,7 @@ fn solve_grid<S: OdeSystem>(
             &mut stats.rhs_evals,
             kernels.vector_loops,
         );
-        let err = pid.err_norm(&y, &b.ycand, &b.yerr);
+        let err = pid.err_norm(&y[..ne], &b.ycand[..ne], &b.yerr[..ne]);
         max_err = max_err.max(if err.is_nan() { f64::INFINITY } else { err });
         // Same as `!(err < 1.0)`: true for err >= 1 and for NaN (partial_ord).
         if err >= 1.0 || err.is_nan() {

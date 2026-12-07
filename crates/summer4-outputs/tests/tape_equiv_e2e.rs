@@ -465,3 +465,45 @@ fn l5_p9_smooth() {
 fn l5_p9_linear_jumps() {
     l5_p9("P9_linear_jumps");
 }
+
+/// Exact-observation `P9_linear` (spec cumulative-outputs.md section 6.4): the default compile
+/// and `TapeOptions::reference()` agree bitwise on the log-likelihood and its gradient, with the
+/// mode set explicitly.
+#[test]
+fn l5_p9_linear_exact() {
+    use summer4_expr::ParamPath;
+    use summer4_outputs::Observation;
+    let case = "P9_linear";
+    let (Some(mut a), Some(b)) = (
+        p9::load_with(case, &fast()),
+        p9::load_with(case, &reference()),
+    ) else {
+        return;
+    };
+    let exact = |c: &p9::P9Case| {
+        ProblemBuilder::new(&c.cm, c.spec.clone())
+            .outputs(&c.set)
+            .observation(Observation::Exact)
+            .targets(&c.targets)
+            .free(c.sites.iter().map(|s| ParamPath::from_name(s)).collect())
+            .build()
+            .unwrap()
+    };
+    let (pa, pb) = (exact(&a), exact(&b));
+    assert!(pa.has_observation_path() && pb.has_observation_path());
+    for i in 0..a.points.len() {
+        let theta = a.row("L5.theta", i);
+        let label = format!("L5 exact {case}/{}", a.points[i]);
+        let (la, lb) = (
+            pa.log_likelihood(&theta).unwrap(),
+            pb.log_likelihood(&theta).unwrap(),
+        );
+        assert_same_scalar(&label, "log_likelihood", la.value, lb.value);
+        assert_eq!(la.status, lb.status, "{label}: status");
+        let (va, ga, sa) = pa.log_likelihood_and_grad(&theta).unwrap();
+        let (vb, gb, sb) = pb.log_likelihood_and_grad(&theta).unwrap();
+        assert_same_scalar(&label, "value of _and_grad", va, vb);
+        assert_same(&label, "grad", &ga, &gb);
+        assert_eq!(sa, sb, "{label}: grad status");
+    }
+}

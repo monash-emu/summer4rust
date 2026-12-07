@@ -46,6 +46,10 @@ impl<S: OdeVjp<Workspace = ()>> OdeSystem for Checked<S> {
         self.inner.dim()
     }
 
+    fn error_dim(&self) -> usize {
+        self.inner.error_dim()
+    }
+
     fn workspace(&self) -> CheckedWs {
         CheckedWs {
             t: 0.0,
