@@ -90,7 +90,8 @@ def test_hidden_keys():
     assert hidden, "the exact plan lists hidden FlowCumulative requests"
     res = cm.run({"k": K}, np.array([1.0]), save=plan, **RUN)
     assert not any(k.endswith(HIDDEN) for k in res.keys())
-    assert not any(k.endswith(HIDDEN) for k in res.arrays)
+    # arrays is always empty in this release; guard the hidden-key rule if it gains entries.
+    assert dict(res.arrays) == {}
     assert not any(k.endswith(HIDDEN) for k in res)
     for k in hidden:
         assert k not in res
