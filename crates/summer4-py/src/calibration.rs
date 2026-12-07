@@ -25,7 +25,9 @@ use crate::convert::{array1, array2, f64_vec};
 use crate::errors::AsPyErr;
 use crate::expr::{PyExpr, node_of};
 use crate::model::{PyCompiledModel, param_values};
-use crate::outputs::{PyOutputSet, PySavePlan, jumps_of, quantity_of, solver_of, type_name};
+use crate::outputs::{
+    PyOutputSet, PySavePlan, jumps_of, observation_of, quantity_of, solver_of, type_name,
+};
 
 fn pe<E: AsPyErr>(e: E) -> PyErr {
     e.into_pyerr()
@@ -645,10 +647,13 @@ fn free_paths(free: &Bound<'_, PyAny>) -> PyResult<Vec<ParamPath>> {
 /// Build a `Problem` (spec section 6.1): `compiled` run as the keyword arguments say (as
 /// `CompiledModel.run`), scored by `targets`, with the `free` parameter paths as `theta`.
 /// `export` is `"loglik"`, `"targets"` or `"outputs"` (then `export_names` lists the outputs).
+/// `observation` is passed to `ProblemBuilder::observation` (same values as `CompiledModel.run`):
+/// it sets the mode of the `outputs=` set for this call and has no effect when `outputs` is not
+/// given.
 #[pyfunction]
 #[pyo3(signature = (compiled, targets, *, t0, dt, t1=None, steps=None, solver=None, rtol=None,
                     atol=None, max_steps=None, outputs=None, save=None, fixed=None, y0=None,
-                    free=None, export="loglik", export_names=None, drop_unused_free=false, jumps=None))]
+                    free=None, export="loglik", export_names=None, drop_unused_free=false, jumps=None, observation=None))]
 #[allow(clippy::too_many_arguments)]
 fn build_problem(
     py: Python<'_>,
@@ -671,7 +676,9 @@ fn build_problem(
     export_names: Option<Vec<String>>,
     drop_unused_free: bool,
     jumps: Option<&Bound<'_, PyAny>>,
+    observation: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyProblem> {
+    let observation = observation_of(observation)?;
     if t1.is_some() == steps.is_some() {
         return Err(PyValueError::new_err("Provide exactly one of t1 or steps."));
     }
@@ -755,7 +762,8 @@ fn build_problem(
                 .free(paths)
                 .fixed(values)
                 .drop_unused(drop_unused_free)
-                .export(exp);
+                .export(exp)
+                .observation(observation);
             if let Some(o) = &set {
                 b = b.outputs(o);
             }

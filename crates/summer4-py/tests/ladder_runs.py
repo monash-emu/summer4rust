@@ -19,10 +19,11 @@ P3_FLOWS = ("prey_birth", "prey_death", "predation", "predator_birth", "predator
 def solver_kwargs(run: dict) -> dict | None:
     """The ``run`` keyword arguments of an exported run, or ``None`` for one not supported
     (P1's dopri5 run: D20). ``jumps`` follows the parity rule (``docs/specs/jump-times.md`` 4.4):
-    ``"auto"`` iff summer4's controller had ``jump_ts``, else ``"off"``."""
+    ``"auto"`` iff summer4's controller had ``jump_ts``, else ``"off"``. ``observation`` is
+    ``"trapezoid"``: summer4 has only the trapezoid rule (``docs/specs/cumulative-outputs.md`` 5.1)."""
     sv = run["solver"]
     if sv["name"] == "euler":
-        return {"t0": sv["t0"], "steps": sv["steps"], "dt": sv["dt"], "solver": "euler", "jumps": "off"}
+        return {"t0": sv["t0"], "steps": sv["steps"], "dt": sv["dt"], "solver": "euler", "jumps": "off", "observation": "trapezoid"}
     if sv["name"] == "tsit5":
         c = sv["controller"]
         return {
@@ -32,15 +33,16 @@ def solver_kwargs(run: dict) -> dict | None:
             "rtol": c["rtol"],
             "atol": c["atol"],
             "jumps": "auto" if "jump_ts" in c else "off",
+            "observation": "trapezoid",
         }
     return None
 
 
 def package_kwargs(s4, run: dict) -> dict:
-    """``solver_kwargs(run)`` for package ``s4``: summer4's ``run`` has no ``jumps`` keyword."""
+    """``solver_kwargs(run)`` for package ``s4``: summer4's ``run`` has no ``jumps`` or ``observation`` keyword."""
     kw = solver_kwargs(run)
     if s4.__name__ != "summer4rust":
-        kw = {k: v for k, v in kw.items() if k != "jumps"}
+        kw = {k: v for k, v in kw.items() if k not in ("jumps", "observation")}
     return kw
 
 
