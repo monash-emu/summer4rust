@@ -111,10 +111,14 @@ numpyro through the Rust model, with a measured speed-up over JAX reported.
   ms per gradient, compile time, correctness over 10^5 calls).
 - Ensemble lanes (SIMD across parameter sets), allocation and profiling passes.
 
+### Phase 6: native NUTS
+
+Sample `BayesianModel` posteriors in Rust with nuts-rs (`BayesianModel.sample`), no JAX in the loop. Spec:
+`docs/specs/native-nuts.md` (cards N0-N5).
+
 ### Later
 
-ROCK4 and implicit solvers for stiff models (Kiribati), XLA FFI fast path, a native Rust
-posterior with nuts-rs, prebuilt wheels, a per-model codegen backend if the interpreter's
+ROCK4 and implicit solvers for stiff models (Kiribati), XLA FFI fast path, prebuilt wheels, a per-model codegen backend if the interpreter's
 overhead ever matters.
 
 **Revisit step-grid reuse once the native Rust NUTS exists** (maintainers, 2026-12-05). Phase D's
@@ -158,7 +162,7 @@ trailer. See [../provenance/README.md](../provenance/README.md).
 - `build_problem` (Python) leaks each native `Problem` (`Box::leak`) so cached tapes can borrow it.
   That's fine for one calibration but leaks memory if many problems are built. Hold it in an `Arc` instead.
 - Run the strict P7 bench when the laptop is awake: `LAPTOP_BENCH=1 scripts/laptop.sh -e pyparity bench-p7`.
-- **Jump times (card S-J) for kinked inputs, found on P9-linear.** At the run tolerance both
+- **Jump times (card S-J) for kinked inputs, found on P9-linear.** *Landed (D14, `docs/specs/jump-times.md`): the gradient error fell from about 3e-3 to about 3e-5. NUTS through summer4rust with jumps still diverged on 1.17% of draws in Phase D's control (75 of 6400) against summer4's 0.53%, so the divergence gap is open; the native sampler (Phase 6) reports it again.* Original note: At the run tolerance both
   libraries' gradients are about 1e-3 off the exact gradient there, and NUTS through summer4rust
   diverged on 1.22% of draws against summer4's 0.53% at the same settings. The likely cause is that
   summer4rust's discrete adjoint holds the accepted step times fixed while JAX also differentiates
