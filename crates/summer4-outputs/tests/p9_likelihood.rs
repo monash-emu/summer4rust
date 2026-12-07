@@ -13,6 +13,8 @@
 //! * `timing_p9` (ignored): ms per log-likelihood and per gradient for `reference`, `phase_c`,
 //!   `default` and `grid` interleaved (card D1c, `docs/specs/perf-phase-d.md` sections 5.6 E2
 //!   and 6).
+//! * `timing_p9_exact` (ignored): ms per gradient for `trapezoid`, `exact` and `exact_full`
+//!   (card X5, `docs/specs/cumulative-outputs.md` section 7).
 //!
 //! Run with `-- --nocapture` for the tables.
 
@@ -468,4 +470,61 @@ fn time_arms(
         f_samples.iter_mut().map(|v| med(v)).collect(),
         g_samples.iter_mut().map(|v| med(v)).collect(),
     )
+}
+
+/// Wall-clock three-arm timing of `Problem::log_likelihood_and_grad` for `trapezoid`, `exact`
+/// (observation path) and `exact_full` (`ProblemBuilder::narrow_saves(false)`), on
+/// `P9_linear`, `P9_linear_jumps` and `P9_smooth` (card X5,
+/// `docs/specs/cumulative-outputs.md` section 7). Meaningful in release:
+/// `--release -- --ignored --nocapture timing_p9_exact`.
+#[test]
+#[ignore]
+fn timing_p9_exact() {
+    const N: usize = 15;
+    for case in ["P9_linear", "P9_linear_jumps", "P9_smooth"] {
+        let Some(mut c) = p9::load(case) else {
+            continue;
+        };
+        let i_truth = c
+            .points
+            .iter()
+            .position(|p| p == "truth")
+            .expect("L5 truth point");
+        let theta = c.row("L5.theta", i_truth);
+        let free = c
+            .sites
+            .iter()
+            .map(|s| summer4_expr::ParamPath::from_name(s))
+            .collect::<Vec<_>>();
+        let trapezoid = summer4_outputs::ProblemBuilder::new(&c.cm, c.spec.clone())
+            .outputs(&p9::output_set(16))
+            .targets(&c.targets)
+            .free(free.clone())
+            .build()
+            .unwrap();
+        let exact = summer4_outputs::ProblemBuilder::new(&c.cm, c.spec.clone())
+            .outputs(&p9::output_set_exact(16))
+            .targets(&c.targets)
+            .free(free.clone())
+            .build()
+            .unwrap();
+        let exact_full = summer4_outputs::ProblemBuilder::new(&c.cm, c.spec.clone())
+            .outputs(&p9::output_set_exact(16))
+            .targets(&c.targets)
+            .free(free)
+            .narrow_saves(false)
+            .build()
+            .unwrap();
+        let problems = [trapezoid, exact, exact_full];
+        let (_f_med, g_med) = time_arms(&problems, &theta, N);
+        println!(
+            "TIMING {case}: trapezoid_grad {:.3} ms; exact_grad {:.3} ms; exact_full_grad {:.3} ms; \
+             trapezoid/exact {:.3}; exact_full/exact {:.3}",
+            g_med[0],
+            g_med[1],
+            g_med[2],
+            g_med[0] / g_med[1],
+            g_med[2] / g_med[1]
+        );
+    }
 }
