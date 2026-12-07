@@ -647,7 +647,9 @@ fn free_paths(free: &Bound<'_, PyAny>) -> PyResult<Vec<ParamPath>> {
 /// Build a `Problem` (spec section 6.1): `compiled` run as the keyword arguments say (as
 /// `CompiledModel.run`), scored by `targets`, with the `free` parameter paths as `theta`.
 /// `export` is `"loglik"`, `"targets"` or `"outputs"` (then `export_names` lists the outputs).
-/// `observation` is passed to `ProblemBuilder::observation` (same values as `CompiledModel.run`).
+/// `observation` is passed to `ProblemBuilder::observation` (same values as `CompiledModel.run`):
+/// it sets the mode of the `outputs=` set for this call and has no effect when `outputs` is not
+/// given.
 #[pyfunction]
 #[pyo3(signature = (compiled, targets, *, t0, dt, t1=None, steps=None, solver=None, rtol=None,
                     atol=None, max_steps=None, outputs=None, save=None, fixed=None, y0=None,

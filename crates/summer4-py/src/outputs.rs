@@ -357,7 +357,8 @@ impl PySavePlan {
         Ok(PySavePlan(plan))
     }
 
-    /// The requests as `{key: SaveRequest}` (empty for `EVERYTHING`).
+    /// The requests as `{key: SaveRequest}` (empty for `EVERYTHING`); may list hidden
+    /// `__cumulative` requests (B6).
     #[getter]
     fn requests<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
@@ -1738,7 +1739,11 @@ impl PyOutputSet {
         PyTuple::new(py, r.map_err(pe)?.iter().map(|n| n.to_string()))
     }
 
-    /// `base` (default: the empty plan) plus one request per distinct saved quantity.
+    /// `base` (default: the empty plan) plus one request per distinct saved quantity. Plans use
+    /// the exact default, so for flow quadratures (`integrate_intervals` etc.) the plan includes
+    /// hidden accumulator requests named `<name>__cumulative` (spec 2.3 B6); results returned by
+    /// `run` never contain them. To evaluate with trapezoid, call
+    /// `run(..., outputs=set, observation="trapezoid")`.
     #[pyo3(signature = (base=None))]
     fn plan(&self, base: Option<&Bound<'_, PyAny>>) -> PyResult<PySavePlan> {
         let base = match base {
@@ -1758,7 +1763,9 @@ impl PyOutputSet {
     }
 
     /// Compute the kept outputs (or `names`) from `result` and `params`; a `Result` keyed by
-    /// output name.
+    /// output name. A result run with a save plan not built by `OutputSet.plan` lacks the hidden
+    /// accumulator saves that exact flow quadratures need, and evaluation then fails asking for
+    /// the plan.
     #[pyo3(signature = (result, params=None, *, names=None))]
     fn evaluate(
         &self,
@@ -1933,6 +1940,8 @@ pub(crate) fn observation_of(o: Option<&Bound<'_, PyAny>>) -> PyResult<Observati
 }
 
 /// `CompiledModel.run`: plan the saves, solve with the GIL released and wrap the result.
+/// `observation=` sets the mode of the `outputs=` set for this call and has no effect when
+/// `outputs` is not given.
 #[allow(clippy::too_many_arguments)]
 pub fn run_py(
     py: Python<'_>,

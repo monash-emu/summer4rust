@@ -446,6 +446,8 @@ impl PyCompiledModel {
     /// argument. `observation` is `'exact'` (the default: quadratures of flow masses are exact
     /// integrals of hidden accumulator states) or `'trapezoid'` (summer4's trapezoid or Simpson rule
     /// on the saved rates); summer4 has no such argument and its behaviour is `'trapezoid'`.
+    /// `observation=` sets the mode of the `outputs=` set for this call and has no effect when
+    /// `outputs` is not given.
     #[pyo3(signature = (params, y0=None, *, t0, t1=None, dt, steps=None, save=None, solver=None,
                         epoch=None, rtol=None, atol=None, max_steps=None, throw=None,
                         outputs=None, jumps=None, observation=None))]

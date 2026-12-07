@@ -142,3 +142,24 @@ def test_build_problem_observation():
     assert ll_problem == ll_bayes
     ll_default, _ = bayes().log_likelihood_and_grad({"contact_rate": 0.5})
     assert abs(ll_default - ll_bayes) > 1e-9
+
+
+def test_build_problem_hidden_export_name():
+    cm = LADDER["P7"](s4).compile()
+    target = s4.Target(
+        key="new_infections",
+        times=np.arange(5.0, 61.0, 5.0),
+        values=np.full(12, 100.0),
+        likelihood=s4epi.Poisson("sum"),
+    )
+    targets = s4.TargetSet((target,))
+    run = dict(t0=0.0, t1=60.0, dt=1.0)
+    with pytest.raises(KeyError, match="OutputSet has no output"):
+        build_problem(
+            cm,
+            targets,
+            outputs=_p7_outputs(),
+            export="outputs",
+            export_names=["new_infections__cumulative"],
+            **run,
+        )
