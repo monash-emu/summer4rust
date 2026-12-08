@@ -63,8 +63,9 @@ pub enum Prior {
 }
 
 impl Prior {
-    /// Parameter checks (finite, scale > 0, lo < hi, a, b, concentration, rate > 0, low < high).
-    pub fn validate(&self) -> Result<(), InferError>;
+    /// Parameter checks (finite, scale > 0, lo < hi, a, b, concentration, rate > 0, low < high);
+    /// `site` names the site in `InferError::InvalidPrior`.
+    pub fn validate(&self, site: &str) -> Result<(), InferError>;
     /// log density at constrained x (full normalisation, as numpyro); -inf outside the support.
     pub fn log_prob(&self, x: f64) -> f64;
     /// d log_prob / dx.
@@ -235,7 +236,11 @@ ln1p(exp(-|v|))`):
 
 `clip` is numpyro's `_clipped_expit`: `sigmoid(u)` clipped to `[f64::MIN_POSITIVE, 1 -
 f64::EPSILON]`; `sig` above is the unclipped `sigmoid(u)` (the derivative numpyro's JAX gradient
-takes through `log_abs_det_jacobian`, which is written in `u`). `unconstrain` inverts each map
+takes through `log_abs_det_jacobian`, which is written in `u`). `dx/du` carries the clip mask: it
+is 0 where `sigmoid(u)` is clipped, as JAX's gradient of `clip` is. The truncated normal's `ln Z`
+is computed in log space (finite for bounds far in a tail); numpyro computes `log(1 - Phi(a))` for a
+lower bound, which loses accuracy for `a` above about 3, so the N3 parity points keep `|a|, |b|`
+below about 2. `unconstrain` inverts each map
 (`logit((x-lo)/(hi-lo))`, `ln(x-lo)`, ...).
 
 `sample` (initialisation only): `rand_distr` `Normal`, `LogNormal`, `Beta`, `Gamma` (shape `k`,
