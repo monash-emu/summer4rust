@@ -18,3 +18,10 @@ rand = "0.10"
 rand_distr = "0.6"
 libm = "0.2"
 thiserror = "2"
+
+[dev-dependencies]
+summer4-parity = { path = "../summer4-parity" }
+summer4-model = { path = "../summer4-model" }
+summer4-expr = { path = "../summer4-expr" }
+summer4-taxonomy = { path = "../summer4-taxonomy" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1309,7 +1309,12 @@ dependencies = [
  "nuts-rs",
  "rand",
  "rand_distr",
+ "serde_json",
+ "summer4-expr",
+ "summer4-model",
  "summer4-outputs",
+ "summer4-parity",
+ "summer4-taxonomy",
  "thiserror",
 ]
 

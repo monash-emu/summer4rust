@@ -107,9 +107,12 @@ supertrait also requires `Send` and `is_recoverable()`.
 For our driver (one `Arc<Posterior>` shared across scoped threads), the `LogpFn` wrapper must
 still be `Send` so it can move onto each chain thread; that is our bound, not nuts-rs's.
 
-`set_position` / `init_state` requires the transformed gradient to be finite **and nonzero**
-(`array_all_finite_and_nonzero`). A standard normal at the origin fails that check; start off
-zero (the N0 toy uses `0.1` in every coordinate).
+`set_position` / `init_state` requires the transformed gradient to be finite **and every
+element nonzero** (`array_all_finite_and_nonzero` in nuts-rs 0.19.1
+`cpu_math.rs`: `.all(|&x| x.is_finite() & (x != 0f64))` — not merely “not all zero”). A
+standard normal at the origin fails that check; start off zero (the N0 toy uses `0.1` in
+every coordinate). Init rejection in `summer4-infer` mirrors that check and records the last
+recoverable error message in `InferError::Init`.
 
 ## `Problem: Send + Sync`
 

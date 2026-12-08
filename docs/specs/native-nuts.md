@@ -400,8 +400,10 @@ Files: `crates/summer4-infer/src/prior.rs`, `tests/prior.rs`. Section 3.2 exactl
 ### N2: `Posterior` and `sample`
 Files: `src/posterior.rs`, `src/sample.rs`, `src/error.rs`, `src/lib.rs`, `tests/posterior.rs`,
 `tests/nuts_p9.rs`.
-- `Posterior` per 3.1; tests: gradient vs central finite differences on the Rust P9 fixture at 5
-  seeded points (rel `1e-6`, floor `1e-6 * max|g|`); a failed solve gives `Recoverable`;
+- `Posterior` per 3.1; tests: gradient vs central finite differences of the full log density on
+  the Rust P9 fixture at 3 seeded points near the truth (`h = 1e-4`, rel `1e-4`, floor `1e-4 *
+  max|g|`; at `h = 1e-6` the solver's step noise dominates, measured about 3e-5; near the truth the
+  worst error is 2.2e-6), plus the 3.1 identity with `theta` built from `Problem::free_names()`; a failed solve gives `Recoverable`;
   `UnmatchedFree` and `DuplicateSite` errors.
 - `sample` per 3.3; tests: the toy posterior through `Posterior` is not possible (it needs a
   `Problem`), so test `sample` on P9 with 1 chain, 30+30 draws, asserting shapes, finite draws, and

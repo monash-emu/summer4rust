@@ -1,18 +1,18 @@
 //! Native NUTS sampling of summer4rust posteriors (spec `docs/specs/native-nuts.md`).
 //!
-//! Card N0 is the crate skeleton and a compile-time `Problem: Send + Sync` check (in
-//! `tests/toy.rs`). Card N1 adds priors and bijections.
+//! Cards N0–N1: crate skeleton, priors and bijections. Card N2: [`Posterior`] and [`sample`].
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-// Still unused by this crate's library code until later cards wire the posterior.
-use summer4_outputs as _;
-
 pub mod error;
+pub mod posterior;
 pub mod prior;
+pub mod sample;
 
-pub use error::InferError;
+pub use error::{InferError, LogDensityError};
+pub use posterior::{Posterior, Site};
 pub use prior::{Constrained, Prior};
+pub use sample::{DrawStats, Init, Mass, NutsOptions, Samples, sample};
 
-/// Re-export of the pinned nuts-rs API used by the N0 toy test and later by the sampler driver.
+/// Re-export of the pinned nuts-rs API used by the sampler driver and tests.
 pub use nuts_rs;
