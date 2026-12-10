@@ -353,6 +353,11 @@ pub struct PyProblem {
 }
 
 impl PyProblem {
+    /// The leaked native [`Problem`] (process-lifetime; see the type doc comment).
+    pub(crate) fn problem(&self) -> &'static Problem {
+        self.inner
+    }
+
     fn cached(&self, thetas: &[f64], n: usize, b: usize) -> Vec<Option<Arc<Taped<'static>>>> {
         let cache = self.cache.lock().expect("tape cache poisoned");
         (0..b)

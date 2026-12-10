@@ -1,6 +1,7 @@
 //! Unconstrained-space posterior log density (`docs/specs/native-nuts.md` §3.1).
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use summer4_outputs::Problem;
@@ -19,12 +20,29 @@ pub struct Site {
     pub prior: Prior,
 }
 
+/// Ownership of the calibration [`Problem`]: shared or a leaked `'static` (Python `PyProblem`).
+enum ProblemRef {
+    Shared(Arc<Problem>),
+    Static(&'static Problem),
+}
+
+impl Deref for ProblemRef {
+    type Target = Problem;
+
+    fn deref(&self) -> &Problem {
+        match self {
+            Self::Shared(p) => p.as_ref(),
+            Self::Static(p) => p,
+        }
+    }
+}
+
 /// Log density in unconstrained space: priors + log|Jacobian| + log-likelihood.
 ///
 /// Sites without a free entry of the `Problem` are prior-only (they contribute only their
 /// prior and log-det terms).
 pub struct Posterior {
-    problem: Arc<Problem>,
+    problem: ProblemRef,
     sites: Vec<Site>,
     /// For each site: `Some(theta_offset)` when the site is a length-1 free entry, else `None`.
     theta_index: Vec<Option<usize>>,
@@ -36,6 +54,16 @@ impl Posterior {
     /// (`InferError::UnmatchedFree` otherwise). Sites with no free parameter are prior-only.
     /// Duplicate site names are an error. The problem must be calibratable.
     pub fn new(problem: Arc<Problem>, sites: Vec<Site>) -> Result<Self, InferError> {
+        Self::build(ProblemRef::Shared(problem), sites)
+    }
+
+    /// Like [`Self::new`], but borrows a leaked `'static` [`Problem`] (as held by Python's
+    /// `PyProblem`) without wrapping it in an `Arc`.
+    pub fn from_static(problem: &'static Problem, sites: Vec<Site>) -> Result<Self, InferError> {
+        Self::build(ProblemRef::Static(problem), sites)
+    }
+
+    fn build(problem: ProblemRef, sites: Vec<Site>) -> Result<Self, InferError> {
         // Once here: `log_likelihood_and_grad` would otherwise re-check every call.
         problem
             .saved()

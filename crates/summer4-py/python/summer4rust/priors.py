@@ -28,6 +28,10 @@ class Prior:
         """The numpyro distribution (built with ``validate_args=True``)."""
         raise NotImplementedError
 
+    def _native(self) -> tuple:  # pragma: no cover - interface
+        """Tuple form of this prior for the native NUTS binder (`docs/specs/native-nuts.md` §2.1)."""
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class Uniform(Prior):
@@ -41,6 +45,9 @@ class Uniform(Prior):
         import numpyro.distributions as dist
 
         return dist.Uniform(self.lo, self.hi, validate_args=True)
+
+    def _native(self) -> tuple:
+        return ("uniform", self.lo, self.hi)
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,9 @@ class NormalPrior(Prior):
 
         return dist.Normal(self.loc, self.scale, validate_args=True)
 
+    def _native(self) -> tuple:
+        return ("normal", self.loc, self.scale)
+
 
 @dataclass(frozen=True)
 class LogNormal(Prior):
@@ -69,6 +79,9 @@ class LogNormal(Prior):
         import numpyro.distributions as dist
 
         return dist.LogNormal(self.loc, self.scale, validate_args=True)
+
+    def _native(self) -> tuple:
+        return ("lognormal", self.loc, self.scale)
 
 
 @dataclass(frozen=True)
@@ -88,6 +101,9 @@ class TruncatedNormal(Prior):
             loc=self.loc, scale=self.scale, low=self.low, high=self.high, validate_args=True
         )
 
+    def _native(self) -> tuple:
+        return ("truncnorm", self.loc, self.scale, self.low, self.high)
+
 
 @dataclass(frozen=True)
 class Beta(Prior):
@@ -101,6 +117,9 @@ class Beta(Prior):
         import numpyro.distributions as dist
 
         return dist.Beta(self.a, self.b, validate_args=True)
+
+    def _native(self) -> tuple:
+        return ("beta", self.a, self.b)
 
 
 @dataclass(frozen=True)
@@ -116,6 +135,9 @@ class Gamma(Prior):
 
         return dist.Gamma(self.concentration, self.rate, validate_args=True)
 
+    def _native(self) -> tuple:
+        return ("gamma", self.concentration, self.rate)
+
 
 @dataclass(frozen=True)
 class NumpyroPrior(Prior):
@@ -126,3 +148,10 @@ class NumpyroPrior(Prior):
 
     def to_numpyro(self):
         return self.dist
+
+    def _native(self) -> tuple:
+        raise NotImplementedError(
+            "BayesianModel.sample supports Uniform, NormalPrior, LogNormal, "
+            f"TruncatedNormal, Beta and Gamma priors; site '{self.name}' is a NumpyroPrior. "
+            "Use numpyro NUTS with bm.numpyro_model() instead."
+        )

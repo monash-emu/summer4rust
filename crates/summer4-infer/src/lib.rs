@@ -1,6 +1,7 @@
 //! Native NUTS sampling of summer4rust posteriors (spec `docs/specs/native-nuts.md`).
 //!
-//! Cards N0–N1: crate skeleton, priors and bijections. Card N2: [`Posterior`] and [`sample`].
+//! Cards N0–N2: priors, [`Posterior`] and [`sample`]. Card N3 adds
+//! [`Posterior::from_static`] for the Python binding's leaked `Problem`.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

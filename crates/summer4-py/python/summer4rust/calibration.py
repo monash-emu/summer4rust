@@ -326,3 +326,63 @@ class BayesianModel:
                 out[path[0]] = np.asarray(grad[at : at + n]).reshape(shape)
             at += n
         return value, out
+
+    def sample(
+        self,
+        *,
+        num_warmup: int = 1000,
+        num_samples: int = 1000,
+        num_chains: int = 4,
+        seed: int = 0,
+        max_tree_depth: int = 10,
+        target_accept_prob: float = 0.8,
+        mass: str = "low_rank",
+        init: str = "median",
+    ):
+        """Draw from the posterior with native NUTS (no JAX, no numpyro).
+
+        Requires ``likelihood="rust"``. Keyword names follow numpyro's ``MCMC`` /
+        ``NUTS``. ``mass`` is ``"low_rank"`` or ``"diag"``; ``init`` is ``"median"``
+        (numpyro ``init_to_median``) or ``"uniform"`` (``init_to_uniform``).
+        """
+        if self.likelihood != "rust":
+            raise ValueError(
+                "BayesianModel.sample requires likelihood='rust' "
+                f"(got '{self.likelihood}'); the native sampler scores targets in Rust."
+            )
+        from ._native import sample_nuts
+        from .nuts import NutsResult
+
+        sites = [(s.name, s._native()) for s in self._sites]
+        settings = dict(
+            num_warmup=num_warmup,
+            num_samples=num_samples,
+            num_chains=num_chains,
+            seed=seed,
+            max_tree_depth=max_tree_depth,
+            target_accept_prob=target_accept_prob,
+            mass=mass,
+            init=init,
+        )
+        options = dict(
+            num_warmup=num_warmup,
+            num_samples=num_samples,
+            num_chains=num_chains,
+            seed=seed,
+            max_tree_depth=max_tree_depth,
+            target_accept=target_accept_prob,
+            mass=mass,
+            init=init,
+        )
+        raw = sample_nuts(self.problem, sites, options)
+        names = list(raw["names"])
+        flat = np.asarray(raw["draws"], dtype=np.float64)
+        draws = {name: flat[:, :, i] for i, name in enumerate(names)}
+        return NutsResult(
+            draws=draws,
+            stats=dict(raw["stats"]),
+            warmup_stats=dict(raw["warmup_stats"]),
+            wall_seconds=float(raw["wall_seconds"]),
+            gradient_evals=np.asarray(raw["gradient_evals"]),
+            settings=settings,
+        )

@@ -1369,6 +1369,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "summer4-expr",
+ "summer4-infer",
  "summer4-model",
  "summer4-outputs",
  "summer4-solve",

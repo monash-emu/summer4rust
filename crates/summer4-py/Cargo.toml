@@ -24,3 +24,4 @@ summer4-expr = { path = "../summer4-expr" }
 summer4-model = { path = "../summer4-model" }
 summer4-solve = { path = "../summer4-solve" }
 summer4-outputs = { path = "../summer4-outputs" }
+summer4-infer = { path = "../summer4-infer" }

@@ -9,6 +9,7 @@ pub mod convert;
 pub mod errors;
 pub mod expr;
 pub mod flows;
+pub mod infer;
 pub mod model;
 pub mod outputs;
 pub mod taxonomy;
@@ -24,5 +25,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     model::register(m)?;
     outputs::register(m)?;
     calibration::register(m)?;
+    infer::register(m)?;
     Ok(())
 }
