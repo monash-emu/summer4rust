@@ -147,6 +147,24 @@ fn opt_item<'py>(opts: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<
 }
 
 fn options_from_dict(opts: &Bound<'_, PyDict>) -> PyResult<NutsOptions> {
+    const KNOWN: [&str; 10] = [
+        "num_warmup",
+        "num_samples",
+        "num_chains",
+        "max_tree_depth",
+        "target_accept",
+        "seed",
+        "mass",
+        "init",
+        "init_num_samples",
+        "init_radius",
+    ];
+    for key in opts.keys() {
+        let key: String = key.extract()?;
+        if !KNOWN.contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!("unknown option '{key}'")));
+        }
+    }
     let mut o = NutsOptions::default();
     if let Some(v) = opt_item(opts, "num_warmup")? {
         o.num_warmup = v.extract()?;
@@ -328,11 +346,18 @@ fn posterior_log_density<'py>(
     problem: &Bound<'_, PyProblem>,
     sites: &Bound<'_, PyAny>,
     u: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(f64, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+) -> PyResult<DensityOut<'py>> {
     let problem = problem.get().problem();
     let sites = sites_from_list(sites)?;
     let post = Posterior::from_static(problem, sites).map_err(infer_err)?;
     let u_vec: Vec<f64> = u.as_array().iter().copied().collect();
+    if u_vec.len() != post.dim() {
+        return Err(PyValueError::new_err(format!(
+            "u has length {}, expected {} (one entry per site)",
+            u_vec.len(),
+            post.dim()
+        )));
+    }
     let mut grad = vec![0.0; post.dim()];
     let (value, x) = py
         .detach(|| {
@@ -343,6 +368,9 @@ fn posterior_log_density<'py>(
         .map_err(log_density_err)?;
     Ok((value, array1(py, grad)?, array1(py, x)?))
 }
+
+/// `(value, grad, x)` returned by `posterior_log_density`.
+type DensityOut<'py> = (f64, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>);
 
 /// Register native NUTS helpers on the module.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

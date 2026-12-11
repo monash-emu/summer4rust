@@ -344,7 +344,26 @@ class BayesianModel:
         Requires ``likelihood="rust"``. Keyword names follow numpyro's ``MCMC`` /
         ``NUTS``. ``mass`` is ``"low_rank"`` or ``"diag"``; ``init`` is ``"median"``
         (numpyro ``init_to_median``) or ``"uniform"`` (``init_to_uniform``).
+        ``seed`` is a non-negative integer below ``2**64``. Raises ``ValueError`` for
+        out-of-range arguments or ``likelihood != "rust"``, and ``NotImplementedError`` if a
+        site's prior is a ``NumpyroPrior`` (use numpyro NUTS with ``bm.numpyro_model()``).
         """
+        _checks = (
+            ("num_warmup", num_warmup >= 0),
+            ("num_samples", num_samples >= 1),
+            ("num_chains", num_chains >= 1),
+            ("max_tree_depth", max_tree_depth >= 1),
+            ("target_accept_prob", 0.0 < target_accept_prob < 1.0),
+            (
+                "seed",
+                isinstance(seed, (int, np.integer))
+                and not isinstance(seed, bool)
+                and 0 <= seed < 2**64,
+            ),
+        )
+        for _name, _ok in _checks:
+            if not _ok:
+                raise ValueError(f"BayesianModel.sample: invalid {_name}={locals()[_name]!r}")
         if self.likelihood != "rust":
             raise ValueError(
                 "BayesianModel.sample requires likelihood='rust' "

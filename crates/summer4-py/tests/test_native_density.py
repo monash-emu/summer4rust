@@ -25,8 +25,6 @@ from summer4rust._native import build_problem, posterior_log_density  # noqa: E4
 
 pytestmark = [pytest.mark.jax]
 
-_FAILURE = 1e30
-
 
 def _sites(bm):
     return [(s.name, s._native()) for s in bm.site_priors()]
@@ -144,7 +142,7 @@ def _assert_prior_jac(bm, us, empty_problem, *, label: str):
 
         ev = _rel_err(prior_val_rs, prior_val_np, 0.0)
         worst_v = max(worst_v, ev)
-        assert abs(prior_val_rs - prior_val_np) / max(abs(prior_val_np), 1e-300) <= 1e-12, (
+        assert abs(prior_val_rs - prior_val_np) <= 1e-12 * max(abs(prior_val_np), 1.0), (
             f"{label} prior+jac value point {i}: rust {prior_val_rs} vs numpyro {prior_val_np} "
             f"rel {ev:.3e}"
         )
@@ -161,20 +159,23 @@ def _assert_prior_jac(bm, us, empty_problem, *, label: str):
     return worst_v, worst_g
 
 
-def _assert_ll_chain(bm, us, *, label: str):
+def _assert_ll_chain(bm, us, *, label: str, max_skip: int = 5):
     """§2: (native grad − prior/jac grad) == ll_grad(theta) * dx/du."""
     names = bm.prior_names()
     sites = _sites(bm)
     prior_model = _prior_only_model(bm)
     worst_g = 0.0
+    worst_v = 0.0
     failed = 0
+    skipped = []
     checked = 0
     for i, u in enumerate(us):
         u = np.asarray(u, dtype=np.float64)
         try:
-            _v_rs, g_rs, x_rs = posterior_log_density(bm.problem, sites, u)
+            v_rs, g_rs, x_rs = posterior_log_density(bm.problem, sites, u)
         except ValueError:
             failed += 1
+            skipped.append(i)
             continue
         g_rs = np.asarray(g_rs, dtype=np.float64)
         x_rs = np.asarray(x_rs, dtype=np.float64)
@@ -182,11 +183,17 @@ def _assert_ll_chain(bm, us, *, label: str):
         _ll, status, ll_g = bm.problem.log_likelihood_and_grad(theta)
         if status != "ok":
             failed += 1
+            skipped.append(i)
             continue
         params = {n: jnp.asarray(u[j], dtype=jnp.float64) for j, n in enumerate(names)}
 
         def pot(p):
             return potential_energy(prior_model, (), {}, p)
+
+        v_prior_np = float(-pot(params))
+        ev = abs((v_rs - _ll) - v_prior_np) / max(abs(v_prior_np), 1e-300)
+        worst_v = max(worst_v, ev)
+        assert ev <= 1e-10, f"{label} ll-chain value point {i}: rel {ev:.3e}"
 
         g_prior_np = np.array(
             [-float(jax.grad(pot)(params)[n]) for n in names], dtype=np.float64
@@ -204,23 +211,24 @@ def _assert_ll_chain(bm, us, *, label: str):
                 f"{label} ll-chain point {i} d/d {name}: lhs {lhs[j]} vs rhs {rhs[j]}"
             )
         checked += 1
-    assert failed <= 5, f"{label} ll-chain: {failed} of {len(us)} native solves failed (max 5)"
-    assert checked >= len(us) - 5
+    assert failed <= max_skip, (
+        f"{label} ll-chain: {failed} of {len(us)} native solves failed (max {max_skip})"
+    )
+    assert checked >= len(us) - max_skip
     print(
-        f"{label} ll-chain: checked {checked}/{len(us)}, failed solves {failed}, "
-        f"worst grad rel {worst_g:.3e}"
+        f"{label} ll-chain: checked {checked}/{len(us)}, failed solves {failed} "
+        f"(skipped indices {skipped}), worst value rel {worst_v:.3e}, worst grad rel {worst_g:.3e}"
     )
     return worst_g, failed
 
 
-def _assert_full_near_truth(bm, u_truth: np.ndarray, *, seed: int, label: str):
+def _assert_full_near_truth(bm, us, *, label: str, max_skip: int = 5):
     """§3: full density vs -potential_energy(bm.numpyro_model) near the truth."""
     names = bm.prior_names()
     sites = _sites(bm)
     model = bm.numpyro_model()
-    rng = np.random.default_rng(seed)
-    us = u_truth + rng.normal(scale=0.1, size=(5, len(names)))
     worst_v = 0.0
+    skipped = []
     worst_g = 0.0
     diffs = []
     for i, u in enumerate(us):
@@ -229,6 +237,7 @@ def _assert_full_near_truth(bm, u_truth: np.ndarray, *, seed: int, label: str):
             v_rs, g_rs, _x = posterior_log_density(bm.problem, sites, u)
         except ValueError as e:
             diffs.append((i, f"native ValueError: {e}", None, None))
+            skipped.append(i)
             print(f"{label} near-truth point {i}: native failed: {e}")
             continue
         g_rs = np.asarray(g_rs, dtype=np.float64)
@@ -261,21 +270,30 @@ def _assert_full_near_truth(bm, u_truth: np.ndarray, *, seed: int, label: str):
             )
         assert ok_v, f"{label} near-truth point {i}: value rel {ev:.3e}"
         assert ok_g, f"{label} near-truth point {i}: grad rel {eg_max:.3e}"
-    print(f"{label} near-truth: worst value rel {worst_v:.3e}, worst grad rel {worst_g:.3e}")
+    assert len(skipped) <= max_skip, (
+        f"{label} full parity: {len(skipped)} native failures (max {max_skip})"
+    )
+    print(
+        f"{label} full parity ({len(us) - len(skipped)}/{len(us)} points, skipped {skipped}): "
+        f"worst value rel {worst_v:.3e}, worst grad rel {worst_g:.3e}"
+    )
     return worst_v, worst_g, diffs
 
 
-def _run_density_suite(bm, p7_arrays, *, seed: int, u_truth: np.ndarray, label: str):
-    # Seeded N(0, σ) per site in the local unconstrained chart at the truth.
-    # Origin-centred N(0,1) leaves ~13/20 P9 solves NonFinite; u_truth+N(0,1) leaves ~9/20 —
-    # both exceed the step-2 budget of 5 failures. σ=0.25 keeps failures within budget while
-    # still probing O(1) unconstrained perturbations.
+def _run_density_suite(
+    bm, p7_arrays, *, seed: int, u_truth: np.ndarray, label: str, chain_sigma: float, max_skip: int
+):
+    # Steps a and b: 20 seeded points u ~ N(0,1) per site; step c is near the truth.
     dim = len(bm.prior_names())
-    us = u_truth + np.random.default_rng(seed).normal(scale=0.25, size=(20, dim))
+    us = _points(dim, seed)
+    # Step b needs the native solve to succeed. At u ~ N(0,1) about 13 of 20 P9 points are
+    # NonFinite (measured), over the budget of 5, so b uses the same seeded draws scaled by
+    # `chain_sigma` around the truth (P7: 1.0, i.e. N(0,1) draws around the truth).
+    us_chain = u_truth + chain_sigma * us
     empty = _empty_free_problem(p7_arrays)
     w1 = _assert_prior_jac(bm, us, empty, label=label)
-    w2 = _assert_ll_chain(bm, us, label=label)
-    w3 = _assert_full_near_truth(bm, u_truth, seed=seed + 100, label=label)
+    w2 = _assert_ll_chain(bm, us_chain, label=label, max_skip=max_skip)
+    w3 = _assert_full_near_truth(bm, us_chain, label=label, max_skip=max_skip)
     return w1, w2, w3
 
 
@@ -285,7 +303,7 @@ def test_native_density_p7(refs):
     # True contact_rate from the P7 reference / posterior JSON.
     x_truth = {"contact_rate": 0.5}
     u_truth = _unconstrain_truth(bm, x_truth)
-    _run_density_suite(bm, arrays, seed=0, u_truth=u_truth, label="P7")
+    _run_density_suite(bm, arrays, seed=0, u_truth=u_truth, label="P7", chain_sigma=1.0, max_skip=0)
 
 
 @pytest.mark.parametrize("observation", ["trapezoid", "exact"])
@@ -297,7 +315,9 @@ def test_native_density_p9_linear_jumps(refs, observation):
     x_truth = {n: float(arrays["L5.theta"][0, j]) for j, n in enumerate(SITES)}
     u_truth = _unconstrain_truth(bm, x_truth)
     _run_density_suite(
-        bm, p7_arrays, seed=1, u_truth=u_truth, label=f"P9-linear-jumps/{observation}"
+        bm, p7_arrays, seed=1, u_truth=u_truth, label=f"P9-linear-jumps/{observation}",
+        chain_sigma=0.25,
+        max_skip=5,
     )
 
 
@@ -352,27 +372,12 @@ def test_native_density_pure_prior(refs, name, native, np_dist):
     ok_n = 0
     for i, u in enumerate(us):
         u = np.asarray(u, dtype=np.float64)
-        try:
-            v_rs, g_rs, _x = posterior_log_density(problem, sites, u)
-            g_rs = np.asarray(g_rs, dtype=np.float64)
-        except ValueError:
-            continue
+        v_rs, g_rs, _x = posterior_log_density(problem, sites, u)
+        g_rs = np.asarray(g_rs, dtype=np.float64)
         params = {"x": jnp.asarray(u[0], dtype=jnp.float64)}
-        try:
-            v_np = float(-potential_energy(model, (), {}, params))
-            g_np = float(-jax.grad(lambda p: potential_energy(model, (), {}, p))(params)["x"])
-        except Exception:
-            continue
+        v_np = float(-potential_energy(model, (), {}, params))
+        g_np = float(-jax.grad(lambda p: potential_energy(model, (), {}, p))(params)["x"])
         v_prior = v_rs - ll0
-        if not (
-            np.isfinite(v_prior)
-            and np.isfinite(v_np)
-            and np.isfinite(g_rs[0])
-            and np.isfinite(g_np)
-        ):
-            continue
-        if abs(v_np) >= _FAILURE * 0.5:
-            continue
         ok_n += 1
         denom = max(abs(v_np), 1e-300)
         assert abs(v_prior - v_np) / denom <= 1e-12, (
@@ -381,4 +386,4 @@ def test_native_density_pure_prior(refs, name, native, np_dist):
         assert abs(g_rs[0] - g_np) <= 1e-12 * max(abs(g_np), 1e-300), (
             f"{name} point {i}: grad rust {g_rs[0]} vs {g_np}"
         )
-    assert ok_n >= 15, f"{name}: only {ok_n} of 20 points evaluated"
+    assert ok_n == 20, f"{name}: only {ok_n} of 20 points evaluated"

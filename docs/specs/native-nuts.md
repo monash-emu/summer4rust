@@ -411,8 +411,14 @@ Files: `src/posterior.rs`, `src/sample.rs`, `src/error.rs`, `src/lib.rs`, `tests
 
 ### N3: Python binding
 Files: `crates/summer4-py/src/infer.rs` (new), `src/lib.rs` registration,
-`crates/summer4-py/Cargo.toml`, `python/summer4rust/{priors.py, calibration.py, nuts.py}`, the
-`.pyi` stub, `tests/test_native_density.py`, `tests/test_native_sample.py`.
+`crates/summer4-py/Cargo.toml`, `python/summer4rust/{priors.py, calibration.py, nuts.py}`,
+`tests/test_native_density.py`, `tests/test_native_sample.py` (the package has no `.pyi` stubs).
+The density test (4.1) is split so both sides evaluate the likelihood at the same `theta`: prior and
+Jacobian terms against a prior-only numpyro model (1e-12, 20 points `u ~ N(0, 1)`); the likelihood
+value and chain rule at the native `theta` (1e-10); full parity with numpyro's potential (1e-10 /
+1e-8). The last two use points near the truth (P9: `u_truth + 0.25 N(0, 1)`): at prior-scale points
+most P9 solves fail, and ULP differences between libm and JAX in the constrained `theta` flip
+adaptive steps, so the two sides would solve at different `theta`.
 - 2.1 exactly. Tests: 4.1; `NumpyroPrior` error text; `likelihood="numpyro"` `ValueError`; a P7
   smoke sample (1 chain, 50+50) asserting shapes, keys and finite draws; the GIL is released
   (a second Python thread makes progress during a 1-chain 200+200 P7 sample).
