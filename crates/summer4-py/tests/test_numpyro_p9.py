@@ -29,9 +29,9 @@ pytest.importorskip("numpyro")
 import numpyro.infer.util as infer_util  # noqa: E402
 import summer4rust as s4  # noqa: E402
 import summer4rust.jax  # noqa: E402,F401  (enables x64)
-from numpyro.diagnostics import effective_sample_size, split_gelman_rubin  # noqa: E402
 from numpyro.infer import MCMC, NUTS, init_to_median  # noqa: E402
 from p9_calibration import SITES, TRUTH_SITES, VARIANTS, build  # noqa: E402
+from posterior_checks import check_p9_sites, site_stats  # noqa: E402
 
 pytestmark = [pytest.mark.jax, pytest.mark.e2e]
 
@@ -117,20 +117,6 @@ def run_nuts(bm, st):
     return mcmc, time.perf_counter() - t0, grid_steps
 
 
-def site_stats(by_chain):
-    out = {}
-    for name in SITES:
-        x = np.asarray(by_chain[name], dtype=np.float64)
-        flat = x.reshape(-1)
-        ess = float(effective_sample_size(x))
-        sd = float(flat.std(ddof=1))
-        out[name] = dict(
-            mean=float(flat.mean()), sd=sd, ess=ess, mcse=sd / np.sqrt(ess),
-            rhat=float(split_gelman_rubin(x)),
-        )
-    return out
-
-
 def solver_and_beta(bm, variant, by_chain):
     """Informational: solver steps at the posterior mean and over 50 draws, and the 5/50/95% bands
     of beta(t) from 200 draws (a ``SavedExpr`` run)."""
@@ -191,7 +177,7 @@ def test_numpyro_p9(refs, variant):
     steps = np.asarray(extra["num_steps"], dtype=np.float64)
     n_draws = st["num_chains"] * st["num_samples"]
     depth_hits = int((steps >= 2 ** st["max_tree_depth"] - 1).sum())
-    stats = site_stats(by_chain)
+    stats = site_stats(by_chain, SITES)
 
     mism = {k: (st[k], ref["settings"].get(k)) for k in st if k in ref["settings"]
             and ref["settings"][k] != st[k]}
@@ -201,26 +187,7 @@ def test_numpyro_p9(refs, variant):
           f"(compile included; indicative, not a strict bench)")
     print(f"reference settings {ref['settings']['num_warmup']}+{ref['settings']['num_samples']}; "
           f"run {st['num_warmup']}+{st['num_samples']}")
-    print(f"{'site':11s} {'mean rs':>9s} {'mean s4':>9s} {'|d|':>8s} {'bound':>8s} {'sd rs':>8s} "
-          f"{'sd s4':>8s} {'ratio':>6s} {'sdbnd':>6s} {'rhat rs':>7s} {'rhat s4':>7s} {'ess rs':>6s} "
-          f"{'ess s4':>6s}")
-    for name in SITES:
-        r, s = stats[name], ref["sites"][name]
-        bound = 4.0 * np.hypot(r["mcse"], s["mcse_mean"])
-        diff = abs(r["mean"] - s["mean"])
-        ratio = r["sd"] / s["sd"]
-        sd_bound = max(0.15, 4.0 * np.sqrt(0.5 / r["ess"] + 0.5 / s["ess"]))
-        print(f"{name:11s} {r['mean']:9.5f} {s['mean']:9.5f} {diff:8.1e} {bound:8.1e} "
-              f"{r['sd']:8.5f} {s['sd']:8.5f} {ratio:6.3f} {1 + sd_bound:6.3f} "
-              f"{r['rhat']:7.4f} {s['r_hat']:7.4f} {r['ess']:6.0f} {s['ess']:6.0f}")
-        check(diff <= bound, f"{name}: mean differs by {diff:.3e} > {bound:.3e}")
-        check(abs(ratio - 1.0) <= sd_bound, f"{name}: sd ratio {ratio:.3f} (bound {sd_bound:.3f})")
-        check(r["rhat"] < 1.02, f"{name}: r_hat {r['rhat']:.4f}")
-        check(r["ess"] > 200, f"{name}: ESS {r['ess']:.0f}")
-        if name in TRUTH_SITES:
-            z = abs(r["mean"] - ref["true_params"][name]) / r["sd"]
-            print(f"  truth {ref['true_params'][name]:.5f} is {z:.2f} posterior sds from the mean")
-            check(z <= 4.0, f"{name}: truth {z:.2f} sds away")
+    failures.extend(check_p9_sites(stats, ref, SITES, TRUTH_SITES))
     # P9-linear: 2% (maintainer decision). summer4 itself misses 1% on this model (1.25%): the 14
     # interior kinks make the log-density non-smooth at the 1e-5 level, which triggers divergences.
     div_bound = 0.02 if variant == "linear" else 0.01

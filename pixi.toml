@@ -94,6 +94,8 @@ test-py-parity = { cmd = "pytest crates/summer4-py/tests -q -m 'jax or summer4'"
 calibrate-p7 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p7.py -q -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P7 through Rust; about 2 minutes" }
 test-p9-l5 = { cmd = "pytest crates/summer4-py/tests/test_p9_l5.py -q -s -m jax", depends-on = ["develop"], description = "P9 L5 value and gradient through the Python layer and the JAX bridge, both variants" }
 calibrate-p9 = { cmd = "pytest crates/summer4-py/tests/test_numpyro_p9.py -q -s -m e2e", depends-on = ["develop"], description = "numpyro NUTS on P9 (linear, smooth) through Rust, 600+800 draws; 30-70 min per variant (-k smooth or -k linear selects one; P9_SMOKE=1 for a 20+20 smoke run)" }
+sample-native-p7 = { cmd = "pytest crates/summer4-py/tests/test_native_p7.py -q -s -m e2e", depends-on = ["develop"], description = "Native NUTS (BayesianModel.sample) on P7 against summer4's reference posterior; under a minute" }
+sample-native-p9 = { cmd = "pytest crates/summer4-py/tests/test_native_p9.py -q -s -m e2e", depends-on = ["develop"], description = "Native NUTS on P9 (linear, smooth), 600+800 draws, 4 chains (min tree depth 7, target 0.98); about 5 minutes per variant (-k smooth or -k linear selects one; P9_SMOKE=1 for a 20+20 smoke run)" }
 bench-p7 = { cmd = "python crates/summer4-py/bench/bench_p7.py", description = "P7 timing, Rust vs summer4 (run with LAPTOP_BENCH=1)" }
 
 bench-p9 = { cmd = "python crates/summer4-py/bench/bench_p9.py", description = "P9 timing and scaling, Rust vs summer4 (run with LAPTOP_BENCH=1 after develop; pass --smoke for a quick non-bench check; 10-15 min)" }

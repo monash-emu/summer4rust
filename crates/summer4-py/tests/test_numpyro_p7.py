@@ -18,9 +18,9 @@ jax = pytest.importorskip("jax")
 pytest.importorskip("numpyro")
 import summer4rust as s4  # noqa: E402
 import summer4rust.jax  # noqa: E402,F401  (enables x64)
-from numpyro.diagnostics import effective_sample_size, split_gelman_rubin  # noqa: E402
 from numpyro.infer import MCMC, NUTS  # noqa: E402
 from p7_calibration import build  # noqa: E402
+from posterior_checks import check_p7_sites, site_stats  # noqa: E402
 
 pytestmark = [pytest.mark.jax, pytest.mark.e2e]
 
@@ -60,23 +60,7 @@ def test_numpyro_p7_matches_summer4(refs):
 
     print(f"\nP7 NUTS wall time: summer4rust {wall:.1f} s, summer4 {ref['wall_time_s']:.1f} s "
           f"(speed-up {ref['wall_time_s'] / wall:.2f}x; compile included, not a strict bench)")
-    print(f"{'site':14s} {'mean rs':>10s} {'mean s4':>10s} {'|d|':>9s} {'bound':>9s} "
-          f"{'sd rs':>9s} {'sd s4':>9s} {'sd ratio':>8s} {'rhat':>6s} {'ess':>6s}")
-    rows = []
-    for name, s4ref in ref["sites"].items():
-        x = np.asarray(by_chain[name], dtype=np.float64)
-        flat = x.reshape(-1)
-        ess = float(effective_sample_size(x))
-        sd = float(flat.std(ddof=1))
-        mean = float(flat.mean())
-        mcse = sd / np.sqrt(ess)
-        rhat = float(split_gelman_rubin(x))
-        bound = 4.0 * np.hypot(mcse, s4ref["mcse_mean"])
-        diff = abs(mean - s4ref["mean"])
-        ratio = sd / s4ref["sd"]
-        print(f"{name:14s} {mean:10.6f} {s4ref['mean']:10.6f} {diff:9.2e} {bound:9.2e} "
-              f"{sd:9.6f} {s4ref['sd']:9.6f} {ratio:8.3f} {rhat:6.4f} {ess:6.0f}")
-        rows.append((name, mean, sd, diff, bound, ratio, rhat, ess))
+    failures = check_p7_sites(site_stats(by_chain, list(ref["sites"])), ref)
     print(f"divergences: {div} of {n_draws}")
 
     # informational: distance between the two runs' draws (thinned reference draws)
@@ -97,13 +81,5 @@ def test_numpyro_p7_matches_summer4(refs):
     print(f"sequential 50-draw repeat ({wall_seq:.1f} s): max |seq - vectorized chain 0| = "
           f"{np.abs(a - b).max():.3e} (not asserted)")
 
-    for name, mean, sd, diff, bound, ratio, rhat, ess in rows:
-        assert diff <= bound, f"{name}: mean differs by {diff:.3e} > {bound:.3e}"
-        assert abs(ratio - 1.0) <= 0.15, f"{name}: sd ratio {ratio:.3f}"
-        assert rhat < 1.01, f"{name}: r_hat {rhat:.4f}"
-        assert ess > 400, f"{name}: ESS {ess:.0f}"
-        if name in ref["true_params"]:
-            z = abs(mean - ref["true_params"][name]) / sd
-            print(f"{name}: truth {ref['true_params'][name]} is {z:.2f} posterior sds from the mean")
-            assert z <= 4.0, f"{name}: truth {z:.2f} sds away"
+    assert not failures, "; ".join(failures)
     assert div <= 0.01 * n_draws, f"{div} divergences"

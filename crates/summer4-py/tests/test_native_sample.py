@@ -166,6 +166,32 @@ def test_p9_different_seeds_differ(p9_runs):
     assert not np.array_equal(a.draws["nb_phi"], b.draws["nb_phi"])
 
 
+def test_sample_low_rank_options(refs):
+    _, arrays = refs("P7")
+    bm = build(s4, arrays)
+    res = bm.sample(
+        num_warmup=30,
+        num_samples=20,
+        num_chains=1,
+        seed=0,
+        low_rank_gamma=1e-3,
+        low_rank_eigval_cutoff=1.2,
+    )
+    assert res.draws["contact_rate"].shape == (1, 20)
+    for kw in ({"low_rank_eigval_cutoff": 0.5}, {"low_rank_gamma": 0.0}):
+        with pytest.raises(ValueError, match=next(iter(kw))):
+            bm.sample(num_warmup=2, num_samples=2, num_chains=1, **kw)
+
+
+def test_sample_min_tree_depth(refs):
+    _, arrays = refs("P7")
+    bm = build(s4, arrays)
+    res = bm.sample(num_warmup=30, num_samples=20, num_chains=1, seed=0, min_tree_depth=2)
+    assert res.draws["contact_rate"].shape == (1, 20)
+    with pytest.raises(ValueError, match="min_tree_depth"):
+        bm.sample(num_warmup=2, num_samples=2, num_chains=1, max_tree_depth=3, min_tree_depth=4)
+
+
 def test_sample_argument_validation(refs):
     _, arrays = refs("P7")
     bm = build(s4, arrays)

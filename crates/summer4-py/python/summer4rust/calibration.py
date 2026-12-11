@@ -335,16 +335,24 @@ class BayesianModel:
         num_chains: int = 4,
         seed: int = 0,
         max_tree_depth: int = 10,
+        min_tree_depth: int = 0,
         target_accept_prob: float = 0.8,
         mass: str = "low_rank",
         init: str = "median",
+        low_rank_gamma: float = 1e-5,
+        low_rank_eigval_cutoff: float = 2.0,
     ):
         """Draw from the posterior with native NUTS (no JAX, no numpyro).
 
         Requires ``likelihood="rust"``. Keyword names follow numpyro's ``MCMC`` /
         ``NUTS``. ``mass`` is ``"low_rank"`` or ``"diag"``; ``init`` is ``"median"``
         (numpyro ``init_to_median``) or ``"uniform"`` (``init_to_uniform``).
-        ``seed`` is a non-negative integer below ``2**64``. Raises ``ValueError`` for
+        ``min_tree_depth`` (default 0, ``<= max_tree_depth``) forbids early stops before
+        that tree depth. ``low_rank_gamma`` (> 0, default 1e-5) and ``low_rank_eigval_cutoff`` (>= 1,
+        default 2.0) tune the low-rank mass matrix and are used only with
+        ``mass="low_rank"``: only eigen-directions with eigenvalue above the cutoff or
+        below its reciprocal get a low-rank correction, so a cutoff near 1 approaches a
+        dense mass. ``seed`` is a non-negative integer below ``2**64``. Raises ``ValueError`` for
         out-of-range arguments or ``likelihood != "rust"``, and ``NotImplementedError`` if a
         site's prior is a ``NumpyroPrior`` (use numpyro NUTS with ``bm.numpyro_model()``).
         """
@@ -353,7 +361,15 @@ class BayesianModel:
             ("num_samples", num_samples >= 1),
             ("num_chains", num_chains >= 1),
             ("max_tree_depth", max_tree_depth >= 1),
+            (
+                "min_tree_depth",
+                isinstance(min_tree_depth, (int, np.integer))
+                and not isinstance(min_tree_depth, bool)
+                and 0 <= min_tree_depth <= max_tree_depth,
+            ),
             ("target_accept_prob", 0.0 < target_accept_prob < 1.0),
+            ("low_rank_gamma", 0.0 < low_rank_gamma < float("inf")),
+            ("low_rank_eigval_cutoff", 1.0 <= low_rank_eigval_cutoff < float("inf")),
             (
                 "seed",
                 isinstance(seed, (int, np.integer))
@@ -379,9 +395,12 @@ class BayesianModel:
             num_chains=num_chains,
             seed=seed,
             max_tree_depth=max_tree_depth,
+            min_tree_depth=min_tree_depth,
             target_accept_prob=target_accept_prob,
             mass=mass,
             init=init,
+            low_rank_gamma=low_rank_gamma,
+            low_rank_eigval_cutoff=low_rank_eigval_cutoff,
         )
         options = dict(
             num_warmup=num_warmup,
@@ -389,9 +408,12 @@ class BayesianModel:
             num_chains=num_chains,
             seed=seed,
             max_tree_depth=max_tree_depth,
+            min_tree_depth=min_tree_depth,
             target_accept=target_accept_prob,
             mass=mass,
             init=init,
+            low_rank_gamma=low_rank_gamma,
+            low_rank_eigval_cutoff=low_rank_eigval_cutoff,
         )
         raw = sample_nuts(self.problem, sites, options)
         names = list(raw["names"])

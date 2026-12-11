@@ -1,7 +1,7 @@
 # Spec: native NUTS with nuts-rs (Phase 6)
 
 Status: implementation spec, 2026-12-08. Branch `phase6/nuts`, base `phase5/cumulative-onset`.
-Provisional decision ids **D-nuts-1** to **D-nuts-8** (real numbers are taken on `main`). Card ids
+Provisional decision ids **D-nuts-1** to **D-nuts-9** (real numbers are taken on `main`). Card ids
 N0 to N5. Plan entry: `docs/plan.md` "Later" ("a native Rust posterior with nuts-rs") and
 "Revisit step-grid reuse once the native Rust NUTS exists".
 
@@ -112,6 +112,9 @@ pub struct NutsOptions {
     pub mass: Mass,             // default Mass::LowRank (D-nuts-5)
     pub init: Init,             // default Init::PriorMedian { num_samples: 15 }
     pub seed: u64,              // default 0
+    pub min_tree_depth: u64,    // default 0 (nuts-rs mindepth); <= max_tree_depth
+    pub low_rank_gamma: f64,    // default 1e-5 (nuts-rs LowRankSettings), Mass::LowRank only
+    pub low_rank_eigval_cutoff: f64, // default 2.0, >= 1, Mass::LowRank only
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,15 +303,20 @@ and tests.
    derivative in 3.2 against central finite differences (`h = 1e-6`, rel `1e-6`); `unconstrain(
    constrain(u).x) == u` to `1e-12` for `u` in `[-10, 10]`; clipping at `|u| = 40`.
 3. **Posterior (N4, pyparity `e2e`):** `test_native_p7.py` and `test_native_p9.py` run
-   `bm.sample` with the reference settings (P9: 600+800, 4 chains, max tree depth 8, target 0.95;
-   P7: the settings in `test_numpyro_p7.py`), `mass="low_rank"`, seed 0, and apply **the same
+   `bm.sample` with the reference counts (P9: 600+800, 4 chains, max tree depth 8; P7: the
+   counts in `test_numpyro_p7.py`), `mass="low_rank"`, seed 0, and apply **the same posterior
    checks** as the numpyro-through-Rust tests against summer4's reference JSONs: per-site mean
    within `4 * hypot(mcse_rs, mcse_s4)`, sd ratio within the same bound, `r_hat < 1.02`,
-   `ESS > 200`, the same divergence bound. The helpers (`site_stats`, the check loop) move from
-   `test_numpyro_p9.py` into a shared `tests/posterior_checks.py` imported by both, with no change
-   to the numpyro tests' behaviour. Reference settings: the reference JSON records numpyro's
-   settings; for native runs the test skips the "reference settings equal" assertion and instead
-   asserts the counts (warmup, draws, chains, depth, target) equal the reference's.
+   `ESS > 200` (P7: its own `r_hat < 1.01`, `ESS > 400`). P9 deviates from the reference's
+   sampler settings (N4 finding, D-nuts-9): `min_tree_depth = 7` and `target_accept_prob = 0.98`
+   instead of 0.95, so the settings assertion compares only warmup, draws, chains and max tree
+   depth. Divergences are bounded at 2% (P9-linear), 1% (P9-smooth) and 1% (P7) of draws: an
+   absolute sanity gate, not a comparison with the reference, since the native run uses a higher
+   target acceptance and longer trajectories. The helpers (`site_stats`, the check loops) move
+   into a shared `tests/posterior_checks.py` (it imports numpyro: pyparity only), with no change
+   to the numpyro tests' checks. These tests show that the native density and sampler give
+   summer4's posterior with these settings; they do not show that nuts-rs's defaults are adequate
+   on P9 (they are not: see the N4 finding).
 
 ---
 
@@ -346,6 +354,12 @@ and tests.
 - **D-nuts-7** `nuts-rs` pinned exactly (`=0.19.1`); its API moved between minor versions.
 - **D-nuts-8** `summer4-infer` is a new crate so the model and outputs crates gain no sampler
   dependency.
+- **D-nuts-9** `NutsOptions` exposes `min_tree_depth`, `low_rank_gamma` and
+  `low_rank_eigval_cutoff` (the last two used only with `Mass::LowRank`, validated always). P9's
+  validation runs with `min_tree_depth = 7` and `target_accept_prob = 0.98` (N4 finding): with
+  nuts-rs's defaults native NUTS does not mix P9's `rw_sigma` well enough to pass the checks, and
+  the forced settings cost at least 128 leapfrog steps per draw. ESS-per-second comparisons with
+  numpyro (N5) are labelled with the settings they used.
 
 ---
 
@@ -424,9 +438,41 @@ adaptive steps, so the two sides would solve at different `theta`.
   (a second Python thread makes progress during a 1-chain 200+200 P7 sample).
 
 ### N4: posterior validation (pyparity `e2e`)
+
+**Finding (2026-12-11), adopted as D-nuts-9.** Indicative runs on the shared build machine
+(4 chains, 600+800, low-rank mass unless stated; `rw_sigma` is the scale of P9's non-centred random
+walk and was the minimum-ESS site in every run; numbers are `rw_sigma` ESS / r_hat, divergences of
+3200, mean leapfrog steps, wall, minimum ESS per second over all 20 sites):
+
+| P9 | Settings (target 0.95 unless stated) | rw_sigma ESS / r_hat | Div. | Steps | Wall | Min ESS/s |
+|---|---|---|---|---|---|---|
+| linear, seed 0 | nuts-rs defaults | 127 / 1.026 | 10 | 36 | 98 s | 1.29 |
+| linear, seed 0 | `num_warmup` 1500 | 79 / 1.083 | 14 | 35 | 214 s | 0.37 |
+| linear, seed 0 | `Mass::Diag` | 660 / 1.005 | 2 | 247 | 557 s | 0.85 |
+| linear, seeds 0, 1 | `low_rank_eigval_cutoff` 1.0001 | 190, 226 | 17, 3 | 34 | 86-107 s | 1.66, 2.64 |
+| linear, seeds 0, 1 | cutoff 1.2 | 151, 129 | 42, 14 | 32 | 77-87 s | 1.73, 1.65 |
+| linear, seeds 0, 1 | cutoff 1.0001, `low_rank_gamma` 1e-3 | 132, 228 | 11, 7 | 33 | 73-82 s | 1.81, 2.80 |
+| linear, seeds 0, 1 | `min_tree_depth` 6 | 257, 92 | 89, 88 | 96 | 172-180 s | 1.49, 0.51 |
+| linear, seeds 0, 1, 2 | `min_tree_depth` 7 | 1249, 1123, 1375 (r_hat <= 1.0024) | 42, 50, 29 | 163 | 267-279 s | 4.68, 4.08, 4.92 |
+| smooth, seeds 0, 1 | `min_tree_depth` 7 | 995, 1239 (r_hat <= 1.0019) | 41, 25 | 162 | 259-260 s | 3.84, 4.76 |
+| linear, seed 0 | `min_tree_depth` 7, target 0.98 | 710 / 1.0043 | 18 | 176 | 306 s | 2.32 |
+| smooth, seed 0 | `min_tree_depth` 7, target 0.98 | 1072 / 1.0016 | 7 | 179 | 294 s | 3.65 |
+| linear, seed 0 | numpyro through Rust (dense mass), for comparison | 486 / 1.003 | 48 | 101 | 440 s | 1.10 |
+
+With nuts-rs's defaults native NUTS takes short trajectories and `rw_sigma` mixes too slowly to pass
+the posterior checks; changing the mass adaptation did not fix it, forcing longer trajectories did.
+Why the U-turn criterion stops early on `rw_sigma` was not measured (a hypothesis: the curved
+`rw_sigma`-`rw_z` geometry of the non-centred walk). At target 0.95 depth 7 gave 25-50 divergences,
+above the 1% bound for P9-smooth in one run; target 0.98 was chosen to bring divergences under the
+bounds with margin, at about a 30-40% cost in ESS per second. `test_native_p9.py` runs with
+`min_tree_depth = 7` and `target_accept_prob = 0.98`; the library defaults stay general (0 and
+0.8).
+
 Files: `crates/summer4-py/tests/{posterior_checks.py, test_native_p7.py, test_native_p9.py,
-test_numpyro_p9.py}`, `pixi.toml` tasks `sample-native-p7`, `sample-native-p9`. Section 4.3. Run
-both P9 variants and P7 on the laptop; all checks pass.
+test_numpyro_p7.py, test_numpyro_p9.py}`, `pixi.toml` tasks `sample-native-p7`,
+`sample-native-p9`. Section 4.3. Result (2026-12-11, seed 0, shared build machine): P7 passes
+(0.3 s); P9-linear passes (306 s, `rw_sigma` ESS 710, 18 divergences); P9-smooth passes (283 s,
+`rw_sigma` ESS 1072, 7 divergences).
 
 ### N5: measurement and write-up
 Section 7. Also update `docs/plan.md` (move the nuts-rs line from "Later" into a Phase 6 entry

@@ -29,6 +29,9 @@ pub struct NutsOptions {
     pub num_chains: usize,
     /// Max NUTS tree depth (`leapfrog steps < 2^max_tree_depth`). Default 10.
     pub max_tree_depth: u64,
+    /// Min NUTS tree depth (nuts-rs `mindepth`): no early stop before this depth. Must be
+    /// <= `max_tree_depth`. Default 0.
+    pub min_tree_depth: u64,
     /// Target acceptance probability. Default 0.8.
     pub target_accept: f64,
     /// Mass-matrix adaptation. Default [`Mass::LowRank`].
@@ -37,6 +40,14 @@ pub struct NutsOptions {
     pub init: Init,
     /// Base RNG seed. Default 0.
     pub seed: u64,
+    /// Regularisation of the low-rank mass-matrix estimate (nuts-rs `gamma`).
+    /// Used only for [`Mass::LowRank`]. Must be finite and > 0. Default 1e-5.
+    pub low_rank_gamma: f64,
+    /// Eigenvalue cutoff of the low-rank mass matrix (nuts-rs `eigval_cutoff`): only
+    /// eigen-directions with eigenvalue above the cutoff or below its reciprocal get
+    /// a low-rank correction, so a cutoff near 1 approaches a dense mass. Used only
+    /// for [`Mass::LowRank`]. Must be finite and >= 1. Default 2.0.
+    pub low_rank_eigval_cutoff: f64,
 }
 
 impl Default for NutsOptions {
@@ -46,10 +57,13 @@ impl Default for NutsOptions {
             num_samples: 1000,
             num_chains: 4,
             max_tree_depth: 10,
+            min_tree_depth: 0,
             target_accept: 0.8,
             mass: Mass::LowRank,
             init: Init::PriorMedian { num_samples: 15 },
             seed: 0,
+            low_rank_gamma: 1e-5,
+            low_rank_eigval_cutoff: 2.0,
         }
     }
 }
@@ -224,9 +238,24 @@ fn validate_options(opts: &NutsOptions, dim: usize) -> Result<(), InferError> {
             "max_tree_depth must be > 0".into(),
         ));
     }
+    if opts.min_tree_depth > opts.max_tree_depth {
+        return Err(InferError::InvalidOptions(
+            "min_tree_depth must be <= max_tree_depth".into(),
+        ));
+    }
     if !(opts.target_accept > 0.0 && opts.target_accept < 1.0) {
         return Err(InferError::InvalidOptions(
             "target_accept must be in (0, 1)".into(),
+        ));
+    }
+    if !(opts.low_rank_gamma > 0.0 && opts.low_rank_gamma.is_finite()) {
+        return Err(InferError::InvalidOptions(
+            "low_rank_gamma must be finite and > 0".into(),
+        ));
+    }
+    if !(opts.low_rank_eigval_cutoff >= 1.0 && opts.low_rank_eigval_cutoff.is_finite()) {
+        return Err(InferError::InvalidOptions(
+            "low_rank_eigval_cutoff must be finite and >= 1".into(),
         ));
     }
     match opts.init {
@@ -441,6 +470,7 @@ fn run_one_chain(
                 num_tune: opts.num_warmup,
                 num_draws: opts.num_samples,
                 maxdepth: opts.max_tree_depth,
+                mindepth: opts.min_tree_depth,
                 seed: opts.seed,
                 num_chains: opts.num_chains,
                 ..Default::default()
@@ -453,11 +483,14 @@ fn run_one_chain(
                 num_tune: opts.num_warmup,
                 num_draws: opts.num_samples,
                 maxdepth: opts.max_tree_depth,
+                mindepth: opts.min_tree_depth,
                 seed: opts.seed,
                 num_chains: opts.num_chains,
                 ..Default::default()
             };
             settings.adapt_options.step_size_settings.target_accept = opts.target_accept;
+            settings.adapt_options.mass_matrix_options.gamma = opts.low_rank_gamma;
+            settings.adapt_options.mass_matrix_options.eigval_cutoff = opts.low_rank_eigval_cutoff;
             run_concrete_chain!(settings, post, opts, chain, abort)
         }
     }

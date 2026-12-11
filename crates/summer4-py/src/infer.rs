@@ -147,17 +147,20 @@ fn opt_item<'py>(opts: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<
 }
 
 fn options_from_dict(opts: &Bound<'_, PyDict>) -> PyResult<NutsOptions> {
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 13] = [
         "num_warmup",
         "num_samples",
         "num_chains",
         "max_tree_depth",
+        "min_tree_depth",
         "target_accept",
         "seed",
         "mass",
         "init",
         "init_num_samples",
         "init_radius",
+        "low_rank_gamma",
+        "low_rank_eigval_cutoff",
     ];
     for key in opts.keys() {
         let key: String = key.extract()?;
@@ -178,11 +181,20 @@ fn options_from_dict(opts: &Bound<'_, PyDict>) -> PyResult<NutsOptions> {
     if let Some(v) = opt_item(opts, "max_tree_depth")? {
         o.max_tree_depth = v.extract()?;
     }
+    if let Some(v) = opt_item(opts, "min_tree_depth")? {
+        o.min_tree_depth = v.extract()?;
+    }
     if let Some(v) = opt_item(opts, "target_accept")? {
         o.target_accept = v.extract()?;
     }
     if let Some(v) = opt_item(opts, "seed")? {
         o.seed = v.extract()?;
+    }
+    if let Some(v) = opt_item(opts, "low_rank_gamma")? {
+        o.low_rank_gamma = v.extract()?;
+    }
+    if let Some(v) = opt_item(opts, "low_rank_eigval_cutoff")? {
+        o.low_rank_eigval_cutoff = v.extract()?;
     }
     if let Some(v) = opt_item(opts, "mass")? {
         let mass: String = v.extract()?;

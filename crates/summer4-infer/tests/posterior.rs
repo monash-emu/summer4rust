@@ -532,3 +532,42 @@ fn invalid_options_num_samples_zero() {
         other => panic!("expected InvalidOptions(num_samples), got {other:?}"),
     }
 }
+
+#[test]
+fn invalid_options_low_rank_eigval_cutoff_below_one() {
+    let Some((c, beta0, phi)) = load_p9_jumps() else {
+        eprintln!("skipping: parity/refs lacks P9_linear_jumps");
+        return;
+    };
+    let problem = Arc::new(p9_problem(&c, c.spec.clone(), Observation::Exact));
+    let post = Arc::new(Posterior::new(problem, p9_sites(beta0, phi)).unwrap());
+    let mut opts = NutsOptions::default();
+    opts.low_rank_eigval_cutoff = 0.5;
+    opts.num_warmup = 1;
+    opts.num_samples = 1;
+    opts.num_chains = 1;
+    match sample(&post, &opts) {
+        Err(InferError::InvalidOptions(ref m)) if m.contains("low_rank_eigval_cutoff") => {}
+        other => panic!("expected InvalidOptions(low_rank_eigval_cutoff), got {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_options_min_tree_depth_above_max() {
+    let Some((c, beta0, phi)) = load_p9_jumps() else {
+        eprintln!("skipping: parity/refs lacks P9_linear_jumps");
+        return;
+    };
+    let problem = Arc::new(p9_problem(&c, c.spec.clone(), Observation::Exact));
+    let post = Arc::new(Posterior::new(problem, p9_sites(beta0, phi)).unwrap());
+    let mut opts = NutsOptions::default();
+    opts.max_tree_depth = 3;
+    opts.min_tree_depth = 4;
+    opts.num_warmup = 1;
+    opts.num_samples = 1;
+    opts.num_chains = 1;
+    match sample(&post, &opts) {
+        Err(InferError::InvalidOptions(ref m)) if m.contains("min_tree_depth") => {}
+        other => panic!("expected InvalidOptions(min_tree_depth), got {other:?}"),
+    }
+}
